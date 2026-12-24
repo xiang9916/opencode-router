@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/router_mcp.mjs"
+      ],
+      "env": {
+        "OPENCODE_ROUTER_CONFIG": "${PLUGIN_ROOT}/router-config.json"
+      }
+    }
+  }
+}

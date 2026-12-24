@@ -1,0 +1,1609 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import {
+  classifyError,
+  createRouter,
+  detectHotServer,
+  estimatePromptTokens,
+  formatModelSpec,
+  loadConfig,
+  looksLikeShellCommand,
+  parseOpenCodeJsonOutput,
+  runOpenCodeProcess,
+  runProcess,
+  truncateOutput,
+  writeFullLog,
+} from '../scripts/router_core.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MCP_PATH = path.join(ROOT, 'scripts', 'router_mcp.mjs');
+
+// Build tag literals dynamically so they never appear as literal special tokens in source.
+const THINK_OPEN = `<${'think'}>`;
+const THINK_CLOSE = `</${'think'}>`;
+const THINKING_OPEN = `<${'thinking'}>`;
+const THINKING_CLOSE = `</${'thinking'}>`;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function makeTmpDir(prefix = 'opencode-router-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function baseConfig(dir) {
+  return {
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'none',
+      reasoning_effort: 'none',
+      timeout_sec: 90,
+      max_context_hint: 983040,
+    },
+    coder: {
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 1000000,
+      max_fix_rounds: 2,
+    },
+    fallback_chain: [
+      {
+        name: 'fallback_1_deepseek_free',
+        model: 'opencode/deepseek-v4.1-flash-free',
+        variant: 'high',
+        reasoning_effort: 'high',
+        timeout_sec: 300,
+        max_context_hint: 200000,
+      },
+      {
+        name: 'fallback_2_unlimited_free',
+        model: 'opencode/hy4-flash-free',
+        variant: 'high',
+        reasoning_effort: 'high',
+        timeout_sec: 300,
+        max_context_hint: 983040,
+      },
+    ],
+    max_output_chars: 1800,
+    opencode_server_url: 'http://127.0.0.1:9',
+    log_dir: path.join(dir, 'logs'),
+  };
+}
+
+function writeConfig(dir, overrides = {}) {
+  const cfg = { ...baseConfig(dir), ...overrides };
+  const configPath = path.join(dir, 'router-config.json');
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+  return { configPath, cfg };
+}
+
+function ndjson(events) {
+  return `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+}
+
+function textEvent(text, sessionID = 'ses_test') {
+  return {
+    type: 'text',
+    timestamp: 1,
+    sessionID,
+    part: { type: 'text', text },
+  };
+}
+
+function reasoningEvent(text, sessionID = 'ses_test') {
+  return {
+    type: 'reasoning',
+    timestamp: 1,
+    sessionID,
+    part: { type: 'reasoning', text },
+  };
+}
+
+function stepStartEvent(sessionID = 'ses_test') {
+  return { type: 'step_start', timestamp: 1, sessionID, part: { type: 'step-start' } };
+}
+
+function stepFinishEvent(
+  tokens = { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+  sessionID = 'ses_test',
+) {
+  return {
+    type: 'step_finish',
+    timestamp: 2,
+    sessionID,
+    part: { type: 'step-finish', reason: 'stop', cost: 0, tokens },
+  };
+}
+
+function errorEvent(message, sessionID = 'ses_test') {
+  return {
+    type: 'error',
+    timestamp: 1,
+    sessionID,
+    error: { name: 'APIError', data: { message } },
+  };
+}
+
+/**
+ * Fake spawn for `opencode` children. The responder receives the recorded call
+ * and returns { stdout, stderr, exitCode, delayMs, hang, onKill }.
+ */
+function makeFakeSpawn(responder) {
+  const calls = [];
+  const spawnFn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.pid = 9999991;
+    child.killSignals = [];
+    child.kill = (signal) => {
+      child.killSignals.push(signal);
+      if (child._onKill) child._onKill(signal, child);
+      return true;
+    };
+    const call = { cmd, args, opts, child };
+    calls.push(call);
+    const behavior = responder(call, calls.length - 1) || {};
+    if (behavior.hang) {
+      child._onKill = behavior.onKill;
+      return child;
+    }
+    const delay = behavior.delayMs ?? 0;
+    setTimeout(() => {
+      if (behavior.stdout) child.stdout.emit('data', Buffer.from(behavior.stdout));
+      if (behavior.stderr) child.stderr.emit('data', Buffer.from(behavior.stderr));
+      child.emit('close', behavior.exitCode ?? 0, null);
+    }, delay);
+    return child;
+  };
+  spawnFn.calls = calls;
+  return spawnFn;
+}
+
+/** Fake execCommand for git / verify / status commands. */
+function makeFakeExec(handlers = {}) {
+  const calls = [];
+  const exec = async (command, opts = {}) => {
+    calls.push({ command, opts });
+    const h = handlers[command];
+    if (typeof h === 'function') {
+      const r = await h(command, opts, calls.length);
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5, ...r };
+    }
+    if (h) {
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5, ...h };
+    }
+    if (command === 'opencode service status') {
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5 };
+    }
+    if (command === 'opencode --version') {
+      return { exitCode: 0, stdout: 'opencode v2.6.7\n', stderr: '', timedOut: false, durationMs: 5 };
+    }
+    return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5 };
+  };
+  exec.calls = calls;
+  return exec;
+}
+
+function modelFromArgs(args) {
+  const idx = args.indexOf('--model');
+  return idx >= 0 ? args[idx + 1] : null;
+}
+
+// ---------------------------------------------------------------------------
+// Shipped configuration
+// ---------------------------------------------------------------------------
+
+test('shipped router-config.json matches the verified model configuration', () => {
+  const cfg = loadConfig(path.join(ROOT, 'router-config.json'));
+  assert.deepEqual(cfg.explore, {
+    model: 'opencode-go/hy4-flash',
+    variant: 'none',
+    reasoning_effort: 'none',
+    timeout_sec: 90,
+    max_context_hint: 983040,
+  });
+  assert.deepEqual(cfg.coder, {
+    model: 'opencode-go/deepseek-v4.1-flash',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 300,
+    max_context_hint: 1000000,
+    max_fix_rounds: 2,
+  });
+  assert.equal(cfg.coder.model.includes('-fast'), false);
+  assert.equal(cfg.fallback_chain.length, 2);
+  assert.deepEqual(cfg.fallback_chain[0], {
+    name: 'fallback_1_deepseek_free',
+    model: 'opencode/deepseek-v4.1-flash-free',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 300,
+    max_context_hint: 200000,
+  });
+  assert.deepEqual(cfg.fallback_chain[1], {
+    name: 'fallback_2_unlimited_free',
+    model: 'opencode/hy4-flash-free',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 300,
+    max_context_hint: 983040,
+  });
+  assert.equal(cfg.max_output_chars, 1800);
+  assert.equal(cfg.opencode_server_url, 'http://127.0.0.1:4096');
+  assert.equal(cfg.log_dir, '/tmp/opencode-router-logs');
+});
+
+test('formatModelSpec handles variants without double #', () => {
+  assert.equal(formatModelSpec('opencode-go/hy4-flash', 'none'), 'opencode-go/hy4-flash#none');
+  assert.equal(
+    formatModelSpec('opencode-go/deepseek-v4.1-flash', 'high'),
+    'opencode-go/deepseek-v4.1-flash#high',
+  );
+  assert.equal(formatModelSpec('opencode-go/deepseek-v4.1-flash', ''), 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(formatModelSpec('opencode-go/deepseek-v4.1-flash', null), 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(
+    formatModelSpec('opencode-go/deepseek-v4.1-flash#high', 'high'),
+    'opencode-go/deepseek-v4.1-flash#high',
+  );
+  assert.equal(
+    formatModelSpec('opencode-go/deepseek-v4.1-flash#low', ''),
+    'opencode-go/deepseek-v4.1-flash#low',
+  );
+  assert.equal(
+    formatModelSpec('opencode-go/deepseek-v4.1-flash#low', 'high'),
+    'opencode-go/deepseek-v4.1-flash#low',
+  );
+});
+
+test('loadConfig hot-reloads from disk and expands ~ in log_dir', () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { log_dir: '~/ocr-logs-test', max_output_chars: 1000 });
+  const first = loadConfig(configPath);
+  assert.equal(first.log_dir, path.join(os.homedir(), 'ocr-logs-test'));
+  assert.equal(first.max_output_chars, 1000);
+
+  const edited = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  edited.max_output_chars = 777;
+  edited.fallback_chain[0].model = 'opencode/future-unlimited-free';
+  edited.explore.timeout_sec = 30;
+  fs.writeFileSync(configPath, JSON.stringify(edited, null, 2));
+
+  const second = loadConfig(configPath);
+  assert.equal(second.max_output_chars, 777);
+  assert.equal(second.fallback_chain[0].model, 'opencode/future-unlimited-free');
+  assert.equal(second.explore.timeout_sec, 30);
+});
+
+// ---------------------------------------------------------------------------
+// 1. Reasoning stripping
+// ---------------------------------------------------------------------------
+
+test('parseOpenCodeJsonOutput strips every reasoning form and keeps text, tokens, session and errors', () => {
+  const raw = ndjson([
+    stepStartEvent('ses_abc'),
+    reasoningEvent('SECRET_REASONING_EVENT', 'ses_abc'),
+    textEvent(`Visible A ${THINK_OPEN}SECRET_INLINE_THINK${THINK_CLOSE}`, 'ses_abc'),
+    {
+      type: 'text',
+      sessionID: 'ses_abc',
+      part: { type: 'thinking', text: 'SECRET_THINKING_PART' },
+    },
+    {
+      type: 'text',
+      sessionID: 'ses_abc',
+      part: { type: 'text', text: ' Visible B' },
+      reasoning_content: 'SECRET_REASONING_CONTENT',
+      thinking: 'SECRET_THINKING_FIELD',
+    },
+    stepFinishEvent(
+      { input: 100, output: 20, reasoning: 50, cache: { read: 30, write: 4 } },
+      'ses_abc',
+    ),
+  ]);
+
+  const parsed = parseOpenCodeJsonOutput(raw);
+  assert.equal(parsed.isJson, true);
+  assert.equal(parsed.sessionID, 'ses_abc');
+  assert.equal(parsed.text, 'Visible A  Visible B');
+  assert.doesNotMatch(parsed.text, /SECRET_/);
+  assert.equal(parsed.tokens.input, 100);
+  assert.equal(parsed.tokens.output, 20);
+  assert.equal(parsed.tokens.reasoning, 50);
+  assert.equal(parsed.tokens.cacheRead, 30);
+  assert.equal(parsed.tokens.cacheWrite, 4);
+  assert.equal(parsed.steps, 1);
+  assert.ok(parsed.reasoningCharsStripped >= 'SECRET_REASONING_EVENT'.length);
+  assert.deepEqual(parsed.errors, []);
+
+  const withError = parseOpenCodeJsonOutput(
+    ndjson([errorEvent('429 Too Many Requests', 'ses_err')]),
+  );
+  assert.equal(withError.errors.length, 1);
+  assert.match(withError.errors[0], /429 Too Many Requests/);
+  assert.equal(withError.sessionID, 'ses_err');
+});
+
+test('parseOpenCodeJsonOutput plain-text fallback strips think blocks', () => {
+  const raw = `Before ${THINK_OPEN}SECRET_PLAIN_1${THINK_CLOSE} Middle ${THINKING_OPEN}SECRET_PLAIN_2${THINKING_CLOSE} After`;
+  const parsed = parseOpenCodeJsonOutput(raw);
+  assert.equal(parsed.isJson, false);
+  assert.equal(parsed.text, 'Before  Middle  After');
+  assert.doesNotMatch(parsed.text, /SECRET_PLAIN/);
+});
+
+test('routeExplore strips reasoning from the summary but keeps full raw output in log_path', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw = ndjson([
+    stepStartEvent('ses_explore'),
+    reasoningEvent('HIDDEN_REASONING_XYZ', 'ses_explore'),
+    textEvent(
+      `src/a.ts:1-20 core logic ${THINK_OPEN}HIDDEN_INLINE_THINK${THINK_CLOSE} done`,
+      'ses_explore',
+    ),
+    stepFinishEvent({ input: 11, output: 22, reasoning: 33, cache: { read: 0, write: 0 } }, 'ses_explore'),
+  ]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'Where is X implemented?',
+    target_paths: ['src'],
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.model_used, 'opencode-go/hy4-flash#none');
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.session_id, 'ses_explore');
+  assert.match(res.summary, /src\/a\.ts:1-20 core logic/);
+  assert.doesNotMatch(res.summary, /HIDDEN_REASONING_XYZ|HIDDEN_INLINE_THINK/);
+
+  assert.equal(fakeSpawn.calls.length, 1);
+  const call = fakeSpawn.calls[0];
+  assert.equal(call.cmd, 'opencode');
+  assert.equal(call.args[0], 'run');
+  assert.equal(modelFromArgs(call.args), 'opencode-go/hy4-flash#none');
+  assert.equal(call.args[call.args.indexOf('--agent') + 1], 'plan');
+  assert.ok(call.args.includes('--archived'));
+  assert.equal(call.args[call.args.indexOf('--format') + 1], 'json');
+  assert.ok(call.args.includes('--standalone'));
+  assert.deepEqual(call.opts.stdio, ['ignore', 'pipe', 'pipe']);
+  assert.match(call.opts.env.NO_PROXY, /127\.0\.0\.1/);
+  assert.match(call.opts.env.NO_PROXY, /localhost/);
+
+  assert.ok(path.isAbsolute(res.log_path));
+  assert.ok(fs.existsSync(res.log_path));
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /HIDDEN_REASONING_XYZ/);
+  assert.match(logText, /HIDDEN_INLINE_THINK/);
+  assert.match(logText, /opencode-go\/hy4-flash#none/);
+  assert.match(logText, /Where is X implemented\?/);
+  assert.ok(fs.existsSync(path.join(dir, 'logs')));
+});
+
+test('routeExplore passes --server when custom opencode_server_url is reachable', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { opencode_server_url: 'http://127.0.0.1:4096' });
+  const raw = ndjson([textEvent('src/x.ts:1-5 ok'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => true,
+    configPath,
+  });
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'q' });
+  assert.equal(res.status, 'ok');
+  const args = fakeSpawn.calls[0].args;
+  assert.equal(args[args.indexOf('--server') + 1], 'http://127.0.0.1:4096');
+  assert.ok(!args.includes('--standalone'));
+});
+
+test('routeExplore uses no server flag when built-in background service is running', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw = ndjson([textEvent('src/x.ts:1-5 ok'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const exec = makeFakeExec({
+    'opencode service status': { stdout: 'http://127.0.0.1:49374\n' },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'q' });
+  assert.equal(res.status, 'ok');
+  const args = fakeSpawn.calls[0].args;
+  assert.ok(!args.includes('--standalone'));
+  assert.ok(!args.includes('--server'));
+  assert.ok(exec.calls.some((c) => c.command === 'opencode service status'));
+});
+
+// ---------------------------------------------------------------------------
+// 2. Strict truncation
+// ---------------------------------------------------------------------------
+
+test('truncateOutput strictly caps length and appends a log pointer', () => {
+  const log = '/tmp/opencode-router-logs/abc.log';
+  const text = 'A'.repeat(5000);
+  const out = truncateOutput(text, 300, log);
+  assert.ok(out.length <= 300, `length ${out.length} must be <= 300`);
+  assert.equal(out.length, 300);
+  assert.ok(out.endsWith(`\n...[truncated, full log: ${log}]`));
+  assert.ok(out.startsWith('AAA'));
+
+  assert.equal(truncateOutput('short', 300, log), 'short');
+  assert.equal(truncateOutput('A'.repeat(300), 300, log), 'A'.repeat(300));
+
+  const tiny = truncateOutput(text, 20, log);
+  assert.ok(tiny.length <= 20, `tiny length ${tiny.length} must be <= 20`);
+
+  const absurd = truncateOutput(text, 5, log);
+  assert.ok(absurd.length <= 5);
+});
+
+test('routeExplore truncates the summary to max_chars while the full text stays in the log', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const longSummary = `SummaryStart ${'x'.repeat(5000)} SummaryEnd`;
+  const raw = ndjson([textEvent(longSummary), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'summarize',
+    max_chars: 400,
+  });
+  assert.equal(res.status, 'ok');
+  assert.ok(res.summary.length <= 400);
+  assert.ok(res.summary.endsWith(`\n...[truncated, full log: ${res.log_path}]`));
+
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.ok(logText.includes('x'.repeat(5000)));
+  assert.match(logText, /SummaryEnd/);
+
+  // max_chars can never exceed the configured max_output_chars
+  const res2 = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'summarize again',
+    max_chars: 999999,
+  });
+  assert.ok(res2.summary.length <= 1800);
+  assert.ok(res2.summary.endsWith(`\n...[truncated, full log: ${res2.log_path}]`));
+});
+
+// ---------------------------------------------------------------------------
+// 3. Error classification & dual-level fallback
+// ---------------------------------------------------------------------------
+
+test('classifyError categorizes fallback-worthy failures and leaves others alone', () => {
+  const cases = [
+    [1, '429 Too Many Requests', '', '', 'rate_limit_or_quota'],
+    [1, '', 'Error: quota exceeded for this model', '', 'rate_limit_or_quota'],
+    [1, 'usage limit reached, please add credit', '', '', 'rate_limit_or_quota'],
+    [1, 'context_length_exceeded', '', '', 'context_length'],
+    [1, 'prompt is too long: 250000 tokens', '', '', 'context_length'],
+    [1, 'maximum context size is 200k', '', '', 'context_length'],
+    [1, '503 Service Unavailable', '', '', 'unavailable_or_offline'],
+    [1, '502 Bad Gateway', '', '', 'unavailable_or_offline'],
+    [1, 'model not found', '', '', 'unavailable_or_offline'],
+    [1, 'no-route to provider', '', '', 'unavailable_or_offline'],
+    [1, '', 'connect ECONNREFUSED 127.0.0.1:4096', '', 'unavailable_or_offline'],
+    [1, '', '', 'Error: ETIMEDOUT', 'unavailable_or_offline'],
+    [1, 'Variant unavailable for opencode-go/hy4-flash#low', '', '', 'variant_unavailable'],
+  ];
+  for (const [code, parsedError, stderr, stdout, category] of cases) {
+    const r = classifyError(code, parsedError, stderr, stdout);
+    assert.equal(r.category, category, `input: ${parsedError} | ${stderr} | ${stdout}`);
+    assert.equal(r.shouldFallback, true, `input: ${parsedError} | ${stderr} | ${stdout}`);
+    assert.ok(typeof r.reason === 'string' && r.reason.length > 0);
+  }
+
+  const ok = classifyError(0, '', '', '');
+  assert.equal(ok.shouldFallback, false);
+  assert.equal(ok.category, 'none');
+
+  const unknown = classifyError(1, 'syntax error in user code', '', '');
+  assert.equal(unknown.shouldFallback, false);
+  assert.equal(unknown.category, 'unknown');
+  assert.ok(unknown.reason.length > 0);
+});
+
+test('detectHotServer picks custom-server, then background-service, then standalone', async () => {
+  const cfg = { opencode_server_url: 'http://127.0.0.1:4096' };
+  const noopExec = async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 });
+
+  const custom = await detectHotServer(cfg, {
+    probeUrl: async () => true,
+    execCommand: noopExec,
+  });
+  assert.deepEqual(custom, { online: true, url: 'http://127.0.0.1:4096', mode: 'custom-server' });
+
+  const background = await detectHotServer(cfg, {
+    probeUrl: async () => false,
+    execCommand: async () => ({
+      exitCode: 0,
+      stdout: 'Service running at http://127.0.0.1:49374\n',
+      stderr: '',
+      timedOut: false,
+      durationMs: 1,
+    }),
+  });
+  assert.deepEqual(background, {
+    online: true,
+    url: 'http://127.0.0.1:49374',
+    mode: 'background-service',
+  });
+
+  const standalone = await detectHotServer(cfg, {
+    probeUrl: async () => false,
+    execCommand: noopExec,
+  });
+  assert.deepEqual(standalone, { online: false, url: null, mode: 'standalone' });
+});
+
+test('routeExplore falls back to fallback_chain on 429', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw429 = ndjson([errorEvent('429 Too Many Requests: rate limit exceeded')]);
+  const rawOk = ndjson([textEvent('src/x.ts:10-40 answer'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    if (modelFromArgs(call.args) === 'opencode-go/hy4-flash#none') {
+      return { stdout: raw429, exitCode: 1 };
+    }
+    return { stdout: rawOk, exitCode: 0 };
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'find handler' });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 1);
+  assert.equal(res.model_used, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.ok(res.fallback_reasons.some((r) => r.includes('rate_limit_or_quota')));
+  assert.equal(fakeSpawn.calls.length, 2);
+});
+
+test('variant_unavailable retries the same model once without #variant before falling back', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const rawVariant = ndjson([errorEvent('Variant unavailable for opencode-go/hy4-flash#none')]);
+  const rawOk = ndjson([textEvent('answer after variant retry'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    if (spec === 'opencode-go/hy4-flash#none') return { stdout: rawVariant, exitCode: 1 };
+    return { stdout: rawOk, exitCode: 0 };
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'q' });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.model_used, 'opencode-go/hy4-flash');
+  assert.equal(fakeSpawn.calls.length, 2);
+  assert.deepEqual(
+    fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
+    ['opencode-go/hy4-flash#none', 'opencode-go/hy4-flash'],
+  );
+  assert.ok(res.fallback_reasons.some((r) => r.includes('variant_unavailable')));
+});
+
+test('routeImplement: coder 429 -> fallback 1 succeeds with full structured result', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw429 = ndjson([errorEvent('429 Too Many Requests: rate limit exceeded')]);
+  const rawOk = ndjson([textEvent('DONE: changed src/a.js'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    if (modelFromArgs(call.args) === 'opencode-go/deepseek-v4.1-flash#high') {
+      return { stdout: raw429, exitCode: 1 };
+    }
+    return { stdout: rawOk, exitCode: 0 };
+  });
+  const exec = makeFakeExec({
+    'git status --short': { stdout: ' M src/a.js\n' },
+    'git diff --stat': {
+      stdout: ' src/a.js | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n',
+    },
+    'npm test': { stdout: 'all tests passed\n', exitCode: 0 },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: 'Implement X in src/a.js',
+    allowed_files: ['src/a.js'],
+    verify_command: 'npm test',
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 1);
+  assert.equal(res.model_used, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.ok(res.fallback_reasons.some((r) => r.includes('rate_limit_or_quota')));
+  assert.deepEqual([...res.modified_files], ['src/a.js']);
+  assert.match(res.git_diff_stat, /1 file changed/);
+  assert.equal(res.verify_exit_code, 0);
+  assert.equal(res.verify_errors, '');
+  assert.ok(res.summary.includes('DONE: changed src/a.js'));
+  assert.ok(res.summary.length <= 1800);
+  assert.ok(path.isAbsolute(res.log_path));
+  assert.ok(fs.existsSync(res.log_path));
+  assert.equal(typeof res.duration_ms, 'number');
+
+  // Exactly the documented fields, nothing else.
+  assert.deepEqual(Object.keys(res).sort(), [
+    'duration_ms',
+    'fallback_level',
+    'fallback_reasons',
+    'git_diff_stat',
+    'log_path',
+    'model_used',
+    'modified_files',
+    'status',
+    'summary',
+    'verify_errors',
+    'verify_exit_code',
+  ]);
+
+  assert.deepEqual(
+    fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
+    ['opencode-go/deepseek-v4.1-flash#high', 'opencode/deepseek-v4.1-flash-free#high'],
+  );
+  for (const call of fakeSpawn.calls) {
+    assert.equal(call.args[0], 'run');
+    assert.ok(call.args.includes('--auto'));
+    assert.ok(call.args.includes('--archived'));
+    assert.equal(call.args[call.args.indexOf('--format') + 1], 'json');
+    assert.ok(call.args.includes('--standalone'));
+    const prompt = call.args[call.args.length - 1];
+    assert.ok(prompt.includes('Implement X in src/a.js'));
+    assert.ok(prompt.includes('- src/a.js'));
+    assert.ok(prompt.includes('npm test'));
+    assert.match(prompt, /2-Round Circuit Breaker/);
+    assert.match(prompt, /2 consecutive fix rounds/);
+  }
+
+  // Git inspection and verification were executed directly in the workspace.
+  const gitStatusCall = exec.calls.find((c) => c.command === 'git status --short');
+  assert.equal(gitStatusCall.opts.cwd, dir);
+  const gitDiffCall = exec.calls.find((c) => c.command === 'git diff --stat');
+  assert.equal(gitDiffCall.opts.cwd, dir);
+  const verifyCall = exec.calls.find((c) => c.command === 'npm test');
+  assert.equal(verifyCall.opts.cwd, dir);
+  assert.equal(verifyCall.opts.timeoutSec, 300);
+
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /429 Too Many Requests/);
+  assert.match(logText, /DONE: changed src\/a\.js/);
+  assert.match(logText, /1 file changed/);
+  assert.match(logText, /all tests passed/);
+});
+
+test('routeImplement: coder 429 + fallback 1 429 -> fallback 2 succeeds at level 2', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw429 = ndjson([errorEvent('429 rate limit exceeded')]);
+  const rawOk = ndjson([textEvent('FINAL: done by fallback 2'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    if (spec === 'opencode/hy4-flash-free#high') return { stdout: rawOk, exitCode: 0 };
+    return { stdout: raw429, exitCode: 1 };
+  });
+  const exec = makeFakeExec({
+    'git status --short': { stdout: ' M src/b.js\n' },
+    'git diff --stat': { stdout: ' src/b.js | 1 +\n' },
+    'npm test': { stdout: 'ok\n', exitCode: 0 },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: 'Implement Y',
+    allowed_files: ['src/b.js'],
+    verify_command: 'npm test',
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 2);
+  assert.equal(res.model_used, 'opencode/hy4-flash-free#high');
+  assert.equal(res.fallback_reasons.length, 2);
+  assert.ok(res.fallback_reasons.every((r) => r.includes('rate_limit_or_quota')));
+  assert.deepEqual([...res.modified_files], ['src/b.js']);
+  assert.equal(res.verify_exit_code, 0);
+  assert.deepEqual(
+    fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
+    [
+      'opencode-go/deepseek-v4.1-flash#high',
+      'opencode/deepseek-v4.1-flash-free#high',
+      'opencode/hy4-flash-free#high',
+    ],
+  );
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /model attempts \(3\)/);
+  assert.match(logText, /FINAL: done by fallback 2/);
+});
+
+test('routeImplement: large prompt skips fallback 1 whose context hint is too small', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw429 = ndjson([errorEvent('429 Too Many Requests')]);
+  const rawOk = ndjson([textEvent('DEEP_OK'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    if (spec === 'opencode-go/deepseek-v4.1-flash#high') return { stdout: raw429, exitCode: 1 };
+    if (spec === 'opencode/deepseek-v4.1-flash-free#high') {
+      return { stdout: rawOk, exitCode: 0 }; // must never be called
+    }
+    return { stdout: rawOk, exitCode: 0 };
+  });
+  const exec = makeFakeExec({
+    'git status --short': { stdout: '' },
+    'git diff --stat': { stdout: '' },
+    'npm test': { stdout: 'ok\n', exitCode: 0 },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const bigSpec = `Implement the feature.\nContext: ${'x'.repeat(720000)}`; // > 200K estimated tokens
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: bigSpec,
+    allowed_files: ['src/c.js'],
+    verify_command: 'npm test',
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 2);
+  assert.equal(res.model_used, 'opencode/hy4-flash-free#high');
+  assert.deepEqual(
+    fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
+    ['opencode-go/deepseek-v4.1-flash#high', 'opencode/hy4-flash-free#high'],
+  );
+  assert.ok(
+    res.fallback_reasons.some((r) => r.includes('estimated context exceeds 200000')),
+    `reasons: ${JSON.stringify(res.fallback_reasons)}`,
+  );
+  assert.ok(res.fallback_reasons.some((r) => r.includes('fallback_1_deepseek_free')));
+  assert.ok(res.fallback_reasons.some((r) => r.includes('rate_limit_or_quota')));
+});
+
+test('routeImplement: failing verify_command yields verify_failed with concise verify_errors', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const rawOk = ndjson([textEvent('DONE: attempted fix'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: rawOk, exitCode: 0 }));
+  const exec = makeFakeExec({
+    'git status --short': { stdout: ' M src/a.js\n' },
+    'git diff --stat': { stdout: ' src/a.js | 2 +-\n' },
+    'npm test': {
+      exitCode: 1,
+      stdout: 'FAIL src/a.test.js\n',
+      stderr: 'AssertionError: expected 1 to be 2\nError: boom\n',
+    },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: 'Fix the off-by-one',
+    allowed_files: ['src/a.js'],
+    verify_command: 'npm test',
+  });
+
+  assert.equal(res.status, 'verify_failed');
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.model_used, 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(res.verify_exit_code, 1);
+  assert.match(res.verify_errors, /AssertionError/);
+  assert.match(res.verify_errors, /Error: boom/);
+  assert.ok(res.verify_errors.length <= 800);
+  assert.ok(res.summary.includes('DONE: attempted fix'));
+  assert.ok(res.summary.length <= 1800);
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /AssertionError: expected 1 to be 2/);
+  assert.match(logText, /FAIL src\/a\.test\.js/);
+});
+
+test('routeImplement: non-fallback error stops without trying fallback tiers', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const fakeSpawn = makeFakeSpawn(() => ({
+    stdout: ndjson([errorEvent('syntax error while parsing tool call')]),
+    exitCode: 1,
+  }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: 'Do work',
+    allowed_files: ['src/a.js'],
+    verify_command: 'npm test',
+  });
+
+  assert.equal(res.status, 'failed');
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.model_used, 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(fakeSpawn.calls.length, 1);
+  assert.equal(res.verify_exit_code, 0);
+  assert.deepEqual([...res.modified_files], []);
+  assert.equal(res.git_diff_stat, '');
+  assert.match(res.summary, /syntax error while parsing tool call/);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Timeouts & process-group kill
+// ---------------------------------------------------------------------------
+
+test('runOpenCodeProcess kills child on timeout and returns clean timeout status', async () => {
+  let killedSignal = null;
+  const fakeSpawn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.pid = 9999993;
+    child.kill = (signal) => {
+      killedSignal = signal;
+      child.emit('close', null, signal);
+      return true;
+    };
+    return child;
+  };
+
+  const started = Date.now();
+  const res = await runOpenCodeProcess(
+    { args: ['run', '--model', 'x', 'prompt'], cwd: os.tmpdir(), timeoutSec: 0.1, env: {} },
+    { spawn: fakeSpawn },
+  );
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.timedOut, true);
+  assert.equal(res.exitCode, 124);
+  assert.equal(killedSignal, 'SIGKILL');
+  assert.ok(elapsed >= 80 && elapsed < 2000, `elapsed ${elapsed}ms out of range`);
+  assert.equal(res.stdout, '');
+});
+
+test('routeExplore reports timeout cleanly and logs timed_out attempt', async () => {
+  const dir = makeTmpDir();
+  const { configPath, cfg } = writeConfig(dir);
+  cfg.explore.timeout_sec = 0.1;
+  cfg.fallback_chain = [];
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+
+  const fakeSpawn = makeFakeSpawn(() => ({
+    hang: true,
+    onKill: (signal, child) => {
+      child.emit('close', null, signal);
+    },
+  }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'hangs forever' });
+  assert.equal(res.status, 'failed');
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.model_used, 'opencode-go/hy4-flash#none');
+  assert.equal(res.timed_out, true);
+  assert.ok(res.duration_ms >= 80, `duration ${res.duration_ms}ms should reflect timeout`);
+  assert.match(res.summary, /timed out after 0\.1s/);
+  assert.deepEqual(fakeSpawn.calls[0].child.killSignals, ['SIGKILL']);
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /"timed_out": true/);
+  assert.match(logText, /Process timed out after 0\.1s/);
+});
+
+// ---------------------------------------------------------------------------
+// routeVerify
+// ---------------------------------------------------------------------------
+
+test('routeVerify executes a command-like input directly and passes with zero model calls', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const fakeSpawn = makeFakeSpawn(() => {
+    throw new Error('opencode must not be spawned for a passing shell command');
+  });
+  const exec = makeFakeExec({
+    'npm test': { stdout: 'all 12 tests passed\n', stderr: '', exitCode: 0, durationMs: 42 },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeVerify({ workspace_dir: dir, command_or_goal: 'npm test' });
+  assert.equal(res.status, 'passed');
+  assert.equal(res.source, 'shell');
+  assert.equal(res.model_used, null);
+  assert.equal(res.fallback_level, 0);
+  assert.equal(res.exit_code, 0);
+  assert.equal(res.escalated, false);
+  assert.equal(fakeSpawn.calls.length, 0);
+  assert.match(res.summary, /npm test/);
+
+  const direct = exec.calls.find((c) => c.command === 'npm test');
+  assert.equal(direct.opts.cwd, dir);
+  assert.equal(direct.opts.timeoutSec, 300);
+
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /all 12 tests passed/);
+
+  const status = await router.routerStatus();
+  assert.equal(status.last_call.tool, 'route_verify');
+  assert.equal(status.last_call.model_used, null);
+  assert.equal(status.last_call.log_path, res.log_path);
+});
+
+test('routeVerify compresses a failing command through explore and stops when diagnosis is clear', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const diagnosis = 'src/a.js:12-18 null dereference; guard user before access; rerun npm test';
+  const fakeSpawn = makeFakeSpawn(() => ({
+    stdout: ndjson([textEvent(diagnosis), stepFinishEvent()]),
+    exitCode: 0,
+  }));
+  const exec = makeFakeExec({
+    'npm test': {
+      exitCode: 1,
+      stdout: 'FAIL src/a.test.js\n',
+      stderr: 'TypeError: Cannot read properties of undefined (reading "id")\n',
+    },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeVerify({ workspace_dir: dir, command_or_goal: 'npm test' });
+  assert.equal(res.status, 'diagnosed');
+  assert.equal(res.source, 'explore');
+  assert.equal(res.escalated, false);
+  assert.equal(res.exit_code, 1);
+  assert.equal(res.model_used, 'opencode-go/hy4-flash#none');
+  assert.equal(res.fallback_level, 0);
+  assert.ok(res.summary.includes('src/a.js:12-18'));
+  assert.equal(fakeSpawn.calls.length, 1);
+  const exploreArgs = fakeSpawn.calls[0].args;
+  assert.equal(exploreArgs[exploreArgs.indexOf('--agent') + 1], 'plan');
+  const explorePrompt = exploreArgs[exploreArgs.length - 1];
+  assert.match(explorePrompt, /TypeError: Cannot read properties/);
+  assert.match(explorePrompt, /NEEDS_DEEP_DIAGNOSIS/);
+
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /TypeError: Cannot read properties/);
+  assert.match(logText, /FAIL src\/a\.test\.js/);
+});
+
+test('routeVerify escalates to coder when explore requests NEEDS_DEEP_DIAGNOSIS', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    if (spec === 'opencode-go/hy4-flash#none') {
+      return {
+        stdout: ndjson([
+          textEvent('NEEDS_DEEP_DIAGNOSIS\nVisited src/a.js:1-20; root cause spans multiple modules.'),
+          stepFinishEvent(),
+        ]),
+        exitCode: 0,
+      };
+    }
+    return {
+      stdout: ndjson([
+        textEvent('FIXED: removed stale import in src/b.js; tests green'),
+        stepFinishEvent(),
+      ]),
+      exitCode: 0,
+    };
+  });
+  const exec = makeFakeExec({
+    'npm test': { exitCode: 1, stdout: 'FAIL\n', stderr: 'Error: module not found\n' },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeVerify({ workspace_dir: dir, command_or_goal: 'npm test' });
+  assert.equal(res.status, 'diagnosed');
+  assert.equal(res.source, 'coder');
+  assert.equal(res.escalated, true);
+  assert.equal(res.exit_code, 1);
+  assert.equal(res.model_used, 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(res.fallback_level, 0);
+  assert.ok(res.summary.includes('FIXED: removed stale import'));
+  assert.equal(fakeSpawn.calls.length, 2);
+  assert.deepEqual(
+    fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
+    ['opencode-go/hy4-flash#none', 'opencode-go/deepseek-v4.1-flash#high'],
+  );
+  const coderArgs = fakeSpawn.calls[1].args;
+  assert.ok(coderArgs.includes('--auto'));
+  const coderPrompt = coderArgs[coderArgs.length - 1];
+  assert.match(coderPrompt, /L1 analysis/);
+  assert.match(coderPrompt, /NEEDS_DEEP_DIAGNOSIS/);
+  assert.match(coderPrompt, /2 consecutive fix rounds/);
+});
+
+test('routeVerify treats a descriptive goal as non-shell and asks explore first', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  assert.equal(looksLikeShellCommand('确认登录流程在未登录时是否会跳转'), false);
+  assert.equal(looksLikeShellCommand('npm test'), true);
+  assert.equal(looksLikeShellCommand('./scripts/verify.sh --fast'), true);
+
+  const fakeSpawn = makeFakeSpawn(() => ({
+    stdout: ndjson([
+      textEvent('AuthGuard.ts:30-55 redirects unauthenticated users to /login; verified by reading guard logic.'),
+      stepFinishEvent(),
+    ]),
+    exitCode: 0,
+  }));
+  const exec = makeFakeExec();
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeVerify({
+    workspace_dir: dir,
+    command_or_goal: '确认登录流程在未登录时是否会跳转',
+  });
+  assert.equal(res.status, 'diagnosed');
+  assert.equal(res.source, 'explore');
+  assert.equal(res.exit_code, null);
+  assert.equal(res.escalated, false);
+  // No direct shell execution for a descriptive goal.
+  assert.deepEqual(
+    exec.calls.map((c) => c.command),
+    ['opencode service status'],
+  );
+  const prompt = fakeSpawn.calls[0].args[fakeSpawn.calls[0].args.length - 1];
+  assert.match(prompt, /Verification goal/);
+  assert.ok(res.summary.includes('AuthGuard.ts:30-55'));
+});
+
+// ---------------------------------------------------------------------------
+// routerStatus
+// ---------------------------------------------------------------------------
+
+test('routerStatus reports opencode version, live 4-tier config, hot server and last_call', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const rawOk = ndjson([textEvent('status probe summary'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: rawOk, exitCode: 0 }));
+  const exec = makeFakeExec({
+    'opencode --version': { stdout: 'opencode v2.6.7\n' },
+    'opencode service status': { stdout: 'http://127.0.0.1:49374\n' },
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: exec,
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const status = await router.routerStatus();
+  assert.equal(status.status, 'ok');
+  assert.equal(status.opencode_version, 'opencode v2.6.7');
+  assert.deepEqual(status.server, {
+    online: true,
+    url: 'http://127.0.0.1:49374',
+    mode: 'background-service',
+  });
+  assert.equal(status.config_path, path.resolve(configPath));
+  assert.equal(status.log_dir, path.join(dir, 'logs'));
+  assert.equal(status.max_output_chars, 1800);
+
+  assert.equal(status.explore.model, 'opencode-go/hy4-flash');
+  assert.equal(status.explore.variant, 'none');
+  assert.equal(status.explore.model_spec, 'opencode-go/hy4-flash#none');
+  assert.equal(status.explore.reasoning_effort, 'none');
+  assert.equal(status.explore.timeout_sec, 90);
+  assert.equal(status.explore.max_context_hint, 983040);
+
+  assert.equal(status.coder.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(status.coder.variant, 'high');
+  assert.equal(status.coder.model_spec, 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(status.coder.reasoning_effort, 'high');
+  assert.equal(status.coder.timeout_sec, 300);
+  assert.equal(status.coder.max_context_hint, 1000000);
+  assert.equal(status.coder.max_fix_rounds, 2);
+
+  assert.equal(status.fallback_chain.length, 2);
+  assert.equal(status.fallback_chain[0].name, 'fallback_1_deepseek_free');
+  assert.equal(status.fallback_chain[0].level, 1);
+  assert.equal(status.fallback_chain[0].model_spec, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.equal(status.fallback_chain[0].max_context_hint, 200000);
+  assert.equal(status.fallback_chain[1].name, 'fallback_2_unlimited_free');
+  assert.equal(status.fallback_chain[1].level, 2);
+  assert.equal(status.fallback_chain[1].model_spec, 'opencode/hy4-flash-free#high');
+  assert.equal(status.fallback_chain[1].max_context_hint, 983040);
+  assert.equal(status.last_call, null);
+
+  // Hot-edit config without recreating the router.
+  const edited = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  edited.fallback_chain[1].model = 'opencode/next-gen-free';
+  edited.fallback_chain[1].variant = '';
+  fs.writeFileSync(configPath, JSON.stringify(edited, null, 2));
+
+  await router.routeExplore({ workspace_dir: dir, question: 'q' });
+  const status2 = await router.routerStatus();
+  assert.equal(status2.fallback_chain[1].model_spec, 'opencode/next-gen-free');
+  assert.equal(status2.last_call.tool, 'route_explore');
+  assert.equal(status2.last_call.model_used, 'opencode-go/hy4-flash#none');
+  assert.equal(status2.last_call.fallback_level, 0);
+  assert.ok(status2.last_call.log_path);
+  assert.ok(status2.last_call.timestamp);
+  assert.equal(typeof status2.last_call.duration_ms, 'number');
+});
+
+// ---------------------------------------------------------------------------
+// writeFullLog direct checks
+// ---------------------------------------------------------------------------
+
+test('writeFullLog creates the dir, writes timestamped log and returns absolute path', () => {
+  const dir = makeTmpDir();
+  const logDir = path.join(dir, 'nested', 'logs');
+  const logPath = writeFullLog(logDir, 'route_explore', {
+    metadata: { note: 'meta-marker' },
+    request: 'prompt-marker',
+    attempts: [{ level: 0, model: 'm#none', stdout: 'RAW_OUT_MARKER', stderr: 'RAW_ERR_MARKER' }],
+  });
+  assert.ok(path.isAbsolute(logPath));
+  assert.ok(logPath.endsWith('.log'));
+  assert.ok(logPath.startsWith(path.resolve(logDir)));
+  const text = fs.readFileSync(logPath, 'utf8');
+  assert.match(text, /meta-marker/);
+  assert.match(text, /prompt-marker/);
+  assert.match(text, /RAW_OUT_MARKER/);
+  assert.match(text, /RAW_ERR_MARKER/);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Live stdio MCP protocol roundtrip
+// ---------------------------------------------------------------------------
+
+test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/list, tools/call router_status, ping', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const child = spawn(process.execPath, [MCP_PATH], {
+    env: { ...process.env, OPENCODE_ROUTER_CONFIG: configPath, OPENCODE_ROUTER_DEBUG: '' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'router-test-client', version: '1.0.0' },
+      },
+    },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'router_status', arguments: {} } },
+    { jsonrpc: '2.0', id: 4, method: 'ping', params: {} },
+  ];
+  child.stdin.write(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  child.stdin.end();
+
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`MCP server timed out. stdout=${stdout} stderr=${stderr}`));
+    }, 20000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  assert.equal(exitCode, 0, `MCP server stderr: ${stderr}`);
+  const lines = stdout.trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 4, `Expected 4 responses, got: ${stdout}`);
+  const byId = new Map();
+  for (const line of lines) {
+    const msg = JSON.parse(line);
+    assert.equal(msg.jsonrpc, '2.0');
+    byId.set(msg.id, msg);
+  }
+  assert.deepEqual([...byId.keys()].sort(), [1, 2, 3, 4]);
+
+  const init = byId.get(1).result;
+  assert.equal(init.protocolVersion, '2025-03-26');
+  assert.deepEqual(init.capabilities, { tools: {} });
+  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.0.0' });
+
+  const tools = byId.get(2).result.tools;
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    ['route_explore', 'route_implement', 'route_verify', 'router_status'],
+  );
+  for (const tool of tools) {
+    assert.equal(typeof tool.description, 'string');
+    assert.ok(tool.description.length > 10);
+    assert.equal(tool.inputSchema.type, 'object');
+  }
+  const exploreTool = tools.find((t) => t.name === 'route_explore');
+  assert.deepEqual(exploreTool.inputSchema.required, ['question']);
+  const implementTool = tools.find((t) => t.name === 'route_implement');
+  assert.deepEqual(implementTool.inputSchema.required, ['spec']);
+  assert.ok(implementTool.inputSchema.properties.allowed_files);
+
+  const callResult = byId.get(3).result;
+  assert.equal(callResult.isError, false);
+  assert.equal(callResult.content[0].type, 'text');
+  const status = JSON.parse(callResult.content[0].text);
+  assert.equal(status.status, 'ok');
+  assert.equal(status.config_path, path.resolve(configPath));
+  assert.equal(status.explore.model_spec, 'opencode-go/hy4-flash#none');
+  assert.equal(status.coder.model_spec, 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(status.fallback_chain.length, 2);
+  assert.equal(status.fallback_chain[0].model_spec, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.equal(status.fallback_chain[1].model_spec, 'opencode/hy4-flash-free#high');
+  assert.ok('last_call' in status);
+  assert.equal(status.last_call, null);
+  assert.ok(['custom-server', 'background-service', 'standalone'].includes(status.server.mode));
+  assert.ok(typeof status.opencode_version === 'string' && status.opencode_version.length > 0);
+
+  assert.deepEqual(byId.get(4).result, {});
+  assert.equal(stderr.trim(), '');
+});
+
+test('MCP stdio server returns JSON-RPC errors for bad input and unknown tools without corrupting stdout', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const child = spawn(process.execPath, [MCP_PATH], {
+    env: { ...process.env, OPENCODE_ROUTER_CONFIG: configPath, OPENCODE_ROUTER_DEBUG: '' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  const lines = [
+    '{not valid json',
+    JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'does/not/exist' }),
+    JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'nope', arguments: {} } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'route_explore', arguments: { question: '   ' } } }),
+  ];
+  child.stdin.write(`${lines.join('\n')}\n`);
+  child.stdin.end();
+
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`MCP server timed out. stdout=${stdout} stderr=${stderr}`));
+    }, 20000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  assert.equal(exitCode, 0, `MCP server stderr: ${stderr}`);
+  const responses = stdout.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(responses.length, 4);
+  assert.equal(responses[0].error.code, -32700);
+  assert.equal(responses[0].id, null);
+  assert.equal(responses[1].error.code, -32601);
+  assert.equal(responses[1].id, 10);
+  assert.equal(responses[2].id, 11);
+  assert.equal(responses[2].result.isError, true);
+  // Last call reached the router and failed fast on validation (no model call).
+  assert.equal(responses[3].id, 12);
+  assert.equal(responses[3].result.isError, false);
+  const parsed = JSON.parse(responses[3].result.content[0].text);
+  assert.equal(parsed.status, 'failed');
+  assert.equal(parsed.summary, 'question is required');
+});
+
+// ---------------------------------------------------------------------------
+// Prompt-aligned API additions: symbol exports, dependency injection, and a
+// real process-group timeout check through the generic runProcess helper.
+// ---------------------------------------------------------------------------
+
+test('estimatePromptTokens and parseOpenCodeJsonOutput aliases match the contract', () => {
+  assert.equal(estimatePromptTokens(''), 0);
+  assert.equal(estimatePromptTokens('a'.repeat(701)), 201);
+
+  const raw = ndjson([
+    {
+      type: 'text',
+      sessionID: 'ses_alias',
+      part: { type: 'text', text: `Visible ${THINK_OPEN}unclosed hidden` },
+      reasoning_content: 'SECRET_REASONING_FIELD',
+      thinking: 'SECRET_THINKING_FIELD',
+    },
+    stepFinishEvent({ input: 5, output: 6, reasoning: 7, cache: { read: 8, write: 9 } }),
+    errorEvent('429 Too Many Requests'),
+  ]);
+  const parsed = parseOpenCodeJsonOutput(raw);
+  assert.equal(parsed.text, 'Visible');
+  assert.doesNotMatch(JSON.stringify(parsed), /SECRET_|unclosed hidden/);
+  assert.equal(parsed.error, '429 Too Many Requests');
+  assert.equal(parsed.usage.input, 5);
+  assert.equal(parsed.usage.output, 6);
+  assert.equal(parsed.usage.reasoning, 7);
+  assert.equal(parsed.usage.cache_read, 8);
+  assert.equal(parsed.usage.cache_write, 9);
+  assert.equal(parsed.usage.total, 35);
+
+  assert.equal(truncateOutput('abcdef', 0, '/tmp/x.log'), '');
+  assert.equal(truncateOutput('abcdef', -3, '/tmp/x.log'), '');
+
+  const dir = makeTmpDir();
+  const minimalPath = path.join(dir, 'minimal-config.json');
+  fs.writeFileSync(
+    minimalPath,
+    JSON.stringify({ log_dir: '~/ocr-minimal', max_output_chars: 500 }),
+    'utf8',
+  );
+  const cfg = loadConfig(minimalPath);
+  assert.equal(cfg.log_dir, path.join(os.homedir(), 'ocr-minimal'));
+  assert.equal(cfg.max_output_chars, 500);
+  assert.equal(cfg.explore.model, 'opencode-go/hy4-flash');
+  assert.equal(cfg.coder.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(cfg.coder.max_fix_rounds, 2);
+  assert.deepEqual(cfg.fallback_chain, []);
+});
+
+test('createRouter honors injected runProcess, runShell, detectServer, getVersion and now', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw429 = ndjson([errorEvent('429 rate limit exceeded')]);
+  const rawOk = ndjson([
+    textEvent('DONE: injected fallback result'),
+    stepFinishEvent({ input: 8, output: 4, reasoning: 0, cache: { read: 1, write: 2 } }),
+  ]);
+
+  const processCalls = [];
+  const fakeRunProcess = async (command, args, opts = {}) => {
+    processCalls.push({ command, args, opts });
+    const spec = modelFromArgs(args);
+    if (spec === 'opencode-go/deepseek-v4.1-flash#high') {
+      return { exit_code: 1, stdout: raw429, stderr: '', timed_out: false, duration_ms: 3 };
+    }
+    return { exitCode: 0, stdout: rawOk, stderr: '', timedOut: false, durationMs: 4 };
+  };
+
+  const shellCalls = [];
+  const fakeRunShell = async (command, opts = {}) => {
+    shellCalls.push({ command, opts });
+    if (command === 'git status --short') return { exitCode: 0, stdout: ' M src/z.js\n' };
+    if (command === 'git diff --stat') return { exitCode: 0, stdout: ' src/z.js | 2 +-\n' };
+    if (command === 'npm test') return { exitCode: 0, stdout: 'ok\n' };
+    return { exitCode: 0, stdout: '' };
+  };
+
+  let detectCalls = 0;
+  let versionCalls = 0;
+  let clock = 1000;
+  const router = createRouter({
+    configPath,
+    runProcess: fakeRunProcess,
+    runShell: fakeRunShell,
+    detectServer: async () => {
+      detectCalls += 1;
+      return { online: false, url: null, mode: 'standalone' };
+    },
+    getVersion: async () => {
+      versionCalls += 1;
+      return 'opencode v9.9.9';
+    },
+    now: () => {
+      clock += 5;
+      return clock;
+    },
+  });
+
+  const res = await router.routeImplement({
+    workspace_dir: dir,
+    spec: 'Injected dependency implementation',
+    allowed_files: ['src/z.js'],
+    verify_command: 'npm test',
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.model_used, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.equal(res.fallback_level, 1);
+  assert.deepEqual([...res.modified_files], ['src/z.js']);
+  assert.match(res.git_diff_stat, /src\/z\.js/);
+  assert.equal(res.verify_exit_code, 0);
+  assert.ok(res.summary.includes('DONE: injected fallback result'));
+  assert.ok(res.duration_ms >= 5);
+
+  assert.equal(processCalls.length, 2);
+  for (const call of processCalls) {
+    assert.equal(call.command, 'opencode');
+    assert.equal(call.opts.cwd, dir);
+    assert.equal(call.opts.timeoutMs, 300000);
+    assert.ok(call.args.includes('--standalone'));
+    assert.match(call.opts.env.NO_PROXY, /127\.0\.0\.1/);
+    assert.match(call.opts.env.NO_PROXY, /localhost/);
+  }
+  assert.deepEqual(shellCalls.map((c) => c.command), ['git status --short', 'git diff --stat', 'npm test']);
+  assert.equal(shellCalls[2].opts.cwd, dir);
+  assert.equal(shellCalls[2].opts.timeoutSec, 300);
+  assert.equal(detectCalls, 1);
+
+  const status = await router.routerStatus();
+  assert.equal(status.status, 'ok');
+  assert.equal(status.opencode_connected, true);
+  assert.equal(status.opencode_version, 'opencode v9.9.9');
+  assert.deepEqual(status.hot_server, { online: false, url: null, mode: 'standalone' });
+  assert.equal(status.config_path, path.resolve(configPath));
+  assert.equal(status.tiers.explore.model, 'opencode-go/hy4-flash');
+  assert.equal(status.tiers.coder.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(status.tiers.fallback_chain.length, 2);
+  assert.equal(status.max_output_chars, 1800);
+  assert.equal(status.log_dir, path.join(dir, 'logs'));
+  assert.equal(status.last_call.tool, 'route_implement');
+  assert.equal(status.last_call.model_used, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.equal(status.last_call.fallback_level, 1);
+  assert.equal(detectCalls, 2);
+  assert.equal(versionCalls, 1);
+});
+
+test('runProcess kills the real child process group on timeout', async () => {
+  const dir = makeTmpDir();
+  const childPidFile = path.join(dir, 'child.pid');
+  const grandPidFile = path.join(dir, 'grand.pid');
+  const script = `
+    const fs = require('node:fs');
+    const { spawn } = require('node:child_process');
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+    const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid));
+    setInterval(() => {}, 1000);
+  `;
+  const res = await runProcess(process.execPath, ['-e', script], { cwd: dir, timeoutMs: 800 });
+  assert.equal(res.timedOut, true);
+  assert.equal(res.exitCode, 124);
+  assert.ok(res.durationMs < 4000, `duration ${res.durationMs}ms too long`);
+  assert.equal(res.stdout, '');
+
+  const childPid = Number(fs.readFileSync(childPidFile, 'utf8'));
+  const grandPid = Number(fs.readFileSync(grandPidFile, 'utf8'));
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err.code !== 'ESRCH';
+    }
+  };
+  const waitDead = async (pid) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (!isAlive(pid)) return true;
+      await sleep(25);
+    }
+    return false;
+  };
+  try {
+    assert.equal(await waitDead(childPid), true, `child pid ${childPid} still alive`);
+    assert.equal(await waitDead(grandPid), true, `grandchild pid ${grandPid} still alive`);
+  } finally {
+    for (const pid of [childPid, grandPid]) {
+      try {
+        if (pid > 0 && isAlive(pid)) process.kill(pid, 'SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+});
+
+test('routeExplore never leaks reasoning from a failing raw stdout into the summary', async () => {
+  const dir = makeTmpDir();
+  const { configPath, cfg } = writeConfig(dir);
+  cfg.fallback_chain = [];
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+  const raw = ndjson([reasoningEvent('SECRET_FAIL_REASONING')]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, stderr: '', exitCode: 1 }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const res = await router.routeExplore({ workspace_dir: dir, question: 'why did it fail' });
+  assert.equal(res.status, 'failed');
+  assert.doesNotMatch(JSON.stringify(res), /SECRET_FAIL_REASONING/);
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /SECRET_FAIL_REASONING/);
+});

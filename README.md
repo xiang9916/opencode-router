@@ -1,0 +1,127 @@
+# opencode-router
+
+Antigravity 原生插件（`opencode-router`）：把「只读探索」与「编码/测试修复循环」从 L0 主代理卸载到本地 OpenCode CLI，只把结构化、严格截断的摘要回传给 L0，从而保护主上下文窗口。所有思考 / reasoning 内容都会被剥离，完整原始输出保存在日志文件中按需追溯。
+
+## 前置条件
+
+- Node.js ≥ 20（本机验证：v24.24.0），**零第三方依赖**，无需 `npm install`。
+- 已安装并登录 OpenCode CLI（本机验证：`opencode v2.6.7`，`opencode --version` 可用）。
+- 使用到的 OpenCode CLI 能力：
+  - `--model "provider/model#variant"`（`variant` 非空时自动拼接 `#`）
+  - `--format json`（NDJSON 事件流：`step_start` / `text` / `reasoning` / `tool_use` / `step_finish` / `error`）
+  - `--agent plan`（L1 只读探索）、`--auto`（L2 自动批准）、`--archived`（不污染会话列表）
+- 子进程统一使用 `stdio: ['ignore','pipe','pipe']`，并强制向环境变量合并 `NO_PROXY=127.0.0.1,localhost`，避免卡在 stdin 或走代理。
+
+## 四层模型与变体（Variant）映射
+
+| 层级 | 角色 | 模型 `model` | `variant` | `reasoning_effort` | 超时 | 上下文提示 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| L1 | `explore` | `opencode-go/hy4-flash` | `none` | `none` | 90s | 983,040 | 只读探索 + 日志压缩。`hy4-flash` 只暴露 `none` / `high`，**没有 `low`**；`none` 是其最低推理档，因此固定 `#none`。 |
+| L2 | `coder` | `opencode-go/deepseek-v4.1-flash` | `high` | `high` | 300s | 1,000,000 | 实现与修复循环，`max_fix_rounds: 2`（2 轮熔断）。注意模型名不含 `-fast`。 |
+| Fallback 1 | `fallback_1_deepseek_free` | `opencode/deepseek-v4.1-flash-free` | `high` | `high` | 300s | 200,000 | L2 额度/限流/不可用时降级。 |
+| Fallback 2 | `fallback_2_unlimited_free` | `opencode/hy4-flash-free` | `high` | `high` | 300s | 983,040 | 兜底「无限」免费模型。 |
+
+实际下发给 CLI 的模型串由 `formatModelSpec(model, variant)` 生成，例如 `opencode-go/hy4-flash#none`、`opencode-go/deepseek-v4.1-flash#high`，不会出现重复 `#`。
+
+**自动降级规则**：L2 遇到限流/额度（429、rate limit、quota、usage limit、credit 等）、上下文超限（context length、token limit、prompt is too long、200k 等）、服务不可用（502/503/504、model not found、no-route、offline、deprecated、unavailable、connection refused、ECONNREFUSED、ETIMEDOUT 等）时，按 `fallback_chain` 顺序尝试下一层，并在结果里返回 `fallback_level` 与 `fallback_reasons`。调用某个 fallback 前会估算 prompt tokens（`Math.ceil(prompt.length / 3.5)`），若超过该层 `max_context_hint * 0.9` 则直接跳过并记录 `estimated context exceeds <max_context_hint>`。遇到 `Variant unavailable` 时先去掉 `#variant` 同模型重试一次，再决定是否降级。
+
+## 目录结构
+
+```
+opencode-router/
+├── plugin.json                       # Antigravity 插件清单
+├── mcp_config.json                   # MCP 服务注册模板（使用 ${PLUGIN_ROOT}）
+├── router-config.json                # 四层模型 / 截断 / 热服务 / 日志目录（热加载）
+├── scripts/
+│   ├── router_core.mjs               # 核心逻辑（可注入依赖的 createRouter）
+│   └── router_mcp.mjs                # MCP Stdio JSON-RPC 服务（#! 可执行）
+├── rules/AGENTS.md                   # L0 四条硬规则（250–300 words）
+├── skills/hierarchical-route/SKILL.md# /hierarchical-route 四步 SOP
+└── tests/router_core.test.mjs        # node:test 单元 + MCP 实测
+```
+
+## 接入 Antigravity
+
+1. 按 Antigravity 插件方式加载本目录（`plugin.json` 已包含 `name`、`displayName`、`version`、`description`、`suggestedPrompts`）。
+2. MCP 配置直接使用 `mcp_config.json`：其中 `args` 指向 `${PLUGIN_ROOT}/scripts/router_mcp.mjs`，`env.OPENCODE_ROUTER_CONFIG` 指向 `${PLUGIN_ROOT}/router-config.json`。如你的客户端不展开 `${PLUGIN_ROOT}`，替换为 `/Users/xiang/opencode-router` 绝对路径即可。
+3. 也可手动运行验证：
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | node /Users/xiang/opencode-router/scripts/router_mcp.mjs
+```
+
+MCP 工具共 4 个：`route_explore`、`route_implement`、`route_verify`、`router_status`。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
+
+## 热编辑 `router-config.json`
+
+`router-config.json` 在**每次工具调用时都会重新读取**，无需重启 MCP 或 Antigravity：
+
+- `log_dir` 支持 `~` 开头路径（自动展开为当前用户主目录）。
+- 调整 `max_output_chars`（默认 1800）后即时生效。
+- **替换未来的 ∞ 免费模型**：直接改 `fallback_chain` 数组即可。例如把下一期无限免费模型插到首位：
+
+```json
+"fallback_chain": [
+  {
+    "name": "fallback_1_new_unlimited_free",
+    "model": "opencode/your-future-unlimited-free",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 300,
+    "max_context_hint": 1000000
+  },
+  {
+    "name": "fallback_2_unlimited_free",
+    "model": "opencode/hy4-flash-free",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 300,
+    "max_context_hint": 983040
+  }
+]
+```
+
+数组顺序即降级顺序（`fallback_level` 从 1 开始）。`max_context_hint` 用于大 prompt 跳过上下文不足的模型，按新模型的真实窗口填写即可。L1 探索失败时同样复用 `fallback_chain`。
+
+调用 `router_status` 可随时确认当前生效的 `explore` / `coder` / `fallback_chain`、`opencode_version`、`last_call`。
+
+## 加速：常驻热服务
+
+每次冷启动 OpenCode 都要额外初始化，建议常驻一个服务（默认配置 URL 为 `http://127.0.0.1:4096`）：
+
+```bash
+opencode serve --port 4096
+```
+
+路由每次调用都会按以下顺序探测（自定义地址探测超时 800ms，`opencode service status` 超时 2000ms）：
+
+1. `opencode_server_url` 可达 → 传 `--server <url>`（`custom-server`）。
+2. 否则执行 `opencode service status`，若输出 `http://...`（如内置后台服务 `http://127.0.0.1:49374`）→ 不传 `--standalone`，`opencode run` 自动复用（`background-service`）。
+3. 两者都不可达 → 传 `--standalone`，使用私有临时服务（`standalone`）。
+
+## 工具与输出约束
+
+- **`route_explore`**：`--agent plan --archived --format json`，只返回「关键文件路径 + 行号范围 + 核心逻辑摘要」；严格剥离 `reasoning` 事件、`reasoning_content`、`thinking` 与内联 think 标签块；摘要截断到 `min(max_chars, max_output_chars)`，完整原文在 `log_path`。
+- **`route_implement`**：`--auto --archived --format json`；prompt 强制 Spec、`allowed_files` 边界、`verify_command` 与 2 轮熔断；执行后自动运行 `git status --short`、`git diff --stat` 与 `verify_command`。返回且仅返回：`status`、`model_used`、`fallback_level`、`fallback_reasons`、`modified_files`、`git_diff_stat`、`summary`、`verify_exit_code`、`verify_errors`、`log_path`、`duration_ms`。
+- **`route_verify`**：命令形态输入先在 `workspace_dir` 直接执行，退出码 0 立即返回（0 模型 token）；失败或描述性目标先交 L1 压缩日志/定位根因，输出含 `NEEDS_DEEP_DIAGNOSIS` 或 L1 失败时升级到 L2（含降级链与熔断）。
+- **`router_status`**：CLI 版本、实时配置四层映射、热服务状态、`last_call`。
+- **截断**：`truncateOutput` 把日志指针后缀计入预算，总长度严格 `<= max_output_chars`；思考内容永不进入返回摘要，但完整原始 stdout/stderr 会写入 `/tmp/opencode-router-logs/*.log`。
+
+## 测试
+
+```bash
+node --test /Users/xiang/opencode-router/tests/router_core.test.mjs
+```
+
+覆盖：思考剥离（含日志保留原文）、严格截断、双级降级（429 → Fallback 1 → Fallback 2、大 prompt 跳过 Fallback 1、`Variant unavailable` 去变体重试）、进程组超时击杀、`route_verify` 零 token 快速路径与升级、`router_status` 热加载、MCP Stdio 实测往返。
+
+## 卸载与故障排查
+
+- **卸载**：从 Antigravity 移除 `opencode-router` 插件及对应 MCP 条目，删除 `/Users/xiang/opencode-router` 目录；如需清理日志：`rm -rf /tmp/opencode-router-logs`；若自己起了常驻服务，结束 `opencode serve --port 4096` 进程即可。
+- **`status: failed` 且 `fallback_reasons` 全是 429/额度**：确认 OpenCode 账号额度或替换 `fallback_chain` 中的免费模型；查看 `log_path` 的 `attempts` 定位原始错误。
+- **`Variant unavailable`**：确认模型暴露的 variant（`hy4-flash` 只有 `none` / `high`）；路由已自动去 `#variant` 重试一次。
+- **`verify_failed`**：`verify_errors` 是 `verify_command` 原始失败输出的末尾错误行；`summary` 是 L2 的说明，两者矛盾时以 `verify_exit_code` 为准。
+- **2 轮熔断触发**：L2 报告 `BLOCKED`/`NEEDS_HUMAN` 并给出根因假设，L0 应接管根因分析、修订 Spec 后再派发，不要原样重试。
+- **MCP 无响应或 stdout 被污染**：确保启动命令为 `node /Users/xiang/opencode-router/scripts/router_mcp.mjs` 且 `OPENCODE_ROUTER_CONFIG` 指向有效 JSON；JSON 语法错误会在错误信息中给出具体路径。
+- **子进程挂起或服务不可达**：检查 `opencode --version`；`router_status.server.mode` 为 `standalone` 表示未找到热服务（更慢但可用）；超时会自动 SIGKILL 整个进程组并返回退出码 124。
+- **热编辑不生效**：确认修改的是 `router_status.config_path` 指向的文件，而非旧副本；`log_dir` 中的 `~` 会展开到当前用户主目录。

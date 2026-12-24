@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "opencode-router",
+  "displayName": "OpenCode Hierarchical Router",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/xiang9916/opencode-router",
+  "description": "四档分层路由插件：L0 主控规划验收，将大上下文扫仓与编码测试循环卸载给本机 OpenCode CLI（Hy4 Flash + DeepSeek V4.1 Flash + 双级免费兜底）。",
+  "suggestedPrompts": [
+    "检查路由状态，确认 OpenCode 服务与模型配置是否就绪。",
+    "用 /hierarchical-route 拆解并实现这个需求。",
+    "用 route_explore 扫仓，提取关键文件和行号摘要。"
+  ]
+}
