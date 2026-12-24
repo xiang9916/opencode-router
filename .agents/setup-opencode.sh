@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
 export PATH="$HOME/.opencode/bin:$PATH"
 
 # Ensure non-interactive shells source exports in ~/.bashrc
@@ -20,6 +22,27 @@ PATH_LINE='export PATH="$HOME/.opencode/bin:$PATH"'
 if ! grep -qxF "$PATH_LINE" "$HOME/.bashrc" && ! grep -qF '/.opencode/bin' "$HOME/.bashrc"; then
   printf '\n# opencode\n%s\n' "$PATH_LINE" >> "$HOME/.bashrc"
 fi
+
+# Idempotently install the opencode-router executable shim
+mkdir -p "$HOME/.opencode/bin"
+cat > "$HOME/.opencode/bin/opencode-router" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -f "\$PWD/.agents/skills/opencode-router/scripts/router_cli.mjs" ]; then
+  CLI_PATH="\$PWD/.agents/skills/opencode-router/scripts/router_cli.mjs"
+elif [ -f "$SCRIPT_DIR/router_cli.mjs" ]; then
+  CLI_PATH="$SCRIPT_DIR/router_cli.mjs"
+elif [ -f "\$HOME/.opencode-router/scripts/router_cli.mjs" ]; then
+  CLI_PATH="\$HOME/.opencode-router/scripts/router_cli.mjs"
+else
+  echo "opencode-router: router_cli.mjs not found" >&2
+  exit 1
+fi
+
+exec node "\$CLI_PATH" "\$@"
+EOF
+chmod +x "$HOME/.opencode/bin/opencode-router"
 
 # Idempotently write global OpenCode configuration (no secrets)
 mkdir -p "$HOME/.config/opencode"
