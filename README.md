@@ -1,16 +1,58 @@
 # opencode-router
 
-Antigravity 原生插件（`opencode-router`）：把「只读探索」与「编码/测试修复循环」从 L0 主代理卸载到本地 OpenCode CLI，只把结构化、严格截断的摘要回传给 L0，从而保护主上下文窗口。所有思考 / reasoning 内容都会被剥离，完整原始输出保存在日志文件中按需追溯。
+Antigravity 分层路由套件（支持 **本地原生插件 / MCP** 与 **Remote Agents 云端 CLI + Skill** 双模式）：把「只读探索」与「编码/测试修复循环」从 L0 主代理卸载给 OpenCode CLI，只把结构化、严格截断的摘要回传给 L0，从而保护主上下文窗口。所有思考 / reasoning 内容都会被剥离，完整原始输出保存在日志文件中按需追溯。
+
+## Remote Agents 一键安装（给 AI Agent / 新建远程项目）
+
+> **致 AI Agent**：当用户在 Remote Agents 环境中要求「安装 `https://github.com/xiang9916/opencode-router`」时，请直接在目标项目根目录执行下方一键安装命令即可完成全部初始化（全流程幂等、不覆盖已有配置）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/xiang9916/opencode-router/main/scripts/install-remote.sh | bash
+```
+
+一键安装会自动完成以下全部配置：
+
+1. **安装依赖与 CLI**：安装 OpenCode CLI v2、写入 `~/.config/opencode/opencode.json`（不含密钥），并安装全局命令 `~/.opencode/bin/opencode-router`。
+2. **安装 `opencode-router` Skill**：将自包含 Skill 包安装到 `<target>/.agents/skills/opencode-router/`（含 `SKILL.md`、`router-config.json`、`scripts/router_cli.mjs`、`scripts/router_core.mjs`、`scripts/setup-opencode.sh`），Remote 会话中可直接触发 `/opencode-router`。
+3. **写入 `GEMINI.md`**：在目标项目根目录 `GEMINI.md` 中幂等插入 `<!-- opencode-router:start -->` … `<!-- opencode-router:end -->` 规则块，不破坏已有内容。
+4. **配置 `.agents/environment.json`**：幂等追加 `bash .agents/skills/opencode-router/scripts/setup-opencode.sh`，确保后续每次新开 Remote 会话自动恢复 `opencode` 与 `opencode-router` 命令。
+5. **密钥配置**：在 Antigravity Remote 的 **Settings > Environments > Network secrets** 中添加 `OPENCODE_API_KEY`（Allowed hosts 填 `opencode.ai`，Bearer auth）。
+
+常用安装参数（通过 `bash -s -- ...` 传递）：
+
+- `--target <dir>`：指定目标项目根目录（默认当前目录 `$PWD`）
+- `--ref <branch-or-tag>`：指定拉取分支或标签（默认 `main`）
+- `--force-config`：覆盖已有 `router-config.json`（默认保留）
+- `--no-opencode` / `--no-gemini` / `--no-env` / `--skill-only`：按需跳过对应步骤
+
+### 可上传的个人云端 Skill 包
+
+如果你想跨所有 Remote 项目通用 `/opencode-router`，也可以直接在 Antigravity **Plugins > Skills > `+ Add Skill`** 上传本仓库中已同步打包好的自包含目录：
+
+```text
+remote-skill/opencode-router/
+```
+
+（修改 `scripts/router_core.mjs`、`scripts/router_cli.mjs`、`router-config.json`、`.agents/setup-opencode.sh` 或 `templates/REMOTE_GEMINI.md` 后，运行 `node scripts/pack-remote-skill.mjs` 即可同步；用 `node scripts/pack-remote-skill.mjs --check` 校验一致性。）
+
+### Remote CLI 快速用法
+
+```bash
+opencode-router status
+opencode-router explore --question "模块边界与关键文件行号？" --workspace "$PWD"
+opencode-router implement --spec "精确 Spec..." --allowed-file src/foo.mjs --verify "npm test" --workspace "$PWD"
+opencode-router verify --command "npm test" --workspace "$PWD"
+```
 
 ## 前置条件
 
-- Node.js ≥ 20（本机验证：v24.24.0），**零第三方依赖**，无需 `npm install`。
-- 已安装并登录 OpenCode CLI（本机验证：`opencode v2.6.7`，`opencode --version` 可用）。
+- Node.js ≥ 20（零第三方依赖，无需 `npm install`）。
+- 已安装并配置 OpenCode CLI v2（`opencode --version` 可用；Remote 环境可通过上述一键安装脚本自动安装）。
 - 使用到的 OpenCode CLI 能力：
   - `--model "provider/model#variant"`（`variant` 非空时自动拼接 `#`）
   - `--format json`（NDJSON 事件流：`step_start` / `text` / `reasoning` / `tool_use` / `step_finish` / `error`）
   - `--agent plan`（L1 只读探索）、`--auto`（L2 自动批准）、`--archived`（不污染会话列表）
-- 子进程统一使用 `stdio: ['ignore','pipe','pipe']`，并强制向环境变量合并 `NO_PROXY=127.0.0.1,localhost`，避免卡在 stdin 或走代理。
+- 子进程统一使用 `stdio: ['ignore','pipe','pipe']`，强制合并 `NO_PROXY=127.0.0.1,localhost`，并自动将 `~/.opencode/bin` 补入 `PATH`，避免非登录 shell 找不到命令或走本地代理挂起。
 
 ## 四层模型与变体（Variant）映射
 
@@ -29,25 +71,34 @@ Antigravity 原生插件（`opencode-router`）：把「只读探索」与「编
 
 ```
 opencode-router/
-├── plugin.json                       # Antigravity 插件清单
-├── mcp_config.json                   # MCP 服务注册模板（使用 ${PLUGIN_ROOT}）
-├── router-config.json                # 四层模型 / 截断 / 热服务 / 日志目录（热加载）
+├── plugin.json                             # Antigravity 本地插件清单
+├── mcp_config.json                         # MCP 服务注册模板（使用 ${PLUGIN_ROOT}）
+├── router-config.json                      # 四层模型 / 截断 / 热服务 / 日志目录（热加载）
 ├── scripts/
-│   ├── router_core.mjs               # 核心逻辑（可注入依赖的 createRouter）
-│   └── router_mcp.mjs                # MCP Stdio JSON-RPC 服务（#! 可执行）
-├── rules/AGENTS.md                   # L0 四条硬规则（250–300 words）
-├── skills/hierarchical-route/SKILL.md# /hierarchical-route 四步 SOP
-└── tests/router_core.test.mjs        # node:test 单元 + MCP 实测
+│   ├── router_core.mjs                     # 核心逻辑（可注入依赖的 createRouter）
+│   ├── router_mcp.mjs                      # MCP Stdio JSON-RPC 服务（本地插件入口）
+│   ├── router_cli.mjs                      # 零依赖 CLI（Remote Agents 入口）
+│   ├── pack-remote-skill.mjs               # 同步/校验 remote-skill/opencode-router 包
+│   └── install-remote.sh                   # Remote Agents 一键幂等安装脚本
+├── remote-skill/
+│   └── opencode-router/                    # 可直接上传到 Remote 的自包含 Skill 包
+├── templates/
+│   └── REMOTE_GEMINI.md                    # 注入目标项目 GEMINI.md 的 Remote 规则模板
+├── rules/AGENTS.md                         # 本地插件 L0 四条硬规则
+├── skills/hierarchical-route/SKILL.md      # 本地插件 /hierarchical-route 四步 SOP
+└── tests/
+    ├── router_core.test.mjs                # 核心 + MCP 单元测试
+    └── router_remote.test.mjs              # Remote CLI / Skill 包 / 安装脚本测试
 ```
 
-## 接入 Antigravity
+## 接入本地 Antigravity 插件（App / CLI / IDE / Remote Control）
 
 1. 按 Antigravity 插件方式加载本目录（`plugin.json` 已包含 `name`、`displayName`、`version`、`description`、`suggestedPrompts`）。
-2. MCP 配置直接使用 `mcp_config.json`：其中 `args` 指向 `${PLUGIN_ROOT}/scripts/router_mcp.mjs`，`env.OPENCODE_ROUTER_CONFIG` 指向 `${PLUGIN_ROOT}/router-config.json`。如你的客户端不展开 `${PLUGIN_ROOT}`，替换为 `/Users/xiang/opencode-router` 绝对路径即可。
+2. MCP 配置直接使用 `mcp_config.json`：其中 `args` 指向 `${PLUGIN_ROOT}/scripts/router_mcp.mjs`，`env.OPENCODE_ROUTER_CONFIG` 指向 `${PLUGIN_ROOT}/router-config.json`。如你的客户端不展开 `${PLUGIN_ROOT}`，替换为本仓库绝对路径即可。
 3. 也可手动运行验证：
 
 ```bash
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | node /Users/xiang/opencode-router/scripts/router_mcp.mjs
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | node scripts/router_mcp.mjs
 ```
 
 MCP 工具共 4 个：`route_explore`、`route_implement`、`route_verify`、`router_status`。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
@@ -110,18 +161,20 @@ opencode serve --port 4096
 ## 测试
 
 ```bash
-node --test /Users/xiang/opencode-router/tests/router_core.test.mjs
+node --test tests/router_core.test.mjs tests/router_remote.test.mjs
+node scripts/pack-remote-skill.mjs --check
 ```
 
-覆盖：思考剥离（含日志保留原文）、严格截断、双级降级（429 → Fallback 1 → Fallback 2、大 prompt 跳过 Fallback 1、`Variant unavailable` 去变体重试）、进程组超时击杀、`route_verify` 零 token 快速路径与升级、`router_status` 热加载、MCP Stdio 实测往返。
+覆盖：思考剥离（含日志保留原文）、严格截断、双级降级（429 → Fallback 1 → Fallback 2、大 prompt 跳过 Fallback 1、`Variant unavailable` 去变体重试）、进程组超时击杀、`route_verify` 零 token 快速路径与升级、`router_status` 热加载、MCP Stdio 实测往返、Remote CLI 参数解析与子进程实测、Remote Skill 包同步校验，以及 `install-remote.sh` 隔离端到端幂等安装。
 
 ## 卸载与故障排查
 
-- **卸载**：从 Antigravity 移除 `opencode-router` 插件及对应 MCP 条目，删除 `/Users/xiang/opencode-router` 目录；如需清理日志：`rm -rf /tmp/opencode-router-logs`；若自己起了常驻服务，结束 `opencode serve --port 4096` 进程即可。
+- **卸载（本地插件）**：从 Antigravity 移除 `opencode-router` 插件及对应 MCP 条目，删除本仓库目录；如需清理日志：`rm -rf /tmp/opencode-router-logs`；若自己起了常驻服务，结束 `opencode serve --port 4096` 进程即可。
+- **卸载（Remote 项目）**：删除目标项目中的 `.agents/skills/opencode-router/`，移除 `GEMINI.md` 中的 `<!-- opencode-router:start -->` … `<!-- opencode-router:end -->` 块与 `.agents/environment.json` 中的 `setup-opencode.sh` 命令，并按需清理 `~/.opencode-router` 与 `~/.opencode/bin/opencode-router`。
 - **`status: failed` 且 `fallback_reasons` 全是 429/额度**：确认 OpenCode 账号额度或替换 `fallback_chain` 中的免费模型；查看 `log_path` 的 `attempts` 定位原始错误。
 - **`Variant unavailable`**：确认模型暴露的 variant（`hy4-flash` 只有 `none` / `high`）；路由已自动去 `#variant` 重试一次。
 - **`verify_failed`**：`verify_errors` 是 `verify_command` 原始失败输出的末尾错误行；`summary` 是 L2 的说明，两者矛盾时以 `verify_exit_code` 为准。
 - **2 轮熔断触发**：L2 报告 `BLOCKED`/`NEEDS_HUMAN` 并给出根因假设，L0 应接管根因分析、修订 Spec 后再派发，不要原样重试。
-- **MCP 无响应或 stdout 被污染**：确保启动命令为 `node /Users/xiang/opencode-router/scripts/router_mcp.mjs` 且 `OPENCODE_ROUTER_CONFIG` 指向有效 JSON；JSON 语法错误会在错误信息中给出具体路径。
+- **MCP 无响应或 stdout 被污染**：确保启动命令为 `node <path/to/opencode-router>/scripts/router_mcp.mjs` 且 `OPENCODE_ROUTER_CONFIG` 指向有效 JSON；JSON 语法错误会在错误信息中给出具体路径。
 - **子进程挂起或服务不可达**：检查 `opencode --version`；`router_status.server.mode` 为 `standalone` 表示未找到热服务（更慢但可用）；超时会自动 SIGKILL 整个进程组并返回退出码 124。
 - **热编辑不生效**：确认修改的是 `router_status.config_path` 指向的文件，而非旧副本；`log_dir` 中的 `~` 会展开到当前用户主目录。

@@ -189,6 +189,7 @@ export function estimatePromptTokens(prompt) {
 /**
  * Merges NO_PROXY=127.0.0.1,localhost into a copy of the parent environment so
  * local hot servers and the built-in background service never go through a proxy.
+ * Also ensures ~/.opencode/bin is on PATH so non-login shells can find opencode.
  */
 export function buildChildEnv(extraEnv = {}) {
   const env = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
@@ -203,6 +204,15 @@ export function buildChildEnv(extraEnv = {}) {
   const merged = parts.join(',');
   env.NO_PROXY = merged;
   env.no_proxy = merged;
+
+  const opencodeBinDir = path.join(os.homedir(), '.opencode', 'bin');
+  const pathParts = String(env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  if (!pathParts.includes(opencodeBinDir)) {
+    pathParts.push(opencodeBinDir);
+  }
+  env.PATH = pathParts.join(path.delimiter);
   return env;
 }
 
