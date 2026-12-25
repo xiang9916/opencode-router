@@ -19,6 +19,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createStateStore, resolveTierNodeId } from './router_state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,6 +45,16 @@ export const DEFAULT_CODER = {
   timeout_sec: 300,
   max_context_hint: 1000000,
   max_fix_rounds: 2,
+};
+export const DEFAULT_ROUTING_POLICY = {
+  mandatory_delegation: true,
+  max_direct_read_lines: 120,
+};
+export const DEFAULT_DASHBOARD = {
+  enabled: true,
+  host: '127.0.0.1',
+  port: 4098,
+  auto_start: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -157,6 +168,14 @@ export function loadConfig(configPath) {
   const fallbackChain = Array.isArray(parsed.fallback_chain)
     ? parsed.fallback_chain.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
     : [];
+  const routingPolicyObj =
+    parsed.routing_policy && typeof parsed.routing_policy === 'object' && !Array.isArray(parsed.routing_policy)
+      ? parsed.routing_policy
+      : {};
+  const dashboardObj =
+    parsed.dashboard && typeof parsed.dashboard === 'object' && !Array.isArray(parsed.dashboard)
+      ? parsed.dashboard
+      : {};
   return {
     ...parsed,
     explore: { ...DEFAULT_EXPLORE, ...exploreObj },
@@ -168,6 +187,22 @@ export function loadConfig(configPath) {
         ? parsed.opencode_server_url.trim()
         : DEFAULT_SERVER_URL,
     log_dir: expandHome(parsed.log_dir || DEFAULT_LOG_DIR),
+    routing_policy: {
+      mandatory_delegation: routingPolicyObj.mandatory_delegation !== false,
+      max_direct_read_lines: clampPositiveInt(
+        routingPolicyObj.max_direct_read_lines,
+        DEFAULT_ROUTING_POLICY.max_direct_read_lines,
+      ),
+    },
+    dashboard: {
+      enabled: dashboardObj.enabled !== false,
+      host:
+        typeof dashboardObj.host === 'string' && dashboardObj.host.trim()
+          ? dashboardObj.host.trim()
+          : DEFAULT_DASHBOARD.host,
+      port: clampPositiveInt(dashboardObj.port, DEFAULT_DASHBOARD.port),
+      auto_start: dashboardObj.auto_start !== false,
+    },
   };
 }
 
@@ -1274,11 +1309,14 @@ export function createRouter(deps = {}) {
   const nowFn = deps.now || (() => Date.now());
   const configPath = deps.configPath || process.env.OPENCODE_ROUTER_CONFIG || DEFAULT_CONFIG_PATH;
   const serverDeps = { probeUrl: probeUrlImpl, execCommand: execCommandImpl };
+  const stateStore = deps.stateStore || createStateStore({ persist: deps.persistState !== false });
 
   let lastCall = null;
 
   function getConfig() {
-    return loadConfig(configPath);
+    const cfg = loadConfig(configPath);
+    stateStore.setLogDir(cfg.log_dir);
+    return cfg;
   }
 
   async function detectServerNow(cfg) {
@@ -1334,7 +1372,7 @@ export function createRouter(deps = {}) {
     return args;
   }
 
-  async function runTierSequence({ tiers, prompt, mode, workspaceDir, server }) {
+  async function runTierSequence({ tiers, prompt, mode, workspaceDir, server, taskId = null }) {
     const attempts = [];
     const fallbackReasons = [];
     const estimatedTokens = estimatePromptTokens(prompt);
@@ -1343,6 +1381,7 @@ export function createRouter(deps = {}) {
     for (let level = 0; level < tiers.length; level++) {
       const tier = tiers[level];
       const label = tier.name || `level_${level}`;
+      const tierId = resolveTierNodeId(mode, level);
 
       // Context-budget pre-check for fallback entries (never for the primary tier).
       if (level > 0 && tier.max_context_hint && estimatedTokens > Number(tier.max_context_hint) * 0.9) {
@@ -1355,6 +1394,19 @@ export function createRouter(deps = {}) {
           skipped: true,
           reason: `estimated context exceeds ${tier.max_context_hint}`,
         });
+        if (taskId) {
+          stateStore.markAttemptEnd(taskId, {
+            tier_id: tierId,
+            level,
+            name: label,
+            phase: mode,
+            model: formatModelSpec(tier.model, tier.variant),
+            ok: false,
+            skipped: true,
+            reason: `estimated context exceeds ${tier.max_context_hint}`,
+            fallback_reasons: fallbackReasons,
+          });
+        }
         continue;
       }
 
@@ -1365,6 +1417,15 @@ export function createRouter(deps = {}) {
         const spec = formatModelSpec(tier.model, variant);
         const args = buildRunArgs(mode, spec, server, prompt);
         const timeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 300;
+        if (taskId) {
+          stateStore.markAttemptStart(taskId, {
+            tier_id: tierId,
+            level,
+            name: label,
+            phase: mode,
+            model: spec,
+          });
+        }
         let res;
         if (runProcessImpl) {
           try {
@@ -1427,6 +1488,25 @@ export function createRouter(deps = {}) {
           stdout: res.stdout,
           stderr: res.stderr,
         });
+
+        if (taskId) {
+          stateStore.markAttemptEnd(taskId, {
+            tier_id: tierId,
+            level,
+            name: label,
+            phase: mode,
+            model: spec,
+            ok,
+            skipped: false,
+            classification: classification.category,
+            reason: classification.reason,
+            duration_ms: res.durationMs,
+            exit_code: res.exitCode,
+            timed_out: res.timedOut,
+            tokens: parsed.tokens,
+            fallback_reasons: fallbackReasons,
+          });
+        }
 
         if (ok) {
           return {
@@ -1526,6 +1606,15 @@ export function createRouter(deps = {}) {
       cfg.max_output_chars,
     );
     const prompt = buildExplorePrompt({ workspaceDir, question, targetPaths });
+    const task = stateStore.startTask({
+      tool: 'route_explore',
+      input: { question },
+      workspace_dir: workspaceDir,
+      initial_tier: 'L1',
+      initial_model: formatModelSpec(cfg.explore.model, cfg.explore.variant),
+      target_paths: targetPaths,
+      log_dir: cfg.log_dir,
+    });
     const server = await detectServerNow(cfg);
     const seq = await runTierSequence({
       tiers: tierList(cfg, 'explore'),
@@ -1533,6 +1622,7 @@ export function createRouter(deps = {}) {
       mode: 'explore',
       workspaceDir,
       server,
+      taskId: task.id,
     });
     const durationMs = Math.max(0, nowFn() - startedAt);
 
@@ -1546,6 +1636,7 @@ export function createRouter(deps = {}) {
     const logPath = writeFullLog(cfg.log_dir, 'route_explore', {
       duration_ms: durationMs,
       metadata: {
+        task_id: task.id,
         workspace_dir: workspaceDir,
         question,
         target_paths: targetPaths,
@@ -1564,6 +1655,18 @@ export function createRouter(deps = {}) {
       stderr: lastAttempt?.stderr,
     });
     const summary = truncateOutput(summaryText, maxChars, logPath);
+    const timedOut = Boolean(!seq.ok && seq.failure?.result?.timedOut);
+
+    stateStore.finishTask(task.id, {
+      status,
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      fallback_reasons: seq.fallbackReasons,
+      summary,
+      log_path: logPath,
+      duration_ms: durationMs,
+      timed_out: timedOut,
+    });
 
     lastCall = {
       tool: 'route_explore',
@@ -1581,7 +1684,7 @@ export function createRouter(deps = {}) {
       fallback_reasons: seq.fallbackReasons,
       summary,
       session_id: sessionId,
-      timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+      timed_out: timedOut,
       log_path: logPath,
       duration_ms: durationMs,
     };
@@ -1622,6 +1725,16 @@ export function createRouter(deps = {}) {
       verifyCommand,
       maxFixRounds,
     });
+    const task = stateStore.startTask({
+      tool: 'route_implement',
+      input: { spec },
+      workspace_dir: workspaceDir,
+      initial_tier: 'L2',
+      initial_model: formatModelSpec(cfg.coder.model, cfg.coder.variant),
+      allowed_files: allowedFiles,
+      verify_command: verifyCommand || null,
+      log_dir: cfg.log_dir,
+    });
     const server = await detectServerNow(cfg);
     const seq = await runTierSequence({
       tiers: tierList(cfg, 'implement'),
@@ -1629,6 +1742,7 @@ export function createRouter(deps = {}) {
       mode: 'implement',
       workspaceDir,
       server,
+      taskId: task.id,
     });
 
     let status = seq.ok ? 'ok' : 'failed';
@@ -1714,6 +1828,7 @@ export function createRouter(deps = {}) {
     const logPath = writeFullLog(cfg.log_dir, 'route_implement', {
       duration_ms: durationMs,
       metadata: {
+        task_id: task.id,
         workspace_dir: workspaceDir,
         spec,
         allowed_files: allowedFiles,
@@ -1736,6 +1851,21 @@ export function createRouter(deps = {}) {
     });
 
     const summary = truncateOutput(summaryText, cfg.max_output_chars, logPath);
+
+    stateStore.finishTask(task.id, {
+      status,
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      fallback_reasons: seq.fallbackReasons,
+      modified_files: modifiedFiles,
+      git_diff_stat: gitDiffStat,
+      verify_exit_code: verifyExitCode,
+      verify_errors: verifyErrors,
+      summary,
+      log_path: logPath,
+      duration_ms: durationMs,
+      timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+    });
 
     lastCall = {
       tool: 'route_implement',
@@ -1789,6 +1919,16 @@ export function createRouter(deps = {}) {
     const coderTimeoutSec = Number(cfg.coder.timeout_sec) > 0 ? Number(cfg.coder.timeout_sec) : 300;
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
 
+    const task = stateStore.startTask({
+      tool: 'route_verify',
+      input: { command_or_goal: commandOrGoal },
+      workspace_dir: workspaceDir,
+      initial_tier: commandLike ? 'shell' : 'L1',
+      initial_model: commandLike ? 'Direct Shell' : formatModelSpec(cfg.explore.model, cfg.explore.variant),
+      verify_command: commandLike ? commandOrGoal : null,
+      log_dir: cfg.log_dir,
+    });
+
     let direct = null;
     let exitCode = null;
 
@@ -1806,6 +1946,7 @@ export function createRouter(deps = {}) {
         const logPath = writeFullLog(cfg.log_dir, 'route_verify', {
           duration_ms: durationMs,
           metadata: {
+            task_id: task.id,
             workspace_dir: workspaceDir,
             command_or_goal: commandOrGoal,
             mode: 'direct-shell',
@@ -1823,6 +1964,18 @@ export function createRouter(deps = {}) {
           cfg.max_output_chars,
           logPath,
         );
+        stateStore.finishTask(task.id, {
+          status: 'passed',
+          source: 'shell',
+          model_used: null,
+          fallback_level: 0,
+          fallback_reasons: [],
+          verify_exit_code: 0,
+          escalated: false,
+          summary,
+          log_path: logPath,
+          duration_ms: durationMs,
+        });
         lastCall = {
           tool: 'route_verify',
           model_used: null,
@@ -1855,6 +2008,7 @@ export function createRouter(deps = {}) {
       mode: 'explore',
       workspaceDir,
       server,
+      taskId: task.id,
     });
 
     const combinedAttempts = [...exploreSeq.attempts];
@@ -1894,6 +2048,7 @@ export function createRouter(deps = {}) {
         mode: 'implement',
         workspaceDir,
         server,
+        taskId: task.id,
       });
       combinedAttempts.push(...coderSeq.attempts);
       fallbackReasons.push(...coderSeq.fallbackReasons);
@@ -1928,6 +2083,7 @@ export function createRouter(deps = {}) {
     const logPath = writeFullLog(cfg.log_dir, 'route_verify', {
       duration_ms: durationMs,
       metadata: {
+        task_id: task.id,
         workspace_dir: workspaceDir,
         command_or_goal: commandOrGoal,
         command_like: commandLike,
@@ -1957,6 +2113,19 @@ export function createRouter(deps = {}) {
       cfg.max_output_chars,
       logPath,
     );
+
+    stateStore.finishTask(task.id, {
+      status,
+      source,
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      fallback_reasons: fallbackReasons,
+      verify_exit_code: exitCode,
+      escalated,
+      summary,
+      log_path: logPath,
+      duration_ms: durationMs,
+    });
 
     lastCall = {
       tool: 'route_verify',
@@ -2051,6 +2220,11 @@ export function createRouter(deps = {}) {
       opencode_version: opencodeVersion,
       hot_server: server,
       config_path: path.resolve(expandHome(configPath)),
+      routing_policy: cfg.routing_policy,
+      dashboard: {
+        ...cfg.dashboard,
+        url: cfg.dashboard.enabled ? `http://${cfg.dashboard.host}:${cfg.dashboard.port}` : null,
+      },
       tiers: {
         explore: { ...cfg.explore },
         coder: { ...cfg.coder },
@@ -2075,6 +2249,9 @@ export function createRouter(deps = {}) {
     },
     get lastCall() {
       return lastCall;
+    },
+    get stateStore() {
+      return stateStore;
     },
     loadConfig: () => getConfig(),
     routeExplore,

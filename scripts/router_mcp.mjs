@@ -8,8 +8,9 @@
 
 import { createInterface } from 'node:readline';
 import { createRouter } from './router_core.mjs';
+import { createDashboardServer } from './router_dashboard.mjs';
 
-const SERVER_INFO = { name: 'opencode-router', version: '1.0.0' };
+const SERVER_INFO = { name: 'opencode-router', version: '1.1.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const DEBUG = process.env.OPENCODE_ROUTER_DEBUG === '1';
 
@@ -30,6 +31,24 @@ function debugLog(...args) {
 }
 
 const router = createRouter();
+const dashboard = createDashboardServer({ router });
+
+let dashboardAutoStartPromise = null;
+function maybeAutoStartDashboard() {
+  if (process.env.OPENCODE_ROUTER_NO_DASHBOARD === '1') return;
+  try {
+    const cfg = router.loadConfig();
+    if (cfg?.dashboard?.enabled && cfg?.dashboard?.auto_start) {
+      dashboardAutoStartPromise = dashboard.start().catch((err) => {
+        debugLog('dashboard auto-start failed', err?.message || String(err));
+        return dashboard.getInfo();
+      });
+    }
+  } catch (err) {
+    debugLog('dashboard config load failed', err?.message || String(err));
+  }
+}
+maybeAutoStartDashboard();
 
 const TOOLS = [
   {
@@ -114,10 +133,26 @@ const TOOLS = [
   {
     name: 'router_status',
     description:
-      '查看路由器状态：OpenCode CLI 版本、实时热加载的 4 层模型配置（模型、variant、超时、上下文提示）、热服务探测结果（custom-server / background-service / standalone）以及最近一次调用的 last_call。',
+      '查看路由器状态：OpenCode CLI 版本、实时热加载的 4 层模型配置（模型、variant、超时、上下文提示）、热服务探测结果、强制路由策略状态、本地看板地址以及最近一次调用的 last_call。',
     inputSchema: {
       type: 'object',
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'router_dashboard',
+    description:
+      '管理本地插件可视化看板（动态委派拓扑结构 + 实时任务列表 + 日志查看器）。支持 status / start / stop / url 操作，返回看板运行状态、访问 URL 与当前活跃任务数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'start', 'stop', 'url'],
+          description: '操作类型：status（默认）、start、stop 或 url',
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -146,8 +181,32 @@ async function dispatchTool(name, args) {
       return router.routeImplement(args);
     case 'route_verify':
       return router.routeVerify(args);
-    case 'router_status':
-      return router.routerStatus(args);
+    case 'router_status': {
+      if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
+      const status = await router.routerStatus(args);
+      if (status && typeof status === 'object') {
+        status.dashboard = {
+          ...(status.dashboard || {}),
+          ...dashboard.getInfo(),
+        };
+      }
+      return status;
+    }
+    case 'router_dashboard': {
+      if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
+      const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : 'status';
+      if (action === 'start') {
+        return dashboard.start();
+      }
+      if (action === 'stop') {
+        return dashboard.stop();
+      }
+      const info = dashboard.getInfo();
+      if (action === 'url' && !info.running) {
+        return dashboard.start();
+      }
+      return info;
+    }
     default:
       throw Object.assign(new Error(`Unknown tool: ${String(name)}`), { code: 'UNKNOWN_TOOL' });
   }
@@ -259,10 +318,17 @@ rl.on('line', (line) => {
 });
 
 rl.on('close', () => {
-  queue.finally(() => {
-    debugLog('stdin closed; shutting down');
-    process.exitCode = 0;
-  });
+  queue
+    .finally(async () => {
+      try {
+        if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
+        await dashboard.stop();
+      } catch {
+        /* ignore */
+      }
+      debugLog('stdin closed; shutting down');
+      process.exitCode = 0;
+    });
 });
 
 process.on('uncaughtException', (err) => {

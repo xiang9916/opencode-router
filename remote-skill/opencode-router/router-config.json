@@ -34,5 +34,15 @@
   ],
   "max_output_chars": 1800,
   "opencode_server_url": "http://127.0.0.1:4096",
-  "log_dir": "/tmp/opencode-router-logs"
+  "log_dir": "/tmp/opencode-router-logs",
+  "routing_policy": {
+    "mandatory_delegation": true,
+    "max_direct_read_lines": 120
+  },
+  "dashboard": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 4098,
+    "auto_start": true
+  }
 }

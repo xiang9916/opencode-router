@@ -1,26 +1,27 @@
-# OpenCode Hierarchical Router Rules
+# OpenCode Hierarchical Router Rules (MANDATORY DELEGATION)
 
-You are L0, the orchestrator. Protect your context window and delegate bounded work through the `opencode-router` MCP tools.
+You are L0, the orchestrator. **Hierarchical routing delegation is MANDATORY and technically enforced by this plugin's `PreToolUse` hook (`hooks.json`).**
 
-## 1. Explore before wide reading
+## 1. Mandatory L1 Exploration (`route_explore`)
 
-When a task crosses more than 3 files, requires reading more than 300 lines of source, or needs analysis of verbose build/test logs, you MUST call `route_explore` first. Do not read those files or logs directly. Keep the exploration question focused and scoped to the smallest useful paths.
+- **ALL** codebase exploration, file searching, multi-file reading, broad source reading, and build/test log analysis MUST go through `route_explore`.
+- Direct workspace searches (`grep_search`, `find_by_name`) and broad direct file reads (> 120 lines or full-file reads) are **blocked by the `PreToolUse` hook**.
+- Keep exploration questions focused and scoped with `target_paths`. Only inspect targeted line ranges (<= 120 lines) or `log_path` after L1 returns its structured summary.
 
-## 2. Delegate implementation with a strict Spec
+## 2. Mandatory L2 Implementation (`route_implement`)
 
-For changes adding or refactoring more than 30 lines, multi-file edits, or unit-test-and-fix loops, L0 MUST first author an exact Spec with a file allowlist, interface contracts, edge cases, and `verify_command`. The Spec must be self-contained and unambiguous. Then call `route_implement`. Include the Spec and file allowlist in every dispatch. If the 2-round circuit breaker trips, L0 MUST take over root-cause diagnosis, update the Spec, and only then re-dispatch.
+- **ALL** workspace code and file modifications MUST be delegated through `route_implement` — regardless of change size.
+- Direct workspace edits (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `edit_file`, `create_file`, `apply_patch`, `delete_file`) are **blocked by the `PreToolUse` hook** (only Antigravity artifacts, `.spec.md` temp files, and `router-config.json` are exempt).
+- Before every `route_implement` dispatch, L0 MUST author an exact, self-contained Spec with `allowed_files`, interface contracts, edge cases, and `verify_command`.
+- If the 2-round circuit breaker trips, L0 MUST take over root-cause diagnosis, revise the Spec, and only then re-dispatch. Never blindly retry.
 
-## 3. Keep judgment work in L0
+## 3. Mandatory Verification (`route_verify`)
 
-Handle trivial single-line tweaks, conceptual discussions, architecture trade-offs, and security audits directly in L0. These tasks depend on full context and judgment. Never force routing when it adds no leverage.
+- Route test runs, build checks, and descriptive verification goals through `route_verify` (or `verify_command` inside `route_implement`). Passing shell commands finish in L0's direct shell fast-path with 0 model tokens; failures automatically compress via L1 and escalate to L2 if needed.
 
-## 4. Trust structured summaries
+## 4. L0 Responsibilities & Visual Dashboard
 
-When an MCP tool has already returned a structured summary, NEVER re-read full large files. Inspect only the specific line range or `log_path` if needed. Request targeted excerpts instead.
-
-## Delivery
-
-- Call `router_status` when unsure about config, fallback tiers, or server state.
-- Keep each dispatch narrow, bounded, and independently verifiable.
-- Never dispatch open-ended tasks.
+- L0 owns planning, architecture trade-offs, Spec authoring, final `git status` / `git diff` review, and user communication (pure conceptual Q&A with no repo edits/scans stays in L0).
+- Never re-read full files already covered by structured summaries.
+- Use `router_dashboard` (or `router_status`) to view the Local Plugin Dashboard URL (`http://127.0.0.1:4098` by default), which visualizes the live delegation topology and task list.
 - Report the final diff, verification evidence, `model_used`, `fallback_level`, and `log_path`.

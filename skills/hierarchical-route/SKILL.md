@@ -1,23 +1,25 @@
 ---
 name: hierarchical-route
-description: 四档分层路由的 /hierarchical-route 标准作业流程（SOP）。当任务涉及跨 >3 文件扫仓、>300 行阅读、冗长日志分析、>30 行改动、多文件修改或单元测试修复循环时使用；L1 只读摸底，L0 写精确 Spec，L2 分批执行并在 2 轮熔断后交还 L0 根因诊断。
+description: 强制四档分层路由的 /hierarchical-route 标准作业流程（SOP）。所有代码库探索必须走 L1（route_explore）、所有工作区代码改动必须先由 L0 写精确 Spec 再走 L2（route_implement）、所有验证走 route_verify，并配合本地插件可视化看板（router_dashboard）实时监控委派拓扑与任务列表。
 ---
 
-# /hierarchical-route — 四档分层路由 SOP
+# /hierarchical-route — 强制四档分层路由 SOP（Local 插件版）
 
-L0（主控）负责规划、Spec 与终审；L1（`opencode-go/hy4-flash#none`）负责只读探索与日志压缩；L2（`opencode-go/deepseek-v4.1-flash#high`）负责编码、单测与修复循环。L2 不可用时按 `fallback_chain` 自动降级。目标是让 L0 上下文只保留结构化摘要、关键 diff 与验证证据。
+L0（主控）负责规划、精确 Spec 与终审；L1（`opencode-go/hy4-flash#none`）负责只读探索与日志压缩；L2（`opencode-go/deepseek-v4.1-flash#high`）负责编码、单测与修复循环。L2/L1 不可用时按 `fallback_chain` 自动降级。
 
-## 触发与豁免
+## 强制委派策略（Hook 级硬约束）
 
-- 跨 >3 个文件、阅读 >300 行，或分析冗长构建/测试日志 → 先走 L1 摸底。
-- 新增/重构 >30 行、多文件修改，或单测与修复循环 → 先写 Spec，再走 L2 执行。
-- 单行小改、概念讨论、架构权衡、安全审计 → L0 直接处理，不强行路由。
+本插件通过根目录 `hooks.json` 的 `PreToolUse` Hook 强制执行分层路由：
 
-## 1. L1 摸底
+- **强制 L1 探索**：禁止 L0 直接全文件读取（>120 行）或全局搜索工作区；所有扫仓与日志分析必须调用 `route_explore`。
+- **强制 L2 实现**：禁止 L0 直接修改工作区代码文件（不论改动行数）；所有代码修改必须先写 Spec，再调用 `route_implement`。
+- **仅纯概念问答 / 架构讨论 / Artifact 编写**留在 L0 直接完成。
+
+## 1. L1 摸底（强制）
 
 - L0 调用 `route_explore`（`workspace_dir`、`question`，可选 `target_paths`、`max_chars`），查清模块边界、关键文件与行号范围、依赖关系。
 - 路由剥离 reasoning，只返回压缩摘要；完整原文写入 `log_path`。
-- L0 不整文件重读摘要已经覆盖的内容。
+- L0 仅在必要时按行号范围（<= 120 行）定向查看或读取 `log_path`。
 
 ## 2. L0 蓝图
 
@@ -29,21 +31,22 @@ L0 基于摸底摘要产出可验收的 Spec，必须包含：
 - 边界条件与错误路径；
 - `verify_command`：完成后由路由直接执行的权威验证命令。
 
-## 3. L2 分批执行与 2 轮熔断
+## 3. L2 分批执行与 2 轮熔断（强制）
 
 - 独立子任务拆成多次 `route_implement` 调用，每次只下发一个 Spec、文件白名单和 `verify_command`。
 - 路由回收 `modified_files`、`git_diff_stat`、`verify_exit_code`、`verify_errors`，并自动运行验证命令。
-- **2 轮熔断（`max_fix_rounds: 2`）**：同一错误连续 2 轮修复仍失败时立即停止，上报根因线索与已尝试内容，禁止盲目重试。L0 必须接管根因诊断、修订 Spec 后再重新下发，可缩小范围或更换验证方式。
+- **2 轮熔断（`max_fix_rounds: 2`）**：同一错误连续 2 轮修复仍失败时立即停止，上报根因线索与已尝试内容，禁止盲目重试。L0 必须接管根因诊断、修订 Spec 后再重新下发。
 - 额度、上下文或服务错误由路由按 `fallback_chain` 自动降级，返回 `fallback_level` 与 `fallback_reasons`。
 
-## 4. L0 终审
+## 4. L0 终审与看板观测
 
 - 只审查最终 `git diff --stat`、关键 diff hunk 和验证输出，不整文件重读。
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
 - 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`log_path` 与验证证据。
 
-## 辅助工具
+## 辅助工具与本地可视化看板
 
-- `route_verify`：命令直接执行；失败日志或描述性核验交给 L1 压缩，必要时升级 L2。
-- `router_status`：查看 OpenCode 版本、热服务状态、各档模型、变体、超时与 `last_call`。
+- `router_dashboard`：查看/启停本地插件可视化看板（默认 `http://127.0.0.1:4098`），实时展示动态委派拓扑结构（L0 → L1/L2/Direct Shell → Fallback 链）与任务列表/日志详情。
+- `route_verify`：命令直接执行（通过则 0 token）；失败日志或描述性核验交给 L1 压缩，必要时升级 L2。
+- `router_status`：查看 OpenCode 版本、热服务状态、强制路由策略、看板地址、各档模型、变体、超时与 `last_call`。
 - `router-config.json` 每次工具调用热加载，修改后下一次调用即生效。
