@@ -8,10 +8,13 @@
 
 import { createInterface } from 'node:readline';
 import { createRouter } from './router_core.mjs';
-import { createDashboardServer } from './router_dashboard.mjs';
+import { createDashboardServer, DASHBOARD_RESOURCE_URI } from './router_dashboard.mjs';
 
-const SERVER_INFO = { name: 'opencode-router', version: '1.1.0' };
+const SERVER_INFO = { name: 'opencode-router', version: '1.2.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+const MCP_UI_EXTENSION = 'io.modelcontextprotocol/ui';
+const ANTIGRAVITY_UI_EXTENSION = 'com.google.antigravity/ui';
 const DEBUG = process.env.OPENCODE_ROUTER_DEBUG === '1';
 
 function debugLog(...args) {
@@ -143,7 +146,7 @@ const TOOLS = [
   {
     name: 'router_dashboard',
     description:
-      '管理本地插件可视化看板（动态委派拓扑结构 + 实时任务列表 + 日志查看器）。支持 status / start / stop / url 操作，返回看板运行状态、访问 URL 与当前活跃任务数。',
+      '打开或管理本地插件可视化看板（动态委派拓扑结构 + 实时任务列表 + 日志查看器）。支持在 Antigravity 插件面板（侧面板 / 全页）内原生渲染，同时兼容本地 HTTP 端口（status / start / stop / url）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -155,6 +158,81 @@ const TOOLS = [
       },
       additionalProperties: false,
     },
+    _meta: {
+      ui: {
+        resourceUri: DASHBOARD_RESOURCE_URI,
+      },
+      [ANTIGRAVITY_UI_EXTENSION]: {
+        entrypoints: [
+          { type: 'aux_pane', title: 'OpenCode Router' },
+          { type: 'global', title: 'OpenCode Router' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'router_dashboard_state',
+    description: 'Internal MCP App helper: fetch the live delegation topology and task list snapshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
+    name: 'router_dashboard_log',
+    description: 'Internal MCP App helper: fetch a bounded raw log preview for a specific delegation task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: 'Delegation task ID',
+        },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
+    name: 'router_dashboard_clear',
+    description: 'Internal MCP App helper: clear completed delegation tasks and return the refreshed snapshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+];
+
+const RESOURCES = [
+  {
+    uri: DASHBOARD_RESOURCE_URI,
+    name: 'opencode-router-dashboard',
+    title: 'OpenCode Router Dashboard',
+    description:
+      'Dynamic delegation topology, live task list, and raw log inspector for OpenCode Hierarchical Router.',
+    mimeType: MCP_APP_MIME_TYPE,
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
   },
 ];
 
@@ -162,25 +240,29 @@ function jsonRpcError(id, code, message) {
   return { jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } };
 }
 
-function toolResult(id, result, isError = false) {
+function toolResult(id, result, isError = false, structuredContent = undefined) {
+  const payload = {
+    content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }],
+    isError,
+  };
+  if (structuredContent !== undefined) {
+    payload.structuredContent = structuredContent;
+  }
   return {
     jsonrpc: '2.0',
     id,
-    result: {
-      content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }],
-      isError,
-    },
+    result: payload,
   };
 }
 
 async function dispatchTool(name, args) {
   switch (name) {
     case 'route_explore':
-      return router.routeExplore(args);
+      return { text: await router.routeExplore(args) };
     case 'route_implement':
-      return router.routeImplement(args);
+      return { text: await router.routeImplement(args) };
     case 'route_verify':
-      return router.routeVerify(args);
+      return { text: await router.routeVerify(args) };
     case 'router_status': {
       if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
       const status = await router.routerStatus(args);
@@ -190,22 +272,52 @@ async function dispatchTool(name, args) {
           ...dashboard.getInfo(),
         };
       }
-      return status;
+      return { text: status };
     }
     case 'router_dashboard': {
       if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
       const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : 'status';
+      let info;
       if (action === 'start') {
-        return dashboard.start();
+        info = await dashboard.start();
+      } else if (action === 'stop') {
+        info = await dashboard.stop();
+      } else {
+        info = dashboard.getInfo();
+        if (action === 'url' && !info.running) {
+          info = await dashboard.start();
+        }
       }
-      if (action === 'stop') {
-        return dashboard.stop();
-      }
-      const info = dashboard.getInfo();
-      if (action === 'url' && !info.running) {
-        return dashboard.start();
-      }
-      return info;
+      return {
+        text: info,
+        structuredContent: {
+          dashboard: info,
+          snapshot: dashboard.getSnapshot(),
+        },
+      };
+    }
+    case 'router_dashboard_state': {
+      if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
+      const snapshot = dashboard.getSnapshot();
+      return {
+        text: snapshot,
+        structuredContent: { snapshot },
+      };
+    }
+    case 'router_dashboard_log': {
+      const taskId = typeof args?.task_id === 'string' ? args.task_id : '';
+      const logResult = dashboard.getTaskLog(taskId);
+      return {
+        text: logResult,
+        structuredContent: logResult,
+      };
+    }
+    case 'router_dashboard_clear': {
+      const snapshot = dashboard.clearCompleted();
+      return {
+        text: { ok: true, total_tasks: snapshot.tasks?.length ?? 0 },
+        structuredContent: { ok: true, snapshot },
+      };
     }
     default:
       throw Object.assign(new Error(`Unknown tool: ${String(name)}`), { code: 'UNKNOWN_TOOL' });
@@ -237,12 +349,23 @@ async function handleMessage(msg) {
         typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
           ? params.protocolVersion.trim()
           : DEFAULT_PROTOCOL_VERSION;
+      const capabilities = {
+        tools: {},
+        resources: {},
+      };
+      if (params?.capabilities?.extensions?.[MCP_UI_EXTENSION]) {
+        capabilities.extensions = {
+          [MCP_UI_EXTENSION]: {
+            mimeTypes: [MCP_APP_MIME_TYPE],
+          },
+        };
+      }
       return {
         jsonrpc: '2.0',
         id,
         result: {
           protocolVersion,
-          capabilities: { tools: {} },
+          capabilities,
           serverInfo: SERVER_INFO,
         },
       };
@@ -254,6 +377,40 @@ async function handleMessage(msg) {
       return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list':
       return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+    case 'resources/list':
+      return { jsonrpc: '2.0', id, result: { resources: RESOURCES } };
+    case 'resources/read': {
+      const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
+      if (!uri) {
+        return jsonRpcError(id, -32602, 'Invalid params: resources/read requires a string "uri"');
+      }
+      if (uri !== DASHBOARD_RESOURCE_URI) {
+        return jsonRpcError(id, -32002, `Resource not found: ${uri}`);
+      }
+      try {
+        const html = dashboard.getHtml();
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri: DASHBOARD_RESOURCE_URI,
+                mimeType: MCP_APP_MIME_TYPE,
+                text: html,
+                _meta: {
+                  ui: {
+                    prefersBorder: false,
+                  },
+                },
+              },
+            ],
+          },
+        };
+      } catch (err) {
+        return jsonRpcError(id, -32603, `Failed to read dashboard UI resource: ${err?.message || String(err)}`);
+      }
+    }
     case 'tools/call': {
       const name = params.name;
       const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
@@ -261,8 +418,8 @@ async function handleMessage(msg) {
         return toolResult(id, 'Invalid params: tools/call requires a string "name"', true);
       }
       try {
-        const result = await dispatchTool(name, args);
-        return toolResult(id, result, false);
+        const dispatched = await dispatchTool(name, args);
+        return toolResult(id, dispatched.text, false, dispatched.structuredContent);
       } catch (err) {
         debugLog('tools/call failed', name, err?.stack || String(err));
         if (err && err.code === 'UNKNOWN_TOOL') {

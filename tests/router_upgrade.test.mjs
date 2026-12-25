@@ -505,6 +505,140 @@ test('router_mcp: exposes router_dashboard tool and returns dashboard URL in rou
   const statusResp = JSON.parse(responses.find((r) => r.id === 2).result.content[0].text);
   assert.equal(statusResp.routing_policy.mandatory_delegation, true);
   assert.equal(statusResp.dashboard.running, true);
+  assert.equal(statusResp.dashboard.mcp_app_uri, 'ui://opencode-router/dashboard.html');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('router_mcp: supports Antigravity MCP Apps (ui:// resource, aux_pane/global entrypoints, and app-only tools)', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir, {
+    dashboard: { enabled: true, host: '127.0.0.1', port: 0, auto_start: false },
+  });
+  const mcpScript = path.join(REPO_ROOT, 'scripts', 'router_mcp.mjs');
+
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {
+          extensions: {
+            'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+            'com.google.antigravity/ui': { entrypoints: ['aux_pane', 'global', 'file'] },
+          },
+        },
+        clientInfo: { name: 'antigravity-app-test', version: '2.0.0' },
+      },
+    },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} },
+    { jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://opencode-router/dashboard.html' } },
+    { jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'ui://opencode-router/missing.html' } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'echo mcp-app-ok', workspace_dir: tmpDir } } },
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'router_dashboard', arguments: {} } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'router_dashboard_state', arguments: {} } },
+  ];
+
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mcpScript], {
+      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.end(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  });
+
+  assert.equal(out.code, 0);
+  const responses = out.stdout
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  const byId = new Map(responses.map((r) => [r.id, r]));
+
+  // 1. initialize advertises resources and io.modelcontextprotocol/ui extension
+  const initRes = byId.get(1).result;
+  assert.ok(initRes.capabilities.resources);
+  assert.deepEqual(initRes.capabilities.extensions['io.modelcontextprotocol/ui'], {
+    mimeTypes: ['text/html;profile=mcp-app'],
+  });
+
+  // 2. tools/list declares aux_pane + global entrypoints and app-only helper tools
+  const tools = byId.get(2).result.tools;
+  const dashTool = tools.find((t) => t.name === 'router_dashboard');
+  assert.equal(dashTool._meta.ui.resourceUri, 'ui://opencode-router/dashboard.html');
+  assert.deepEqual(dashTool._meta['com.google.antigravity/ui'].entrypoints, [
+    { type: 'aux_pane', title: 'OpenCode Router' },
+    { type: 'global', title: 'OpenCode Router' },
+  ]);
+  for (const helperName of ['router_dashboard_state', 'router_dashboard_log', 'router_dashboard_clear']) {
+    const helper = tools.find((t) => t.name === helperName);
+    assert.ok(helper, `missing app-only helper ${helperName}`);
+    assert.deepEqual(helper._meta.ui.visibility, ['app']);
+  }
+
+  // 3. resources/list and resources/read serve dashboard HTML with MCP App MIME type
+  const resources = byId.get(3).result.resources;
+  assert.equal(resources.length, 1);
+  assert.equal(resources[0].uri, 'ui://opencode-router/dashboard.html');
+  assert.equal(resources[0].mimeType, 'text/html;profile=mcp-app');
+
+  const readContent = byId.get(4).result.contents[0];
+  assert.equal(readContent.uri, 'ui://opencode-router/dashboard.html');
+  assert.equal(readContent.mimeType, 'text/html;profile=mcp-app');
+  assert.match(readContent.text, /ui\/initialize/);
+  assert.match(readContent.text, /router_dashboard_state/);
+
+  // 4. unknown URI returns JSON-RPC error -32002
+  assert.equal(byId.get(5).error.code, -32002);
+
+  // 5. router_dashboard and router_dashboard_state return structuredContent.snapshot with the recorded task
+  const dashCall = byId.get(7).result;
+  assert.ok(dashCall.structuredContent?.snapshot);
+  assert.equal(dashCall.structuredContent.snapshot.tasks.length, 1);
+
+  const stateCall = byId.get(8).result;
+  const taskId = stateCall.structuredContent.snapshot.tasks[0].id;
+  assert.ok(taskId);
+
+  // 6. Test router_dashboard_log and router_dashboard_clear in a follow-up roundtrip
+  const out2 = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mcpScript], {
+      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout }));
+    const reqs2 = [
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'router_dashboard_log', arguments: { task_id: taskId } } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'router_dashboard_clear', arguments: {} } },
+    ];
+    child.stdin.end(`${reqs2.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  });
+
+  assert.equal(out2.code, 0);
+  const res2 = out2.stdout
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  const logStructured = res2.find((r) => r.id === 1).result.structuredContent;
+  assert.equal(logStructured.task_id, taskId);
+  assert.match(logStructured.content, /opencode-router full log/);
+
+  const clearStructured = res2.find((r) => r.id === 2).result.structuredContent;
+  assert.equal(clearStructured.ok, true);
+  assert.equal(clearStructured.snapshot.tasks.length, 0);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

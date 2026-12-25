@@ -2,14 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "opencode-router",
   "displayName": "OpenCode Hierarchical Router",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/xiang9916/opencode-router",
-  "description": "强制分层路由插件 + 本地可视化看板：L0 主控规划验收，通过 PreToolUse Hook 强制将代码探索与编码测试循环卸载给本机 OpenCode CLI（Hy4 Flash + DeepSeek V4.1 Flash + 双级免费兜底），并内置动态委派拓扑与实时任务看板。",
+  "description": "强制分层路由插件 + Antigravity 原生 MCP App 插件看板：L0 主控规划验收，通过 PreToolUse Hook 强制将代码探索与编码测试循环卸载给本机 OpenCode CLI，支持在 Antigravity 插件菜单（侧面板/全页）直接打开动态委派拓扑与实时任务看板。",
   "suggestedPrompts": [
-    "检查路由状态，确认 OpenCode 服务、强制路由策略与本地看板地址。",
-    "打开或查看 router_dashboard，获取动态委派拓扑与任务列表看板地址。",
-    "用 /hierarchical-route 拆解并实现这个需求。",
-    "用 route_explore 扫仓，提取关键文件和行号摘要。"
+    "检查路由状态，确认 OpenCode 服务、强制路由策略与看板状态。",
+    "打开 router_dashboard，在插件面板查看动态委派拓扑与任务列表。",
+    "用 /hierarchical-route 拆解并实现这个需求。"
   ]
 }

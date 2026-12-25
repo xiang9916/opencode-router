@@ -7,9 +7,20 @@
   <style>
     :root {
       --bg: #0a0f1a;
+      --bg-grad: radial-gradient(circle at 15% 0%, #131d33 0%, #0a0f1a 55%);
       --bg-elev: #111827;
       --bg-card: #151e2f;
       --bg-hover: #1b273d;
+      --bg-code: #080d17;
+      --header-bg: rgba(17, 24, 39, 0.85);
+      --panel-head-bg: rgba(21, 30, 47, 0.6);
+      --node-bg: #131c2e;
+      --node-hover: #19253c;
+      --node-selected: #192742;
+      --node-border: #2c3e5e;
+      --edge-idle: #2b3a54;
+      --edge-used: #4b658f;
+      --code-text: #cbd5e1;
       --border: #24324a;
       --border-strong: #334768;
       --text: #e6edf7;
@@ -25,9 +36,38 @@
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
     }
 
+    :root[data-theme="light"] {
+      --bg: #f6f8fb;
+      --bg-grad: radial-gradient(circle at 15% 0%, #edf3ff 0%, #f6f8fb 60%);
+      --bg-elev: #ffffff;
+      --bg-card: #f8fafc;
+      --bg-hover: #eef2f7;
+      --bg-code: #f1f5f9;
+      --header-bg: rgba(255, 255, 255, 0.92);
+      --panel-head-bg: #f8fafc;
+      --node-bg: #ffffff;
+      --node-hover: #f0f7ff;
+      --node-selected: #e6f3ff;
+      --node-border: #cbd5e1;
+      --edge-idle: #cbd5e1;
+      --edge-used: #64748b;
+      --code-text: #1e293b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --cyan: #0284c7;
+      --violet: #7c3aed;
+      --emerald: #059669;
+      --amber: #d97706;
+      --rose: #dc2626;
+      --blue: #2563eb;
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      background: radial-gradient(circle at 15% 0%, #131d33 0%, var(--bg) 55%);
+      background: var(--bg-grad);
       color: var(--text);
       font-family: var(--sans);
       font-size: 13px;
@@ -43,6 +83,13 @@
       flex-direction: column;
       gap: 16px;
     }
+    @media (max-width: 720px) {
+      .app { padding: 12px 12px 24px; gap: 12px; }
+      .header { padding: 10px 12px; }
+      .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; }
+      .search-input { width: 100%; }
+      .task-row { grid-template-columns: 82px 1fr auto; gap: 8px; padding: 9px 10px; }
+    }
 
     /* Header */
     .header {
@@ -52,7 +99,7 @@
       flex-wrap: wrap;
       gap: 12px;
       padding: 14px 18px;
-      background: rgba(17, 24, 39, 0.85);
+      background: var(--header-bg);
       border: 1px solid var(--border);
       border-radius: 12px;
       backdrop-filter: blur(8px);
@@ -167,7 +214,7 @@
       gap: 10px;
       padding: 12px 16px;
       border-bottom: 1px solid var(--border);
-      background: rgba(21, 30, 47, 0.6);
+      background: var(--panel-head-bg);
     }
     .panel-title {
       font-size: 13px;
@@ -200,8 +247,8 @@
       stroke-width: 2;
       transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
     }
-    .edge-path.idle { stroke: #2b3a54; opacity: 0.7; }
-    .edge-path.used { stroke: #4b658f; opacity: 0.9; }
+    .edge-path.idle { stroke: var(--edge-idle); opacity: 0.7; }
+    .edge-path.used { stroke: var(--edge-used); opacity: 0.9; }
     .edge-path.fallback-used { stroke: rgba(251,191,36,0.7); stroke-dasharray: 5 4; }
     .edge-path.escalation-used { stroke: rgba(167,139,250,0.75); stroke-dasharray: 5 4; }
     .edge-path.active {
@@ -218,14 +265,14 @@
 
     .node-group { cursor: pointer; }
     .node-box {
-      fill: #131c2e;
-      stroke: #2c3e5e;
+      fill: var(--node-bg);
+      stroke: var(--node-border);
       stroke-width: 1.5;
       rx: 10;
       transition: stroke 0.2s, fill 0.2s;
     }
-    .node-group:hover .node-box { fill: #19253c; stroke: var(--cyan); }
-    .node-group.selected .node-box { stroke: var(--cyan); stroke-width: 2.2; fill: #192742; }
+    .node-group:hover .node-box { fill: var(--node-hover); stroke: var(--cyan); }
+    .node-group.selected .node-box { stroke: var(--cyan); stroke-width: 2.2; fill: var(--node-selected); }
     .node-group.active .node-box { stroke: var(--cyan); stroke-width: 2; }
     .node-pulse {
       fill: none;
@@ -434,7 +481,7 @@
       gap: 8px;
     }
     .code-box {
-      background: #080d17;
+      background: var(--bg-code);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 10px;
@@ -444,7 +491,7 @@
       word-break: break-word;
       max-height: 220px;
       overflow-y: auto;
-      color: #cbd5e1;
+      color: var(--code-text);
     }
     .filter-chip {
       display: inline-flex;
@@ -473,6 +520,7 @@
       <div class="header-badges">
         <span class="pill enforced" id="policyPill">MANDATORY ROUTING: ON</span>
         <span class="pill live" id="connPill"><span class="dot"></span><span id="connText">LIVE</span></span>
+        <button class="btn btn-sm" id="refreshBtn" title="Refresh snapshot">Refresh</button>
         <button class="btn btn-sm" id="clearBtn" title="Clear completed tasks">Clear History</button>
       </div>
     </header>
@@ -636,7 +684,13 @@
       }
 
       const info = snap.server_info || {};
-      $('subInfo').textContent = `v${info.version || '1.1.0'} · ${info.dashboard_url || window.location.origin} · logs: ${info.log_dir || '/tmp/opencode-router-logs'}`;
+      const originLabel =
+        transport.mode === 'mcp'
+          ? info.dashboard_url
+            ? `MCP App · ${info.dashboard_url}`
+            : 'Antigravity MCP App'
+          : info.dashboard_url || window.location.origin;
+      $('subInfo').textContent = `v${info.version || '1.2.0'} · ${originLabel} · logs: ${info.log_dir || '/tmp/opencode-router-logs'}`;
     }
 
     function computeLayout(nodes) {
@@ -727,8 +781,8 @@
           const pillW = Math.max(26, label.length * 6.5 + 10);
           parts.push(`
             <g transform="translate(${mx - pillW / 2}, ${my - 10})">
-              <rect width="${pillW}" height="18" rx="9" fill="#0d1424" stroke="${edge.active ? (edge.kind === 'fallback' ? '#fbbf24' : '#38bdf8') : '#2d3f5e'}" stroke-width="1" />
-              <text x="${pillW / 2}" y="12.5" text-anchor="middle" fill="${edge.active ? '#e6edf7' : '#94a3b8'}" font-size="10" font-family="var(--mono)">${esc(label)}</text>
+              <rect width="${pillW}" height="18" rx="9" fill="var(--bg-elev)" stroke="${edge.active ? (edge.kind === 'fallback' ? 'var(--amber)' : 'var(--cyan)') : 'var(--border-strong)'}" stroke-width="1" />
+              <text x="${pillW / 2}" y="12.5" text-anchor="middle" fill="${edge.active ? 'var(--text)' : 'var(--text-muted)'}" font-size="10" font-family="var(--mono)">${esc(label)}</text>
             </g>
           `);
         }
@@ -748,15 +802,15 @@
             ${isActive ? `<rect class="node-pulse" x="-3" y="-3" width="${box.w + 6}" height="${box.h + 6}" />` : ''}
             <rect class="node-box" width="${box.w}" height="${box.h}" />
             <rect x="0" y="0" width="4" height="${box.h}" rx="2" fill="${accent}" />
-            <text x="14" y="22" fill="#e6edf7" font-size="12.5" font-weight="600">${esc(node.label)}</text>
+            <text x="14" y="22" fill="var(--text)" font-size="12.5" font-weight="600">${esc(node.label)}</text>
             <rect x="${box.w - 46}" y="9" width="36" height="17" rx="5" fill="${isActive ? 'rgba(56,189,248,0.2)' : 'rgba(139,155,180,0.12)'}" />
-            <text x="${box.w - 28}" y="21" text-anchor="middle" fill="${isActive ? '#38bdf8' : accent}" font-size="10" font-weight="700" font-family="var(--mono)">${esc(node.tier)}</text>
-            <text x="14" y="42" fill="#94a3b8" font-size="10.5" font-family="var(--mono)">${esc(modelShort.slice(0, 27))}</text>
-            <text x="14" y="64" fill="#64748b" font-size="10" font-family="var(--mono)">calls: ${node.total_count} · avg: ${fmtMs(node.avg_duration_ms)}${node.error_count ? ` · err: ${node.error_count}` : ''}</text>
+            <text x="${box.w - 28}" y="21" text-anchor="middle" fill="${isActive ? 'var(--cyan)' : accent}" font-size="10" font-weight="700" font-family="var(--mono)">${esc(node.tier)}</text>
+            <text x="14" y="42" fill="var(--text-muted)" font-size="10.5" font-family="var(--mono)">${esc(modelShort.slice(0, 27))}</text>
+            <text x="14" y="64" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">calls: ${node.total_count} · avg: ${fmtMs(node.avg_duration_ms)}${node.error_count ? ` · err: ${node.error_count}` : ''}</text>
             ${isActive ? `
               <g transform="translate(${box.w - 64}, ${box.h - 22})">
-                <rect width="54" height="16" rx="8" fill="rgba(56,189,248,0.22)" stroke="#38bdf8" stroke-width="0.8" />
-                <text x="27" y="11.5" text-anchor="middle" fill="#38bdf8" font-size="9.5" font-weight="700" font-family="var(--mono)">${node.active_count} LIVE</text>
+                <rect width="54" height="16" rx="8" fill="rgba(56,189,248,0.22)" stroke="var(--cyan)" stroke-width="0.8" />
+                <text x="27" y="11.5" text-anchor="middle" fill="var(--cyan)" font-size="9.5" font-weight="700" font-family="var(--mono)">${node.active_count} LIVE</text>
               </g>
             ` : ''}
           </g>
@@ -975,8 +1029,7 @@
         loadBtn.addEventListener('click', async () => {
           loadBtn.textContent = 'Loading...';
           try {
-            const res = await fetch(`/api/logs/${encodeURIComponent(task.id)}`);
-            const data = await res.json();
+            const data = await fetchTaskLog(task.id);
             state.loadedLogs.set(task.id, data.content || data.error || '(empty log)');
           } catch (err) {
             state.loadedLogs.set(task.id, `Failed to load log: ${err.message}`);
@@ -994,6 +1047,118 @@
       renderInspector();
     }
 
+    // -----------------------------------------------------------------------
+    // Dual-mode Transport: Antigravity MCP Apps Bridge (postMessage) + HTTP/SSE
+    // -----------------------------------------------------------------------
+    const transport = {
+      mode: 'http',
+      nextRpcId: 1,
+      pending: new Map(),
+      pollInFlight: false,
+      pollTimer: null,
+    };
+
+    function applyHostTheme(theme) {
+      if (theme === 'light' || theme === 'dark') {
+        document.documentElement.dataset.theme = theme;
+      }
+    }
+
+    function setConnStatus(online, label) {
+      $('connPill').className = online ? 'pill live' : 'pill offline';
+      $('connText').textContent = label;
+    }
+
+    function extractStructured(toolRes) {
+      if (!toolRes || typeof toolRes !== 'object') return null;
+      if (toolRes.structuredContent && typeof toolRes.structuredContent === 'object') {
+        return toolRes.structuredContent;
+      }
+      const text = toolRes.content?.[0]?.text;
+      if (typeof text === 'string') {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+
+    function applySnapshotPayload(payload) {
+      const snap = payload?.snapshot || (payload?.topology && payload?.tasks ? payload : null);
+      if (!snap) return false;
+      state.snapshot = snap;
+      renderAll();
+      return true;
+    }
+
+    function rpcNotify(method, params) {
+      window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
+    }
+
+    function rpcRequest(method, params, timeoutMs = 8000) {
+      const id = transport.nextRpcId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          transport.pending.delete(id);
+          reject(new Error(`MCP App RPC timeout: ${method}`));
+        }, timeoutMs);
+        transport.pending.set(id, { resolve, reject, timer });
+        window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+      });
+    }
+
+    async function callMcpTool(name, args = {}) {
+      const res = await rpcRequest('tools/call', { name, arguments: args });
+      return extractStructured(res);
+    }
+
+    async function fetchTaskLog(taskId) {
+      if (transport.mode === 'mcp') {
+        const data = await callMcpTool('router_dashboard_log', { task_id: taskId });
+        return data || { error: 'Empty log response' };
+      }
+      const res = await fetch(`/api/logs/${encodeURIComponent(taskId)}`);
+      return res.json();
+    }
+
+    async function refreshSnapshot() {
+      if (transport.mode === 'mcp') {
+        if (transport.pollInFlight) return;
+        transport.pollInFlight = true;
+        try {
+          const data = await callMcpTool('router_dashboard_state', {});
+          if (applySnapshotPayload(data)) {
+            setConnStatus(true, 'MCP APP');
+          }
+        } catch {
+          setConnStatus(false, 'MCP RETRY');
+        } finally {
+          transport.pollInFlight = false;
+        }
+        return;
+      }
+      try {
+        const res = await fetch('/api/state');
+        const snap = await res.json();
+        state.snapshot = snap;
+        setConnStatus(true, 'LIVE');
+        renderAll();
+      } catch {
+        setConnStatus(false, 'OFFLINE');
+      }
+    }
+
+    async function clearCompletedTasks() {
+      if (transport.mode === 'mcp') {
+        const data = await callMcpTool('router_dashboard_clear', {});
+        applySnapshotPayload(data);
+        return;
+      }
+      await fetch('/api/tasks/clear', { method: 'POST' });
+    }
+
     // Wire UI controls
     $('filterTabs').querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1009,8 +1174,12 @@
       renderTaskList();
     });
 
-    $('clearBtn').addEventListener('click', async () => {
-      await fetch('/api/tasks/clear', { method: 'POST' });
+    $('refreshBtn').addEventListener('click', () => {
+      refreshSnapshot().catch(() => {});
+    });
+
+    $('clearBtn').addEventListener('click', () => {
+      clearCompletedTasks().catch(() => {});
     });
 
     // Live elapsed timer tick for running tasks
@@ -1022,34 +1191,95 @@
       });
     }, 500);
 
-    // Connect SSE stream
-    function connectSse() {
+    // Connect standalone HTTP SSE stream
+    function startHttpMode() {
+      transport.mode = 'http';
+      refreshSnapshot().catch(() => {});
       const es = new EventSource('/api/events');
       es.addEventListener('snapshot', (ev) => {
         try {
           state.snapshot = JSON.parse(ev.data);
-          $('connPill').className = 'pill live';
-          $('connText').textContent = 'LIVE';
+          setConnStatus(true, 'LIVE');
           renderAll();
         } catch {
           // ignore malformed event
         }
       });
       es.onerror = () => {
-        $('connPill').className = 'pill offline';
-        $('connText').textContent = 'RECONNECTING';
+        setConnStatus(false, 'RECONNECTING');
       };
     }
 
-    // Initial fetch + live SSE
-    fetch('/api/state')
-      .then((r) => r.json())
-      .then((snap) => {
-        state.snapshot = snap;
-        renderAll();
-      })
-      .catch(() => {});
-    connectSse();
+    // Connect Antigravity / MCP Apps postMessage bridge
+    async function startMcpAppMode() {
+      window.addEventListener('message', (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+
+        if (Object.prototype.hasOwnProperty.call(msg, 'id') && !msg.method) {
+          const entry = transport.pending.get(msg.id);
+          if (!entry) return;
+          transport.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || 'MCP App RPC error'));
+          } else {
+            entry.resolve(msg.result);
+          }
+          return;
+        }
+
+        if (msg.method === 'ping' && Object.prototype.hasOwnProperty.call(msg, 'id')) {
+          window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/host-context-changed') {
+          applyHostTheme(msg.params?.theme);
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/tool-result') {
+          const data = extractStructured(msg.params);
+          if (applySnapshotPayload(data)) {
+            setConnStatus(true, 'MCP APP');
+          }
+        }
+      });
+
+      const initRes = await rpcRequest(
+        'ui/initialize',
+        {
+          appInfo: { name: 'opencode-router-dashboard', version: '1.2.0' },
+          appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
+          protocolVersion: '2026-01-26',
+        },
+        4000,
+      );
+      applyHostTheme(initRes?.hostContext?.theme);
+      rpcNotify('ui/notifications/initialized', {});
+
+      transport.mode = 'mcp';
+      setConnStatus(true, 'MCP APP');
+      await refreshSnapshot();
+
+      transport.pollTimer = setInterval(() => {
+        refreshSnapshot().catch(() => {});
+      }, 1500);
+    }
+
+    const isEmbedded = Boolean(window.parent && window.parent !== window);
+    if (isEmbedded) {
+      startMcpAppMode().catch(() => {
+        if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+          startHttpMode();
+        } else {
+          setConnStatus(false, 'BRIDGE ERROR');
+        }
+      });
+    } else {
+      startHttpMode();
+    }
   </script>
 </body>
 </html>

@@ -18,8 +18,9 @@ import { createRouter, loadConfig, PLUGIN_ROOT } from './router_core.mjs';
 import { createStateStore, STATE_FILENAME } from './router_state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
-const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, 'assets', 'dashboard.html');
-const VERSION = '1.1.0';
+export const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, 'assets', 'dashboard.html');
+export const DASHBOARD_RESOURCE_URI = 'ui://opencode-router/dashboard.html';
+const VERSION = '1.2.0';
 const MAX_LOG_PREVIEW_BYTES = 64 * 1024;
 
 function isInsideDir(targetPath, dirPath) {
@@ -222,33 +223,17 @@ export function createDashboardServer(options = {}) {
 
     if (req.method === 'GET' && pathname.startsWith('/api/logs/')) {
       const taskId = decodeURIComponent(pathname.slice('/api/logs/'.length));
-      const task = stateStore.getTask(taskId);
-      if (!task) {
-        sendJson(res, 404, { error: `Task not found: ${taskId}` });
+      const logResult = getTaskLog(taskId);
+      if (logResult.error) {
+        sendJson(res, logResult.status || 404, { error: logResult.error });
         return;
       }
-      if (!task.log_path) {
-        sendJson(res, 404, { error: 'No log file recorded for this task yet' });
-        return;
-      }
-      const cfg = safeLoadConfig();
-      const preview = readLogPreview(task.log_path, cfg.log_dir);
-      if (preview.error) {
-        sendJson(res, preview.status, { error: preview.error });
-        return;
-      }
-      sendJson(res, 200, {
-        task_id: task.id,
-        log_path: task.log_path,
-        content: preview.content,
-        truncated: preview.truncated,
-        total_bytes: preview.total_bytes,
-      });
+      sendJson(res, 200, logResult);
       return;
     }
 
     if (req.method === 'POST' && pathname === '/api/tasks/clear') {
-      stateStore.clearCompleted();
+      clearCompleted();
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -366,6 +351,41 @@ export function createDashboardServer(options = {}) {
     return getInfo();
   }
 
+  function getHtml() {
+    return fs.readFileSync(DASHBOARD_HTML_PATH, 'utf8');
+  }
+
+  function getTaskLog(taskId) {
+    if (!taskId || typeof taskId !== 'string') {
+      return { error: 'task_id is required', status: 400 };
+    }
+    const cfg = safeLoadConfig();
+    const task = stateStore.getTask(taskId);
+    if (!task) {
+      return { error: `Task not found: ${taskId}`, status: 404 };
+    }
+    if (!task.log_path) {
+      return { error: 'No log file recorded for this task yet', status: 404 };
+    }
+    const preview = readLogPreview(task.log_path, cfg.log_dir);
+    if (preview.error) {
+      return { error: preview.error, status: preview.status || 404 };
+    }
+    return {
+      task_id: task.id,
+      log_path: task.log_path,
+      content: preview.content,
+      truncated: preview.truncated,
+      total_bytes: preview.total_bytes,
+    };
+  }
+
+  function clearCompleted() {
+    safeLoadConfig();
+    stateStore.clearCompleted();
+    return buildSnapshot();
+  }
+
   function getInfo() {
     const tasks = stateStore.getTasks();
     const activeCount = tasks.filter((t) => t.status === 'running').length;
@@ -375,6 +395,7 @@ export function createDashboardServer(options = {}) {
       host: boundHost,
       port: boundPort,
       url: running ? boundUrl : null,
+      mcp_app_uri: DASHBOARD_RESOURCE_URI,
       active_tasks: activeCount,
       total_tasks: tasks.length,
     };
@@ -385,6 +406,9 @@ export function createDashboardServer(options = {}) {
     stop,
     getInfo,
     getSnapshot: buildSnapshot,
+    getHtml,
+    getTaskLog,
+    clearCompleted,
   };
 }
 

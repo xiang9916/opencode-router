@@ -55,14 +55,19 @@ v1.1.0 起，Local 插件与 Remote 版本均默认开启 **强制分层路由�
   - 拦截 L0 直接搜索工作区（`grep_search`、`find_by_name`）以及全文件/超过 `max_direct_read_lines`（默认 120 行）的大范围直读，要求先经 L1 摸底，再按需定向读取行号片段或 `log_path`。
   - 如需临时排查调试，可通过环境变量 `OPENCODE_ROUTER_BYPASS=1` 或将 `router-config.json` 中 `routing_policy.mandatory_delegation` 设为 `false` 关闭拦截。
 
-## Local 插件可视化看板（动态委派拓扑 + 任务列表）
+## Local 插件可视化看板（Antigravity 原生插件面板 + 本地 HTTP 端口双模）
 
-Local 版本内置零依赖 HTTP + SSE 可视化看板（默认地址 `http://127.0.0.1:4098`，可在 `router-config.json` 的 `dashboard` 字段自定义端口与开关）：
+v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps（`io.modelcontextprotocol/ui` + `com.google.antigravity/ui`）**，同时完整保留本地 HTTP + SSE 端口（默认 `http://127.0.0.1:4098`，可在 `router-config.json` 的 `dashboard` 字段自定义端口与开关）：
 
-- **随 MCP 自动启动**：启动 `scripts/router_mcp.mjs` 时自动拉起看板服务（如端口已被已有看板实例占用则自动复用；被其他服务占用则回退到随机空闲端口）。也可单独运行：`node scripts/router_dashboard.mjs --port 4098`。
+- **在 Antigravity 插件位置直接打开（无需切浏览器）**：
+  - 右上角 **`⋮` > `插件` > `OpenCode Router`**（或侧面板 `+` 菜单 / `Overview > Plugins`）→ 以侧面板（`aux_pane`）原生打开；
+  - 左侧边栏 **`Plugins` > `OpenCode Router`** → 以全页（`global`）原生打开；
+  - 对话中调用 `router_dashboard` 工具时也会自动在侧面板展开并刷新；
+  - 内嵌视图通过标准 MCP Apps `postMessage` JSON-RPC 桥接直接调用 app-only 工具（`router_dashboard_state`、`router_dashboard_log`、`router_dashboard_clear`），无需放行外部域名 CSP，并自动适配 Antigravity Light/Dark 主题。
+- **独立浏览器端口兼容**：启动 `scripts/router_mcp.mjs` 时仍会自动拉起本地 HTTP + SSE 看板服务（如端口已被已有看板实例占用则自动复用；被其他服务占用则回退到随机空闲端口）。也可单独运行：`node scripts/router_dashboard.mjs --port 4098`。
 - **动态委派拓扑图（SVG 实时动画）**：直观展示 `L0 Orchestrator` → `L1 Explore` / `L2 Coder` / `Direct Shell` → `Fallback 1..N` 节点与连线；执行中的任务会在节点上闪烁 `LIVE` 徽标并在对应连线上呈现流动粒子动画；点击任意节点即可按该层过滤任务。
-- **实时任务列表与详情面板**：按状态/工具/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志（`/api/logs/:taskId`）。
-- **MCP 管理工具**：新增 `router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`），`router_status` 亦会直接返回看板状态与 URL。
+- **实时任务列表与详情面板**：按状态/工具/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志。
+- **MCP 管理工具**：`router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`，并附带 `ui://opencode-router/dashboard.html` 视图），`router_status` 亦会直接返回看板状态、MCP App URI 与 HTTP URL。
 
 ## 前置条件
 
