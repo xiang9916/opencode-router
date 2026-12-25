@@ -13,6 +13,7 @@ L0（主控）负责规划、精确 Spec 与终审；L1（`opencode-go/hy4-flash
 
 - **强制 L1 探索**：禁止 L0 直接全文件读取（>120 行）或全局搜索工作区；所有扫仓与日志分析必须调用 `route_explore`。
 - **强制 L2 实现**：禁止 L0 直接修改工作区代码文件（不论改动行数）；所有代码修改必须先写 Spec，再调用 `route_implement`。
+- **派发前极简汇报**：每次派出子代理（`route_explore` / `route_implement` / 委派型 `route_verify`）前，顺手用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` 或 `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`）。
 - **仅纯概念问答 / 架构讨论 / Artifact 编写**留在 L0 直接完成。
 
 ## 1. L1 摸底（强制）

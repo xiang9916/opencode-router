@@ -19,9 +19,10 @@ You are L0, the orchestrator. **Hierarchical routing delegation is MANDATORY and
 
 - Route test runs, build checks, and descriptive verification goals through `route_verify` (or `verify_command` inside `route_implement`). Passing shell commands finish in L0's direct shell fast-path with 0 model tokens; failures automatically compress via L1 and escalate to L2 if needed.
 
-## 4. L0 Responsibilities & Visual Dashboard
+## 4. L0 Responsibilities, Pre-Dispatch Brief & Visual Dashboard
 
 - L0 owns planning, architecture trade-offs, Spec authoring, final `git status` / `git diff` review, and user communication (pure conceptual Q&A with no repo edits/scans stays in L0).
+- **Pre-dispatch brief (mandatory)**: Before calling `route_explore`, `route_implement`, or delegated `route_verify`, briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` or `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`).
 - Never re-read full files already covered by structured summaries.
 - Use `router_dashboard` (or `router_status`) to view the Local Plugin Dashboard URL (`http://127.0.0.1:4098` by default), which visualizes the live delegation topology and task list.
 - Report the final diff, verification evidence, `model_used`, `fallback_level`, and `log_path`.

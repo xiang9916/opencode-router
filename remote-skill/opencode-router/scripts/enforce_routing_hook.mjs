@@ -70,6 +70,13 @@ function isInsideDir(targetPath, dirPath) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function formatModelLabel(section, fallbackModel, fallbackVariant) {
+  const model = typeof section?.model === 'string' && section.model.trim() ? section.model.trim() : fallbackModel;
+  const variant = typeof section?.variant === 'string' ? section.variant.trim() : fallbackVariant;
+  if (!variant || model.includes('#')) return model;
+  return `${model}#${variant}`;
+}
+
 function loadPolicyConfig(configPath) {
   const candidates = [];
   if (configPath) candidates.push(configPath);
@@ -90,6 +97,8 @@ function loadPolicyConfig(configPath) {
             ? Math.floor(Number(rp.max_direct_read_lines))
             : DEFAULT_MAX_DIRECT_READ_LINES,
         log_dir: expandHome(parsed?.log_dir || DEFAULT_LOG_DIR),
+        explore_model: formatModelLabel(parsed?.explore, 'opencode-go/hy4-flash', 'none'),
+        coder_model: formatModelLabel(parsed?.coder, 'opencode-go/deepseek-v4.1-flash', 'high'),
         dashboard: {
           enabled: dash.enabled !== false,
           host: typeof dash.host === 'string' && dash.host.trim() ? dash.host.trim() : '127.0.0.1',
@@ -105,6 +114,8 @@ function loadPolicyConfig(configPath) {
     mandatory_delegation: true,
     max_direct_read_lines: DEFAULT_MAX_DIRECT_READ_LINES,
     log_dir: DEFAULT_LOG_DIR,
+    explore_model: 'opencode-go/hy4-flash#none',
+    coder_model: 'opencode-go/deepseek-v4.1-flash#high',
     dashboard: { enabled: true, host: '127.0.0.1', port: 4098 },
   };
 }
@@ -175,6 +186,9 @@ export function evaluateHookPayload(payload = {}, options = {}) {
   }
 
   if (eventName === 'SessionStart') {
+    const exploreModel = policy.explore_model || 'opencode-go/hy4-flash#none';
+    const coderModel = policy.coder_model || 'opencode-go/deepseek-v4.1-flash#high';
+    const briefRule = `- Before dispatching subagent(s), briefly tell the user in one line how many subagents and which model(s) (L1: ${exploreModel}, L2: ${coderModel}).`;
     const msg =
       mode === 'remote'
         ? [
@@ -183,6 +197,7 @@ export function evaluateHookPayload(payload = {}, options = {}) {
             '- All codebase exploration / broad reading MUST use: opencode-router explore',
             '- All workspace file edits MUST use: opencode-router implement',
             '- All test/build verification MUST use: opencode-router verify (or --verify in implement)',
+            briefRule,
             'Direct workspace edits and broad reads in L0 will be blocked by PreToolUse hook.',
           ].join('\n')
         : [
@@ -191,6 +206,7 @@ export function evaluateHookPayload(payload = {}, options = {}) {
             '- All codebase exploration / broad reading MUST use MCP tool: route_explore',
             '- All workspace file edits MUST use MCP tool: route_implement',
             '- All test/build verification MUST use MCP tool: route_verify (or verify_command in route_implement)',
+            briefRule,
             policy.dashboard?.enabled
               ? `- Live delegation topology & task dashboard: http://${policy.dashboard.host}:${policy.dashboard.port} (or call router_dashboard)`
               : '',

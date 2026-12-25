@@ -32,6 +32,7 @@ Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents
 - **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`，L0 直接宽泛读/搜会被 Hook 拦截。
 - **强制 L2 实现**：所有工作区代码改动（不论改动行数）必须先写 Spec，再调用 `opencode-router implement`，L0 直接编辑工作区文件会被 Hook 拦截。
 - **强制验证**：测试/构建核验走 `opencode-router verify` 或 `implement --verify`。
+- **派发前极简汇报**：每次派出子代理（`explore` / `implement` / 委派型 `verify`）前，顺手用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` 或 `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`）。
 - 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理。
 
 ## 四步 SOP

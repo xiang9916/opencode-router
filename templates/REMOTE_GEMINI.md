@@ -29,9 +29,10 @@ opencode-router implement --spec "<spec>" --allowed-file <path> --verify "<comma
 
 - Run test/build checks or descriptive verification goals through `opencode-router verify --command "<cmd>" --workspace "$PWD"` (or `--verify` inside `implement`). Passing shell commands return immediately with 0 model tokens; failures compress via L1 and escalate to L2 if needed.
 
-## Rule 4: L0 Boundaries, Verification, and Secret Safety
+## Rule 4: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
 
 - Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0.
+- **Pre-dispatch brief (mandatory)**: Before dispatching any subagent (`opencode-router explore` / `implement` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` or `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`).
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.

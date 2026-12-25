@@ -49,7 +49,7 @@ opencode-router verify --command "npm test" --workspace "$PWD"
 
 v1.1.0 起，Local 插件与 Remote 版本均默认开启 **强制分层路由委派（`routing_policy.mandatory_delegation: true`）**：
 
-- **规则层**：Local `rules/AGENTS.md` 与 Remote `GEMINI.md` 均声明所有探索走 L1、所有工作区代码修改走 L2、所有验证走 `verify`。
+- **规则层**：Local `rules/AGENTS.md` 与 Remote `GEMINI.md` 均声明所有探索走 L1、所有工作区代码修改走 L2、所有验证走 `verify`，且每次派出子代理前均须用一句话向用户极简汇报派出的子代理数量与使用模型。
 - **Hook 强制层**：Local 通过根目录 `hooks.json`、Remote 通过 `.agents/hooks.json` 挂载 `scripts/enforce_routing_hook.mjs`：
   - 拦截 L0 直接修改工作区文件（`write_to_file`、`replace_file_content`、`edit_file` 等，Artifact、日志目录、`.spec.md` 与 `router-config.json` 豁免）。
   - 拦截 L0 直接搜索工作区（`grep_search`、`find_by_name`）以及全文件/超过 `max_direct_read_lines`（默认 120 行）的大范围直读，要求先经 L1 摸底，再按需定向读取行号片段或 `log_path`。

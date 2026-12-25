@@ -128,6 +128,9 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(localMsg, /route_explore/);
   assert.match(localMsg, /route_implement/);
   assert.match(localMsg, /router_dashboard/);
+  assert.match(localMsg, /Before dispatching subagent\(s\)/);
+  assert.match(localMsg, /opencode-go\/hy4-flash#none/);
+  assert.match(localMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
 
   const remoteOut = evaluateHookPayload(
     { hookEventName: 'SessionStart', cwd: '/workspace' },
@@ -137,6 +140,9 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(remoteMsg, /MANDATORY POLICY/);
   assert.match(remoteMsg, /opencode-router explore/);
   assert.match(remoteMsg, /opencode-router implement/);
+  assert.match(remoteMsg, /Before dispatching subagent\(s\)/);
+  assert.match(remoteMsg, /opencode-go\/hy4-flash#none/);
+  assert.match(remoteMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
 });
 
 test('enforce_routing_hook: PreToolUse denies direct workspace edits and allows artifacts/logs/specs/config', () => {
