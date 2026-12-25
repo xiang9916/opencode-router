@@ -1297,12 +1297,12 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const init = byId.get(1).result;
   assert.equal(init.protocolVersion, '2025-03-26');
   assert.deepEqual(init.capabilities, { tools: {} });
-  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.0.0' });
+  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.1.0' });
 
   const tools = byId.get(2).result.tools;
   assert.deepEqual(
     tools.map((t) => t.name),
-    ['route_explore', 'route_implement', 'route_verify', 'router_status'],
+    ['route_explore', 'route_implement', 'route_verify', 'router_status', 'router_dashboard'],
   );
   for (const tool of tools) {
     assert.equal(typeof tool.description, 'string');

@@ -21,8 +21,17 @@ const FILES = [
     dest: 'remote-skill/opencode-router/scripts/router_core.mjs',
   },
   {
+    src: 'scripts/router_state.mjs',
+    dest: 'remote-skill/opencode-router/scripts/router_state.mjs',
+  },
+  {
     src: 'scripts/router_cli.mjs',
     dest: 'remote-skill/opencode-router/scripts/router_cli.mjs',
+    mode: 0o755,
+  },
+  {
+    src: 'scripts/enforce_routing_hook.mjs',
+    dest: 'remote-skill/opencode-router/scripts/enforce_routing_hook.mjs',
     mode: 0o755,
   },
   {

@@ -8,6 +8,7 @@ FORCE_CONFIG=0
 NO_OPENCODE=0
 NO_GEMINI=0
 NO_ENV=0
+NO_HOOKS=0
 
 usage() {
   cat <<'EOF'
@@ -23,7 +24,8 @@ Options:
   --no-opencode       Skip installing opencode CLI & ~/.config/opencode/opencode.json
   --no-gemini         Skip updating target GEMINI.md
   --no-env            Skip updating target .agents/environment.json
-  --skill-only        Same as --no-opencode --no-gemini --no-env
+  --no-hooks          Skip updating target .agents/hooks.json
+  --skill-only        Same as --no-opencode --no-gemini --no-env --no-hooks
   -h, --help          Print usage and exit 0
 EOF
 }
@@ -81,10 +83,15 @@ while [ "$#" -gt 0 ]; do
       NO_ENV=1
       shift
       ;;
+    --no-hooks)
+      NO_HOOKS=1
+      shift
+      ;;
     --skill-only)
       NO_OPENCODE=1
       NO_GEMINI=1
       NO_ENV=1
+      NO_HOOKS=1
       shift
       ;;
     -h|--help)
@@ -152,8 +159,15 @@ mkdir -p "$SKILL_DEST/scripts" "$SKILL_DEST/references"
 
 cp "$BUNDLE_SRC/SKILL.md" "$SKILL_DEST/SKILL.md"
 cp "$BUNDLE_SRC/scripts/router_core.mjs" "$SKILL_DEST/scripts/router_core.mjs"
+if [ -f "$BUNDLE_SRC/scripts/router_state.mjs" ]; then
+  cp "$BUNDLE_SRC/scripts/router_state.mjs" "$SKILL_DEST/scripts/router_state.mjs"
+fi
 cp "$BUNDLE_SRC/scripts/router_cli.mjs" "$SKILL_DEST/scripts/router_cli.mjs"
 chmod 755 "$SKILL_DEST/scripts/router_cli.mjs"
+if [ -f "$BUNDLE_SRC/scripts/enforce_routing_hook.mjs" ]; then
+  cp "$BUNDLE_SRC/scripts/enforce_routing_hook.mjs" "$SKILL_DEST/scripts/enforce_routing_hook.mjs"
+  chmod 755 "$SKILL_DEST/scripts/enforce_routing_hook.mjs"
+fi
 cp "$BUNDLE_SRC/scripts/setup-opencode.sh" "$SKILL_DEST/scripts/setup-opencode.sh"
 chmod 755 "$SKILL_DEST/scripts/setup-opencode.sh"
 cp "$BUNDLE_SRC/references/GEMINI.template.md" "$SKILL_DEST/references/GEMINI.template.md"
@@ -173,8 +187,15 @@ fi
 # Global fallback runtime
 mkdir -p "$HOME/.opencode-router/scripts" "$HOME/.opencode/bin"
 cp "$SKILL_DEST/scripts/router_core.mjs" "$HOME/.opencode-router/scripts/router_core.mjs"
+if [ -f "$SKILL_DEST/scripts/router_state.mjs" ]; then
+  cp "$SKILL_DEST/scripts/router_state.mjs" "$HOME/.opencode-router/scripts/router_state.mjs"
+fi
 cp "$SKILL_DEST/scripts/router_cli.mjs" "$HOME/.opencode-router/scripts/router_cli.mjs"
 chmod 755 "$HOME/.opencode-router/scripts/router_cli.mjs"
+if [ -f "$SKILL_DEST/scripts/enforce_routing_hook.mjs" ]; then
+  cp "$SKILL_DEST/scripts/enforce_routing_hook.mjs" "$HOME/.opencode-router/scripts/enforce_routing_hook.mjs"
+  chmod 755 "$HOME/.opencode-router/scripts/enforce_routing_hook.mjs"
+fi
 if [ -f "$SKILL_DEST/router-config.json" ]; then
   cp "$SKILL_DEST/router-config.json" "$HOME/.opencode-router/router-config.json"
 fi
@@ -288,6 +309,60 @@ NODE
   ENV_STATUS="updated (${TARGET}/.agents/environment.json)"
 fi
 
+HOOKS_STATUS="skipped (--no-hooks)"
+if [ "$NO_HOOKS" -eq 0 ]; then
+  TARGET="$TARGET" node <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+
+const targetRoot = process.env.TARGET;
+const hooksPath = path.join(targetRoot, '.agents', 'hooks.json');
+const hookKey = 'opencode-router-mandatory-delegation';
+const hookEntry = {
+  enabled: true,
+  SessionStart: [
+    {
+      type: 'command',
+      command: 'node ./skills/opencode-router/scripts/enforce_routing_hook.mjs --mode remote',
+      timeout: 5,
+    },
+  ],
+  PreToolUse: [
+    {
+      matcher:
+        'write_to_file|replace_file_content|multi_replace_file_content|edit_file|create_file|apply_patch|delete_file|view_file|read_file|grep_search|find_by_name',
+      hooks: [
+        {
+          type: 'command',
+          command: 'node ./skills/opencode-router/scripts/enforce_routing_hook.mjs --mode remote',
+          timeout: 5,
+        },
+      ],
+    },
+  ],
+};
+
+let data = {};
+let existingRaw = '';
+if (fs.existsSync(hooksPath)) {
+  existingRaw = fs.readFileSync(hooksPath, 'utf8');
+  const parsed = JSON.parse(existingRaw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${hooksPath} must contain a JSON object`);
+  }
+  data = parsed;
+}
+
+data[hookKey] = hookEntry;
+const updated = `${JSON.stringify(data, null, 2)}\n`;
+if (updated !== existingRaw) {
+  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+  fs.writeFileSync(hooksPath, updated, 'utf8');
+}
+NODE
+  HOOKS_STATUS="updated (${TARGET}/.agents/hooks.json)"
+fi
+
 echo "opencode-router Remote Agents installation complete"
 echo "  source:          ${SOURCE_KIND}"
 echo "  target:          ${TARGET}"
@@ -298,6 +373,7 @@ echo "  CLI shim:        ${HOME}/.opencode/bin/opencode-router"
 echo "  opencode setup:  ${OPENCODE_STATUS}"
 echo "  GEMINI.md:       ${GEMINI_STATUS}"
 echo "  environment.json: ${ENV_STATUS}"
+echo "  hooks.json:      ${HOOKS_STATUS}"
 
 if [ -n "${OPENCODE_API_KEY:-}" ]; then
   echo "  OPENCODE_API_KEY: set"

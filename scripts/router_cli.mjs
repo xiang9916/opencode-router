@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './router_core.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 const USAGE = `Usage: opencode-router <command> [options]
 

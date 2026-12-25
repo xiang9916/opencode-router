@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenCode Hierarchical Router — Plugin Dashboard</title>
+  <style>
+    :root {
+      --bg: #0a0f1a;
+      --bg-elev: #111827;
+      --bg-card: #151e2f;
+      --bg-hover: #1b273d;
+      --border: #24324a;
+      --border-strong: #334768;
+      --text: #e6edf7;
+      --text-muted: #8b9bb4;
+      --text-dim: #60708a;
+      --cyan: #38bdf8;
+      --violet: #a78bfa;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --rose: #f87171;
+      --blue: #60a5fa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at 15% 0%, #131d33 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    .app {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 22px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 14px 18px;
+      background: rgba(17, 24, 39, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      backdrop-filter: blur(8px);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(167,139,250,0.22));
+      border: 1px solid rgba(56,189,248,0.4);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      color: var(--cyan);
+      font-family: var(--mono);
+      font-size: 14px;
+    }
+    .brand h1 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+    .header-badges {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+    }
+    .pill.live { border-color: rgba(52,211,153,0.45); color: var(--emerald); background: rgba(52,211,153,0.08); }
+    .pill.offline { border-color: rgba(248,113,113,0.45); color: var(--rose); background: rgba(248,113,113,0.08); }
+    .pill.enforced { border-color: rgba(56,189,248,0.45); color: var(--cyan); background: rgba(56,189,248,0.08); }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .pill.live .dot { animation: pulse-dot 1.8s infinite; }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .btn {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 5px 11px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--bg-hover); border-color: var(--cyan); }
+    .btn-sm { padding: 3px 8px; font-size: 11px; }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .kpi-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 22px; font-weight: 700; font-family: var(--mono); }
+    .kpi-sub { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
+    .kpi.active-glow { border-color: rgba(56,189,248,0.55); box-shadow: 0 0 18px rgba(56,189,248,0.12); }
+
+    /* Panel */
+    .panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(21, 30, 47, 0.6);
+    }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .panel-hint { font-size: 11px; color: var(--text-muted); }
+
+    /* Topology SVG */
+    .topo-wrap {
+      position: relative;
+      width: 100%;
+      overflow-x: auto;
+      padding: 12px 14px 16px;
+      background:
+        radial-gradient(circle at 1px 1px, rgba(139,155,180,0.08) 1px, transparent 0);
+      background-size: 22px 22px;
+    }
+    svg.topo-svg {
+      display: block;
+      width: 100%;
+      min-width: 820px;
+      height: 330px;
+      user-select: none;
+    }
+    .edge-path {
+      fill: none;
+      stroke-width: 2;
+      transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+    }
+    .edge-path.idle { stroke: #2b3a54; opacity: 0.7; }
+    .edge-path.used { stroke: #4b658f; opacity: 0.9; }
+    .edge-path.fallback-used { stroke: rgba(251,191,36,0.7); stroke-dasharray: 5 4; }
+    .edge-path.escalation-used { stroke: rgba(167,139,250,0.75); stroke-dasharray: 5 4; }
+    .edge-path.active {
+      stroke: var(--cyan);
+      stroke-width: 3;
+      stroke-dasharray: 8 6;
+      animation: flow-dash 0.8s linear infinite;
+      filter: drop-shadow(0 0 6px rgba(56,189,248,0.55));
+    }
+    .edge-path.active.fallback { stroke: var(--amber); filter: drop-shadow(0 0 6px rgba(251,191,36,0.55)); }
+    @keyframes flow-dash {
+      to { stroke-dashoffset: -28; }
+    }
+
+    .node-group { cursor: pointer; }
+    .node-box {
+      fill: #131c2e;
+      stroke: #2c3e5e;
+      stroke-width: 1.5;
+      rx: 10;
+      transition: stroke 0.2s, fill 0.2s;
+    }
+    .node-group:hover .node-box { fill: #19253c; stroke: var(--cyan); }
+    .node-group.selected .node-box { stroke: var(--cyan); stroke-width: 2.2; fill: #192742; }
+    .node-group.active .node-box { stroke: var(--cyan); stroke-width: 2; }
+    .node-pulse {
+      fill: none;
+      stroke: var(--cyan);
+      stroke-width: 2;
+      rx: 12;
+      opacity: 0;
+      animation: node-ring 1.8s ease-out infinite;
+    }
+    @keyframes node-ring {
+      0% { opacity: 0.75; stroke-width: 2.5; }
+      100% { opacity: 0; stroke-width: 8; }
+    }
+
+    /* Main split: Task List + Detail Inspector */
+    .workspace-split {
+      display: grid;
+      grid-template-columns: 1fr 430px;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1120px) {
+      .workspace-split { grid-template-columns: 1fr; }
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      background: transparent;
+      color: var(--text-muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tab:hover { color: var(--text); background: var(--bg-card); }
+    .tab.active {
+      color: var(--cyan);
+      background: rgba(56,189,248,0.1);
+      border-color: rgba(56,189,248,0.35);
+    }
+    .search-input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      width: 220px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--cyan); }
+
+    .task-list {
+      max-height: 560px;
+      overflow-y: auto;
+    }
+    .task-row {
+      display: grid;
+      grid-template-columns: 96px 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 11px 14px;
+      border-bottom: 1px solid rgba(36, 50, 74, 0.65);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .task-row:hover { background: var(--bg-hover); }
+    .task-row.selected { background: rgba(56,189,248,0.09); border-left: 3px solid var(--cyan); padding-left: 11px; }
+    .task-main { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+    .task-title {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .task-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+    .task-right {
+      text-align: right;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 3px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    /* Status & Tool badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .st-running { color: var(--cyan); background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.4); }
+    .st-ok, .st-passed, .st-diagnosed { color: var(--emerald); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.35); }
+    .st-verify_failed { color: var(--amber); background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.38); }
+    .st-failed { color: var(--rose); background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.38); }
+
+    .tool-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(139,155,180,0.12);
+      color: var(--text);
+      font-size: 10px;
+    }
+    .tool-explore { color: var(--violet); background: rgba(167,139,250,0.14); }
+    .tool-implement { color: var(--emerald); background: rgba(52,211,153,0.14); }
+    .tool-verify { color: var(--blue); background: rgba(96,165,250,0.14); }
+
+    .route-pill {
+      color: #c5d4ea;
+      background: rgba(36,50,74,0.7);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+    .route-pill.fb { color: var(--amber); background: rgba(251,191,36,0.12); }
+
+    .spinner {
+      width: 9px;
+      height: 9px;
+      border: 1.8px solid rgba(56,189,248,0.3);
+      border-top-color: var(--cyan);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Detail Inspector */
+    .detail-body {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-height: 615px;
+      overflow-y: auto;
+    }
+    .empty-state {
+      padding: 36px 18px;
+      text-align: center;
+      color: var(--text-muted);
+    }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 6px 10px;
+      font-size: 12px;
+    }
+    .kv-k { color: var(--text-muted); }
+    .kv-v { font-family: var(--mono); word-break: break-all; }
+    .section-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 6px;
+    }
+    .attempt-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .attempt-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .attempt-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .code-box {
+      background: #080d17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+      color: #cbd5e1;
+    }
+    .filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: rgba(56,189,248,0.14);
+      border: 1px solid rgba(56,189,248,0.4);
+      color: var(--cyan);
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-icon">OR</div>
+        <div>
+          <h1>OpenCode Hierarchical Router — Plugin Dashboard</h1>
+          <div class="brand-sub" id="subInfo">Connecting to local router...</div>
+        </div>
+      </div>
+      <div class="header-badges">
+        <span class="pill enforced" id="policyPill">MANDATORY ROUTING: ON</span>
+        <span class="pill live" id="connPill"><span class="dot"></span><span id="connText">LIVE</span></span>
+        <button class="btn btn-sm" id="clearBtn" title="Clear completed tasks">Clear History</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid" id="kpiGrid">
+      <div class="kpi" id="kpiRunning">
+        <span class="kpi-label">Active Delegations</span>
+        <span class="kpi-val" id="mRunning">0</span>
+        <span class="kpi-sub">in-flight tasks</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Total Dispatches</span>
+        <span class="kpi-val" id="mTotal">0</span>
+        <span class="kpi-sub" id="mShellSub">0 shell fast-path</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Success Rate</span>
+        <span class="kpi-val" id="mSuccess">100%</span>
+        <span class="kpi-sub" id="mFailedSub">0 failed</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Fallback Triggers</span>
+        <span class="kpi-val" id="mFallback">0</span>
+        <span class="kpi-sub">auto-degraded calls</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Avg Latency</span>
+        <span class="kpi-val" id="mAvgMs">0ms</span>
+        <span class="kpi-sub">completed tasks</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Subagent Tokens</span>
+        <span class="kpi-val" id="mTokens">0</span>
+        <span class="kpi-sub" id="mTokenSub">0 in / 0 out</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span>Dynamic Delegation Topology</span>
+          <span id="nodeFilterBadge"></span>
+        </div>
+        <span class="panel-hint">Click any node to filter tasks · Animated edges indicate live in-flight delegations</span>
+      </div>
+      <div class="topo-wrap">
+        <svg class="topo-svg" id="topoSvg" viewBox="0 0 1120 330" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+    </section>
+
+    <section class="workspace-split">
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Delegation Task List</div>
+          <span class="panel-hint" id="taskCountHint">0 tasks</span>
+        </div>
+        <div class="toolbar">
+          <div class="tabs" id="filterTabs">
+            <button class="tab active" data-filter="all">All</button>
+            <button class="tab" data-filter="running">Running</button>
+            <button class="tab" data-filter="explore">Explore (L1)</button>
+            <button class="tab" data-filter="implement">Implement (L2)</button>
+            <button class="tab" data-filter="verify">Verify</button>
+            <button class="tab" data-filter="issues">Fallback / Failed</button>
+          </div>
+          <input class="search-input" id="searchInput" type="search" placeholder="Search task, model, file..." />
+        </div>
+        <div class="task-list" id="taskList"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Task Inspector</div>
+          <span class="panel-hint" id="inspectorId">Select a task</span>
+        </div>
+        <div class="detail-body" id="detailBody">
+          <div class="empty-state">Click any task on the left to inspect its routing chain, modified files, verification output, and raw log.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const state = {
+      snapshot: null,
+      filter: 'all',
+      nodeFilter: null,
+      search: '',
+      selectedTaskId: null,
+      loadedLogs: new Map(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtMs(ms) {
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n < 0) return '0ms';
+      if (n < 1000) return `${Math.round(n)}ms`;
+      if (n < 60000) return `${(n / 1000).toFixed(1)}s`;
+      const m = Math.floor(n / 60000);
+      const s = Math.round((n % 60000) / 1000);
+      return `${m}m ${s}s`;
+    }
+
+    function fmtNum(n) {
+      const num = Number(n) || 0;
+      if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+      if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
+      return String(num);
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        return d.toLocaleTimeString([], { hour12: false });
+      } catch {
+        return '';
+      }
+    }
+
+    function tierColor(role) {
+      if (role === 'orchestrator') return '#38bdf8';
+      if (role === 'explore') return '#a78bfa';
+      if (role === 'coder') return '#34d399';
+      if (role === 'shell') return '#60a5fa';
+      return '#fbbf24';
+    }
+
+    function renderKpis(snap) {
+      const m = snap.metrics || {};
+      $('mRunning').textContent = String(m.running_tasks ?? 0);
+      $('kpiRunning').classList.toggle('active-glow', (m.running_tasks ?? 0) > 0);
+      $('mTotal').textContent = String(m.total_tasks ?? 0);
+      $('mShellSub').textContent = `${m.shell_fast_path_count ?? 0} shell fast-path`;
+      $('mSuccess').textContent = `${m.success_rate ?? 100}%`;
+      $('mFailedSub').textContent = `${m.failed_tasks ?? 0} failed`;
+      $('mFallback').textContent = String(m.fallback_count ?? 0);
+      $('mAvgMs').textContent = fmtMs(m.avg_duration_ms ?? 0);
+      const tk = m.tokens || {};
+      const totalTk = (tk.input || 0) + (tk.output || 0);
+      $('mTokens').textContent = fmtNum(totalTk);
+      $('mTokenSub').textContent = `${fmtNum(tk.input)} in / ${fmtNum(tk.output)} out`;
+
+      const rp = snap.routing_policy || {};
+      const pill = $('policyPill');
+      if (rp.mandatory_delegation !== false) {
+        pill.textContent = `MANDATORY ROUTING: ON (<= ${rp.max_direct_read_lines || 120}L read)`;
+        pill.className = 'pill enforced';
+      } else {
+        pill.textContent = 'MANDATORY ROUTING: OFF';
+        pill.className = 'pill';
+      }
+
+      const info = snap.server_info || {};
+      $('subInfo').textContent = `v${info.version || '1.1.0'} · ${info.dashboard_url || window.location.origin} · logs: ${info.log_dir || '/tmp/opencode-router-logs'}`;
+    }
+
+    function computeLayout(nodes) {
+      const pos = new Map();
+      const fallbacks = nodes.filter((n) => n.role === 'fallback');
+      const W = 210;
+      const H = 82;
+
+      pos.set('L0', { x: 26, y: 124, w: W, h: H });
+      pos.set('L1', { x: 325, y: 20, w: W, h: H });
+      pos.set('L2', { x: 325, y: 124, w: W, h: H });
+      pos.set('shell', { x: 325, y: 228, w: W, h: H });
+
+      fallbacks.forEach((fb, idx) => {
+        const colX = 635 + idx * 245;
+        const rowY = idx % 2 === 0 ? 72 : 176;
+        pos.set(fb.id, { x: colX, y: rowY, w: W, h: H });
+      });
+
+      const maxX = Math.max(1120, 635 + Math.max(1, fallbacks.length) * 245 + 30);
+      return { pos, width: maxX, height: 330 };
+    }
+
+    function renderTopology(snap) {
+      const svg = $('topoSvg');
+      const topo = snap.topology || { nodes: [], edges: [] };
+      const { pos, width, height } = computeLayout(topo.nodes);
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+      const parts = [];
+      parts.push(`
+        <defs>
+          <marker id="arr-idle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3a4e70" />
+          </marker>
+          <marker id="arr-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+          </marker>
+          <marker id="arr-fb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+        </defs>
+      `);
+
+      // Edges
+      for (const edge of topo.edges) {
+        const a = pos.get(edge.from);
+        const b = pos.get(edge.to);
+        if (!a || !b) continue;
+
+        let x1, y1, x2, y2, d;
+        if (edge.from === 'L1' && edge.to === 'L2') {
+          x1 = a.x + a.w / 2;
+          y1 = a.y + a.h;
+          x2 = b.x + b.w / 2;
+          y2 = b.y;
+          d = `M ${x1} ${y1} L ${x2} ${y2}`;
+        } else {
+          x1 = a.x + a.w;
+          y1 = a.y + a.h / 2;
+          x2 = b.x;
+          y2 = b.y + b.h / 2;
+          const dx = Math.max(40, (x2 - x1) * 0.5);
+          d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        }
+
+        let cls = 'edge-path idle';
+        let marker = 'url(#arr-idle)';
+        if (edge.active) {
+          cls = `edge-path active ${edge.kind === 'fallback' ? 'fallback' : ''}`;
+          marker = edge.kind === 'fallback' ? 'url(#arr-fb)' : 'url(#arr-active)';
+        } else if (edge.count > 0) {
+          cls =
+            edge.kind === 'fallback'
+              ? 'edge-path fallback-used'
+              : edge.kind === 'escalation'
+                ? 'edge-path escalation-used'
+                : 'edge-path used';
+          marker = edge.kind === 'fallback' ? 'url(#arr-fb)' : 'url(#arr-idle)';
+        }
+
+        parts.push(`<path class="${cls}" d="${d}" marker-end="${marker}" />`);
+
+        if (edge.count > 0 || edge.active) {
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          const label = edge.active ? `${edge.count} (${edge.active_count} live)` : `${edge.count}`;
+          const pillW = Math.max(26, label.length * 6.5 + 10);
+          parts.push(`
+            <g transform="translate(${mx - pillW / 2}, ${my - 10})">
+              <rect width="${pillW}" height="18" rx="9" fill="#0d1424" stroke="${edge.active ? (edge.kind === 'fallback' ? '#fbbf24' : '#38bdf8') : '#2d3f5e'}" stroke-width="1" />
+              <text x="${pillW / 2}" y="12.5" text-anchor="middle" fill="${edge.active ? '#e6edf7' : '#94a3b8'}" font-size="10" font-family="var(--mono)">${esc(label)}</text>
+            </g>
+          `);
+        }
+      }
+
+      // Nodes
+      for (const node of topo.nodes) {
+        const box = pos.get(node.id);
+        if (!box) continue;
+        const accent = tierColor(node.role);
+        const isSelected = state.nodeFilter === node.id;
+        const isActive = node.active_count > 0;
+        const modelShort = (node.model_spec || node.model || '').replace(/^opencode(-go)?\//, '');
+
+        parts.push(`
+          <g class="node-group ${isSelected ? 'selected' : ''} ${isActive ? 'active' : ''}" data-node="${esc(node.id)}" transform="translate(${box.x}, ${box.y})">
+            ${isActive ? `<rect class="node-pulse" x="-3" y="-3" width="${box.w + 6}" height="${box.h + 6}" />` : ''}
+            <rect class="node-box" width="${box.w}" height="${box.h}" />
+            <rect x="0" y="0" width="4" height="${box.h}" rx="2" fill="${accent}" />
+            <text x="14" y="22" fill="#e6edf7" font-size="12.5" font-weight="600">${esc(node.label)}</text>
+            <rect x="${box.w - 46}" y="9" width="36" height="17" rx="5" fill="${isActive ? 'rgba(56,189,248,0.2)' : 'rgba(139,155,180,0.12)'}" />
+            <text x="${box.w - 28}" y="21" text-anchor="middle" fill="${isActive ? '#38bdf8' : accent}" font-size="10" font-weight="700" font-family="var(--mono)">${esc(node.tier)}</text>
+            <text x="14" y="42" fill="#94a3b8" font-size="10.5" font-family="var(--mono)">${esc(modelShort.slice(0, 27))}</text>
+            <text x="14" y="64" fill="#64748b" font-size="10" font-family="var(--mono)">calls: ${node.total_count} · avg: ${fmtMs(node.avg_duration_ms)}${node.error_count ? ` · err: ${node.error_count}` : ''}</text>
+            ${isActive ? `
+              <g transform="translate(${box.w - 64}, ${box.h - 22})">
+                <rect width="54" height="16" rx="8" fill="rgba(56,189,248,0.22)" stroke="#38bdf8" stroke-width="0.8" />
+                <text x="27" y="11.5" text-anchor="middle" fill="#38bdf8" font-size="9.5" font-weight="700" font-family="var(--mono)">${node.active_count} LIVE</text>
+              </g>
+            ` : ''}
+          </g>
+        `);
+      }
+
+      svg.innerHTML = parts.join('');
+      svg.querySelectorAll('.node-group').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = el.getAttribute('data-node');
+          state.nodeFilter = state.nodeFilter === id ? null : id;
+          renderAll();
+        });
+      });
+
+      const badgeHost = $('nodeFilterBadge');
+      if (state.nodeFilter) {
+        badgeHost.innerHTML = `<span class="filter-chip">Filtered: ${esc(state.nodeFilter)} <button class="btn btn-sm" id="clearNodeFilter" style="padding:0 5px;border:none;background:transparent;color:inherit">✕</button></span>`;
+        $('clearNodeFilter').addEventListener('click', () => {
+          state.nodeFilter = null;
+          renderAll();
+        });
+      } else {
+        badgeHost.innerHTML = '';
+      }
+    }
+
+    function getFilteredTasks() {
+      const tasks = state.snapshot?.tasks || [];
+      const q = state.search.trim().toLowerCase();
+      return tasks.filter((t) => {
+        if (state.filter === 'running' && t.status !== 'running') return false;
+        if (state.filter === 'explore' && t.tool !== 'route_explore') return false;
+        if (state.filter === 'implement' && t.tool !== 'route_implement') return false;
+        if (state.filter === 'verify' && t.tool !== 'route_verify') return false;
+        if (state.filter === 'issues' && !(t.fallback_level > 0 || t.status === 'failed' || t.status === 'verify_failed')) return false;
+
+        if (state.nodeFilter) {
+          const pathMatch = Array.isArray(t.route_path) && t.route_path.includes(state.nodeFilter);
+          if (!pathMatch) return false;
+        }
+
+        if (q) {
+          const hay = [
+            t.id,
+            t.title,
+            t.tool,
+            t.model_used,
+            t.current_model,
+            t.workspace_dir,
+            ...(t.modified_files || []),
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function toolBadge(tool) {
+      if (tool === 'route_explore') return '<span class="tool-tag tool-explore">L1 explore</span>';
+      if (tool === 'route_implement') return '<span class="tool-tag tool-implement">L2 implement</span>';
+      if (tool === 'route_verify') return '<span class="tool-tag tool-verify">verify</span>';
+      return `<span class="tool-tag">${esc(tool)}</span>`;
+    }
+
+    function statusBadge(status) {
+      const label = String(status || 'unknown').toUpperCase();
+      if (status === 'running') {
+        return `<span class="badge st-running"><span class="spinner"></span>RUNNING</span>`;
+      }
+      return `<span class="badge st-${esc(status)}">${esc(label)}</span>`;
+    }
+
+    function renderTaskList() {
+      const list = $('taskList');
+      const tasks = getFilteredTasks();
+      $('taskCountHint').textContent = `${tasks.length} task${tasks.length === 1 ? '' : 's'}`;
+
+      if (tasks.length === 0) {
+        list.innerHTML = '<div class="empty-state">No delegation tasks match the current filter.</div>';
+        return;
+      }
+
+      list.innerHTML = tasks
+        .map((t) => {
+          const isSelected = state.selectedTaskId === t.id;
+          const routeStr = (t.route_path || ['L0']).join(' → ');
+          const elapsed =
+            t.status === 'running' && t.started_at
+              ? Math.max(0, Date.now() - Date.parse(t.started_at))
+              : t.duration_ms;
+          const modCount = Array.isArray(t.modified_files) ? t.modified_files.length : 0;
+          return `
+            <div class="task-row ${isSelected ? 'selected' : ''}" data-id="${esc(t.id)}">
+              <div>${statusBadge(t.status)}</div>
+              <div class="task-main">
+                <div class="task-title" title="${esc(t.title)}">${esc(t.title)}</div>
+                <div class="task-meta">
+                  ${toolBadge(t.tool)}
+                  <span class="route-pill ${t.fallback_level > 0 ? 'fb' : ''}">${esc(routeStr)}</span>
+                  ${t.model_used || t.current_model ? `<span>${esc((t.model_used || t.current_model).replace(/^opencode(-go)?\//, ''))}</span>` : ''}
+                  ${modCount > 0 ? `<span>${modCount} file${modCount === 1 ? '' : 's'}</span>` : ''}
+                  ${t.verify_exit_code !== null && t.verify_exit_code !== undefined ? `<span>verify:${t.verify_exit_code}</span>` : ''}
+                </div>
+              </div>
+              <div class="task-right">
+                <span class="live-dur" data-started="${t.status === 'running' ? esc(t.started_at) : ''}">${fmtMs(elapsed)}</span>
+                <span style="color:var(--text-dim)">${fmtTime(t.started_at)}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      list.querySelectorAll('.task-row').forEach((row) => {
+        row.addEventListener('click', () => {
+          state.selectedTaskId = row.getAttribute('data-id');
+          renderTaskList();
+          renderInspector();
+        });
+      });
+    }
+
+    function renderInspector() {
+      const host = $('detailBody');
+      const tasks = state.snapshot?.tasks || [];
+      const task = tasks.find((t) => t.id === state.selectedTaskId) || null;
+      $('inspectorId').textContent = task ? task.id : 'Select a task';
+
+      if (!task) {
+        host.innerHTML = '<div class="empty-state">Click any task on the left to inspect its routing chain, modified files, verification output, and raw log.</div>';
+        return;
+      }
+
+      const attempts = Array.isArray(task.attempts) ? task.attempts : [];
+      const cachedLog = state.loadedLogs.get(task.id);
+
+      host.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          ${statusBadge(task.status)}
+          ${toolBadge(task.tool)}
+          <span class="route-pill ${task.fallback_level > 0 ? 'fb' : ''}">${esc((task.route_path || ['L0']).join(' → '))}</span>
+        </div>
+
+        <div style="font-weight:600;font-size:13.5px">${esc(task.title)}</div>
+
+        <div class="kv-grid">
+          <span class="kv-k">Model</span><span class="kv-v">${esc(task.model_used || task.current_model || 'Direct Shell')}</span>
+          <span class="kv-k">Duration</span><span class="kv-v">${fmtMs(task.duration_ms)}</span>
+          <span class="kv-k">Workspace</span><span class="kv-v">${esc(task.workspace_dir || '-')}</span>
+          <span class="kv-k">Fallback</span><span class="kv-v">level ${task.fallback_level || 0}${task.escalated ? ' (escalated to L2)' : ''}</span>
+          ${task.verify_command ? `<span class="kv-k">Verify Cmd</span><span class="kv-v">${esc(task.verify_command)} (exit ${task.verify_exit_code ?? 'pending'})</span>` : ''}
+          ${task.tokens && (task.tokens.input || task.tokens.output) ? `<span class="kv-k">Tokens</span><span class="kv-v">${fmtNum(task.tokens.input)} in / ${fmtNum(task.tokens.output)} out / ${fmtNum(task.tokens.reasoning)} reasoning</span>` : ''}
+        </div>
+
+        ${attempts.length > 0 ? `
+          <div>
+            <div class="section-label">Tier Attempt Chain (${attempts.length})</div>
+            <div class="attempt-list">
+              ${attempts
+                .map(
+                  (a) => `
+                  <div class="attempt-card">
+                    <div class="attempt-top">
+                      <span>#${a.index} <strong>${esc(a.tier_id)}</strong> · ${esc(a.model)}</span>
+                      <span class="badge st-${a.skipped ? 'verify_failed' : a.status === 'running' ? 'running' : a.ok ? 'ok' : 'failed'}">${esc(a.skipped ? 'SKIPPED' : (a.status || '').toUpperCase())}</span>
+                    </div>
+                    <div style="color:var(--text-muted)">
+                      ${fmtMs(a.duration_ms)}${a.classification && a.classification !== 'none' ? ` · ${esc(a.classification)}` : ''}${a.reason && a.reason !== 'exit code 0' ? ` · ${esc(a.reason)}` : ''}
+                    </div>
+                  </div>
+                `,
+                )
+                .join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${Array.isArray(task.modified_files) && task.modified_files.length > 0 ? `
+          <div>
+            <div class="section-label">Modified Files (${task.modified_files.length})</div>
+            <div class="code-box">${esc(task.modified_files.join('\n'))}${task.git_diff_stat ? `\n\n${esc(task.git_diff_stat)}` : ''}</div>
+          </div>
+        ` : ''}
+
+        ${task.verify_errors ? `
+          <div>
+            <div class="section-label" style="color:var(--amber)">Verify Errors</div>
+            <div class="code-box" style="border-color:rgba(251,191,36,0.4)">${esc(task.verify_errors)}</div>
+          </div>
+        ` : ''}
+
+        ${task.summary ? `
+          <div>
+            <div class="section-label">Structured Summary</div>
+            <div class="code-box">${esc(task.summary)}</div>
+          </div>
+        ` : ''}
+
+        ${task.log_path ? `
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+              <span class="section-label" style="margin:0">Full Raw Log</span>
+              <button class="btn btn-sm" id="loadLogBtn">${cachedLog ? 'Reload Log' : 'Load Raw Log'}</button>
+            </div>
+            <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-dim);margin-bottom:6px;word-break:break-all">${esc(task.log_path)}</div>
+            ${cachedLog ? `<div class="code-box">${esc(cachedLog)}</div>` : ''}
+          </div>
+        ` : ''}
+      `;
+
+      const loadBtn = $('loadLogBtn');
+      if (loadBtn) {
+        loadBtn.addEventListener('click', async () => {
+          loadBtn.textContent = 'Loading...';
+          try {
+            const res = await fetch(`/api/logs/${encodeURIComponent(task.id)}`);
+            const data = await res.json();
+            state.loadedLogs.set(task.id, data.content || data.error || '(empty log)');
+          } catch (err) {
+            state.loadedLogs.set(task.id, `Failed to load log: ${err.message}`);
+          }
+          renderInspector();
+        });
+      }
+    }
+
+    function renderAll() {
+      if (!state.snapshot) return;
+      renderKpis(state.snapshot);
+      renderTopology(state.snapshot);
+      renderTaskList();
+      renderInspector();
+    }
+
+    // Wire UI controls
+    $('filterTabs').querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('filterTabs').querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.filter = btn.getAttribute('data-filter');
+        renderTaskList();
+      });
+    });
+
+    $('searchInput').addEventListener('input', (e) => {
+      state.search = e.target.value || '';
+      renderTaskList();
+    });
+
+    $('clearBtn').addEventListener('click', async () => {
+      await fetch('/api/tasks/clear', { method: 'POST' });
+    });
+
+    // Live elapsed timer tick for running tasks
+    setInterval(() => {
+      document.querySelectorAll('.live-dur[data-started]').forEach((el) => {
+        const iso = el.getAttribute('data-started');
+        if (!iso) return;
+        el.textContent = fmtMs(Math.max(0, Date.now() - Date.parse(iso)));
+      });
+    }, 500);
+
+    // Connect SSE stream
+    function connectSse() {
+      const es = new EventSource('/api/events');
+      es.addEventListener('snapshot', (ev) => {
+        try {
+          state.snapshot = JSON.parse(ev.data);
+          $('connPill').className = 'pill live';
+          $('connText').textContent = 'LIVE';
+          renderAll();
+        } catch {
+          // ignore malformed event
+        }
+      });
+      es.onerror = () => {
+        $('connPill').className = 'pill offline';
+        $('connText').textContent = 'RECONNECTING';
+      };
+    }
+
+    // Initial fetch + live SSE
+    fetch('/api/state')
+      .then((r) => r.json())
+      .then((snap) => {
+        state.snapshot = snap;
+        renderAll();
+      })
+      .catch(() => {});
+    connectSse();
+  </script>
+</body>
+</html>

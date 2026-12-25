@@ -1,11 +1,11 @@
 ---
 name: opencode-router
-description: 面向 Remote Agents 的 /opencode-router 四档分层路由 CLI 技能：L1 explore 只读摸底、L2 implement 编码与测试修复、verify 核验、status 状态检查，支持 fallback chain 自动降级与 2 轮熔断。
+description: 面向 Remote Agents 的 /opencode-router 强制四档分层路由 CLI 技能：所有探索必须走 L1 explore、所有代码修改必须走 L2 implement、所有验证走 verify，配合 .agents/hooks.json 强制拦截直改与大文件直读，支持 fallback chain 自动降级与 2 轮熔断。
 ---
 
-# /opencode-router — 四档分层路由（Remote Agents CLI）
+# /opencode-router — 强制四档分层路由（Remote Agents CLI）
 
-L0（主控）负责规划、Spec 与终审；L1（`opencode-go/hy4-flash#none`）负责只读探索与日志压缩；L2（`opencode-go/deepseek-v4.1-flash#high`）负责编码、单测与修复循环。L2 或 L1 遇到额度/限流/上下文/服务错误时按 `fallback_chain` 自动降级。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
+L0（主控）负责规划、精确 Spec 与终审；L1（`opencode-go/hy4-flash#none`）负责只读探索与日志压缩；L2（`opencode-go/deepseek-v4.1-flash#high`）负责编码、单测与修复循环。L2 或 L1 遇到额度/限流/上下文/服务错误时按 `fallback_chain` 自动降级。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
 
 ## 调用方式与依赖准备
 
@@ -25,15 +25,18 @@ bash <skill_dir>/scripts/setup-opencode.sh
 
 该脚本会幂等安装 OpenCode CLI、写全局 `~/.config/opencode/opencode.json`（不含密钥），并安装 `~/.opencode/bin/opencode-router` shim。
 
-## 触发与豁免
+## 强制委派策略（Hook 级硬约束）
 
-- 跨 >3 个文件、阅读 >300 行，或分析冗长构建/测试日志 → 先走 L1 摸底。
-- 新增/重构 >30 行、多文件修改，或单测与修复循环 → 先写 Spec，再走 L2 执行。
-- 单行小改、概念讨论、架构权衡、安全审计 → L0 直接处理，不强行路由。
+Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents/hooks.json`：
+
+- **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`，L0 直接宽泛读/搜会被 Hook 拦截。
+- **强制 L2 实现**：所有工作区代码改动（不论改动行数）必须先写 Spec，再调用 `opencode-router implement`，L0 直接编辑工作区文件会被 Hook 拦截。
+- **强制验证**：测试/构建核验走 `opencode-router verify` 或 `implement --verify`。
+- 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理。
 
 ## 四步 SOP
 
-### 1. L1 摸底
+### 1. L1 摸底（强制）
 
 ```bash
 opencode-router explore \
@@ -45,7 +48,7 @@ opencode-router explore \
 回退形式：`node <skill_dir>/scripts/router_cli.mjs explore --question "..." --workspace "$PWD"`。
 
 - 路由剥离 reasoning，只返回压缩摘要；完整原文写入 `log_path`，按需再读。
-- L0 不整文件重读摘要已经覆盖的内容。
+- L0 不整文件重读摘要已经覆盖的内容，仅按需定向查看 <= 120 行的行号范围或 `log_path`。
 
 ### 2. L0 蓝图
 
@@ -57,7 +60,7 @@ opencode-router explore \
 - 边界条件与错误路径；
 - `--verify`：完成后由路由直接执行的权威验证命令。
 
-### 3. L2 分批执行与 2 轮熔断
+### 3. L2 分批执行与 2 轮熔断（强制）
 
 独立子任务拆成多次 `implement` 调用，每次只下发一个 Spec、文件白名单和验证命令：
 
@@ -89,7 +92,7 @@ opencode-router implement \
 opencode-router verify --command "npm test" --workspace "$PWD"
 opencode-router verify --goal "确认未登录访问是否会跳转登录页" --workspace "$PWD"
 
-# 查看 OpenCode 版本、热服务状态、各档模型、变体、超时与 last_call
+# 查看 OpenCode 版本、热服务状态、强制路由策略、各档模型、变体、超时与 last_call
 opencode-router status
 ```
 

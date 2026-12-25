@@ -13,17 +13,18 @@ curl -fsSL https://raw.githubusercontent.com/xiang9916/opencode-router/main/scri
 一键安装会自动完成以下全部配置：
 
 1. **安装依赖与 CLI**：安装 OpenCode CLI v2、写入 `~/.config/opencode/opencode.json`（不含密钥），并安装全局命令 `~/.opencode/bin/opencode-router`。
-2. **安装 `opencode-router` Skill**：将自包含 Skill 包安装到 `<target>/.agents/skills/opencode-router/`（含 `SKILL.md`、`router-config.json`、`scripts/router_cli.mjs`、`scripts/router_core.mjs`、`scripts/setup-opencode.sh`），Remote 会话中可直接触发 `/opencode-router`。
-3. **写入 `GEMINI.md`**：在目标项目根目录 `GEMINI.md` 中幂等插入 `<!-- opencode-router:start -->` … `<!-- opencode-router:end -->` 规则块，不破坏已有内容。
-4. **配置 `.agents/environment.json`**：幂等追加 `bash .agents/skills/opencode-router/scripts/setup-opencode.sh`，确保后续每次新开 Remote 会话自动恢复 `opencode` 与 `opencode-router` 命令。
-5. **密钥配置**：在 Antigravity Remote 的 **Settings > Environments > Network secrets** 中添加 `OPENCODE_API_KEY`（Allowed hosts 填 `opencode.ai`，Bearer auth）。
+2. **安装 `opencode-router` Skill**：将自包含 Skill 包安装到 `<target>/.agents/skills/opencode-router/`（含 `SKILL.md`、`router-config.json`、`scripts/router_cli.mjs`、`scripts/router_core.mjs`、`scripts/router_state.mjs`、`scripts/enforce_routing_hook.mjs`、`scripts/setup-opencode.sh`），Remote 会话中可直接触发 `/opencode-router`。
+3. **写入 `GEMINI.md`**：在目标项目根目录 `GEMINI.md` 中幂等插入 `<!-- opencode-router:start -->` … `<!-- opencode-router:end -->` 强制路由规则块，不破坏已有内容。
+4. **写入 `.agents/hooks.json`（强制路由拦截）**：幂等合并 `opencode-router-mandatory-delegation` Hook（`SessionStart` + `PreToolUse`），从技术层强制拦截 L0 直接编辑工作区代码、宽泛搜索与大文件直读（> 120 行），强制走 `opencode-router explore` / `implement`。
+5. **配置 `.agents/environment.json`**：幂等追加 `bash .agents/skills/opencode-router/scripts/setup-opencode.sh`，确保后续每次新开 Remote 会话自动恢复 `opencode` 与 `opencode-router` 命令。
+6. **密钥配置**：在 Antigravity Remote 的 **Settings > Environments > Network secrets** 中添加 `OPENCODE_API_KEY`（Allowed hosts 填 `opencode.ai`，Bearer auth）。
 
 常用安装参数（通过 `bash -s -- ...` 传递）：
 
 - `--target <dir>`：指定目标项目根目录（默认当前目录 `$PWD`）
 - `--ref <branch-or-tag>`：指定拉取分支或标签（默认 `main`）
 - `--force-config`：覆盖已有 `router-config.json`（默认保留）
-- `--no-opencode` / `--no-gemini` / `--no-env` / `--skill-only`：按需跳过对应步骤
+- `--no-opencode` / `--no-gemini` / `--no-env` / `--no-hooks` / `--skill-only`：按需跳过对应步骤
 
 ### 可上传的个人云端 Skill 包
 
@@ -33,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/xiang9916/opencode-router/main/scri
 remote-skill/opencode-router/
 ```
 
-（修改 `scripts/router_core.mjs`、`scripts/router_cli.mjs`、`router-config.json`、`.agents/setup-opencode.sh` 或 `templates/REMOTE_GEMINI.md` 后，运行 `node scripts/pack-remote-skill.mjs` 即可同步；用 `node scripts/pack-remote-skill.mjs --check` 校验一致性。）
+（修改 `scripts/router_core.mjs`、`scripts/router_state.mjs`、`scripts/router_cli.mjs`、`scripts/enforce_routing_hook.mjs`、`router-config.json`、`.agents/setup-opencode.sh` 或 `templates/REMOTE_GEMINI.md` 后，运行 `node scripts/pack-remote-skill.mjs` 即可同步；用 `node scripts/pack-remote-skill.mjs --check` 校验一致性。）
 
 ### Remote CLI 快速用法
 
@@ -43,6 +44,25 @@ opencode-router explore --question "模块边界与关键文件行号？" --work
 opencode-router implement --spec "精确 Spec..." --allowed-file src/foo.mjs --verify "npm test" --workspace "$PWD"
 opencode-router verify --command "npm test" --workspace "$PWD"
 ```
+
+## 强制分层路由策略（Local + Remote 双端生效）
+
+v1.1.0 起，Local 插件与 Remote 版本均默认开启 **强制分层路由委派（`routing_policy.mandatory_delegation: true`）**：
+
+- **规则层**：Local `rules/AGENTS.md` 与 Remote `GEMINI.md` 均声明所有探索走 L1、所有工作区代码修改走 L2、所有验证走 `verify`。
+- **Hook 强制层**：Local 通过根目录 `hooks.json`、Remote 通过 `.agents/hooks.json` 挂载 `scripts/enforce_routing_hook.mjs`：
+  - 拦截 L0 直接修改工作区文件（`write_to_file`、`replace_file_content`、`edit_file` 等，Artifact、日志目录、`.spec.md` 与 `router-config.json` 豁免）。
+  - 拦截 L0 直接搜索工作区（`grep_search`、`find_by_name`）以及全文件/超过 `max_direct_read_lines`（默认 120 行）的大范围直读，要求先经 L1 摸底，再按需定向读取行号片段或 `log_path`。
+  - 如需临时排查调试，可通过环境变量 `OPENCODE_ROUTER_BYPASS=1` 或将 `router-config.json` 中 `routing_policy.mandatory_delegation` 设为 `false` 关闭拦截。
+
+## Local 插件可视化看板（动态委派拓扑 + 任务列表）
+
+Local 版本内置零依赖 HTTP + SSE 可视化看板（默认地址 `http://127.0.0.1:4098`，可在 `router-config.json` 的 `dashboard` 字段自定义端口与开关）：
+
+- **随 MCP 自动启动**：启动 `scripts/router_mcp.mjs` 时自动拉起看板服务（如端口已被已有看板实例占用则自动复用；被其他服务占用则回退到随机空闲端口）。也可单独运行：`node scripts/router_dashboard.mjs --port 4098`。
+- **动态委派拓扑图（SVG 实时动画）**：直观展示 `L0 Orchestrator` → `L1 Explore` / `L2 Coder` / `Direct Shell` → `Fallback 1..N` 节点与连线；执行中的任务会在节点上闪烁 `LIVE` 徽标并在对应连线上呈现流动粒子动画；点击任意节点即可按该层过滤任务。
+- **实时任务列表与详情面板**：按状态/工具/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志（`/api/logs/:taskId`）。
+- **MCP 管理工具**：新增 `router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`），`router_status` 亦会直接返回看板状态与 URL。
 
 ## 前置条件
 
@@ -72,10 +92,17 @@ opencode-router verify --command "npm test" --workspace "$PWD"
 ```
 opencode-router/
 ├── plugin.json                             # Antigravity 本地插件清单
+├── hooks.json                              # 本地插件强制路由 PreToolUse / SessionStart Hook
 ├── mcp_config.json                         # MCP 服务注册模板（使用 ${PLUGIN_ROOT}）
-├── router-config.json                      # 四层模型 / 截断 / 热服务 / 日志目录（热加载）
+├── router-config.json                      # 四层模型 / 强制策略 / 看板端口 / 日志目录（热加载）
+├── assets/
+│   ├── logo.svg                            # 插件图标
+│   └── dashboard.html                      # 本地插件可视化看板前端（动态拓扑 + 任务列表）
 ├── scripts/
 │   ├── router_core.mjs                     # 核心逻辑（可注入依赖的 createRouter）
+│   ├── router_state.mjs                    # 实时任务状态存储与动态拓扑图构建
+│   ├── router_dashboard.mjs                # 本地插件 HTTP + SSE 看板服务
+│   ├── enforce_routing_hook.mjs            # Local/Remote 通用强制路由 Hook 脚本
 │   ├── router_mcp.mjs                      # MCP Stdio JSON-RPC 服务（本地插件入口）
 │   ├── router_cli.mjs                      # 零依赖 CLI（Remote Agents 入口）
 │   ├── pack-remote-skill.mjs               # 同步/校验 remote-skill/opencode-router 包
@@ -83,17 +110,18 @@ opencode-router/
 ├── remote-skill/
 │   └── opencode-router/                    # 可直接上传到 Remote 的自包含 Skill 包
 ├── templates/
-│   └── REMOTE_GEMINI.md                    # 注入目标项目 GEMINI.md 的 Remote 规则模板
-├── rules/AGENTS.md                         # 本地插件 L0 四条硬规则
-├── skills/hierarchical-route/SKILL.md      # 本地插件 /hierarchical-route 四步 SOP
+│   └── REMOTE_GEMINI.md                    # 注入目标项目 GEMINI.md 的 Remote 强制规则模板
+├── rules/AGENTS.md                         # 本地插件 L0 强制路由规则
+├── skills/hierarchical-route/SKILL.md      # 本地插件 /hierarchical-route 强制四步 SOP
 └── tests/
     ├── router_core.test.mjs                # 核心 + MCP 单元测试
-    └── router_remote.test.mjs              # Remote CLI / Skill 包 / 安装脚本测试
+    ├── router_remote.test.mjs              # Remote CLI / Skill 包 / 安装脚本测试
+    └── router_upgrade.test.mjs             # 强制路由 Hook + 动态拓扑看板测试
 ```
 
 ## 接入本地 Antigravity 插件（App / CLI / IDE / Remote Control）
 
-1. 按 Antigravity 插件方式加载本目录（`plugin.json` 已包含 `name`、`displayName`、`version`、`description`、`suggestedPrompts`）。
+1. 按 Antigravity 插件方式加载本目录（`plugin.json` 已包含 `name`、`displayName`、`version`、`description`、`suggestedPrompts`，根目录 `hooks.json` 自动启用强制委派拦截）。
 2. MCP 配置直接使用 `mcp_config.json`：其中 `args` 指向 `${PLUGIN_ROOT}/scripts/router_mcp.mjs`，`env.OPENCODE_ROUTER_CONFIG` 指向 `${PLUGIN_ROOT}/router-config.json`。如你的客户端不展开 `${PLUGIN_ROOT}`，替换为本仓库绝对路径即可。
 3. 也可手动运行验证：
 
@@ -101,7 +129,7 @@ opencode-router/
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | node scripts/router_mcp.mjs
 ```
 
-MCP 工具共 4 个：`route_explore`、`route_implement`、`route_verify`、`router_status`。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
+MCP 工具共 5 个：`route_explore`、`route_implement`、`route_verify`、`router_status`、`router_dashboard`。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
 
 ## 热编辑 `router-config.json`
 
