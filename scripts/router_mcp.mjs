@@ -92,13 +92,22 @@ const TOOLS = [
   {
     name: 'route_implement',
     description:
-      'L2 实现层（opencode-go/deepseek-v4.1-flash#high）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。支持可选 profile 覆盖与 review_after_verify（验证通过后自动触发 L3 Critic 对抗评审）。',
+      'L2 实现层（opencode-go/deepseek-v4.1-flash#high，默认超时 10min）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。若跑满超时，不盲目降级重跑，而是自动发起 2min 只读进度汇报并将 session_id 与改动状态交回 L0 决策；L0 可传入 session_id 与自定义 timeout_sec 续跑原会话。支持 profile 覆盖与 review_after_verify。',
     inputSchema: {
       type: 'object',
       properties: {
         spec: {
           type: 'string',
-          description: '精确的实现规格：目标、接口契约、边界条件、验收标准',
+          description: '精确的实现规格（新任务必填）；续跑已有 session_id 时可选，作为补充指令发送给原会话',
+        },
+        session_id: {
+          type: 'string',
+          description: '可选：L2 超时汇报后返回的 OpenCode session_id，用于保留上下文继续执行原会话',
+        },
+        timeout_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：本次执行超时秒数覆盖（默认使用 coder.timeout_sec = 600s / 10min）；L0 续跑时可按预估时间自定义',
         },
         workspace_dir: {
           type: 'string',
@@ -111,7 +120,7 @@ const TOOLS = [
         },
         verify_command: {
           type: 'string',
-          description: '实现完成后由路由直接在 workspace_dir 执行的权威验证命令',
+          description: '实现完成后由路由直接在 workspace_dir 执行的权威验证命令（使用独立 verify.timeout_sec，默认 5min）',
         },
         profile: {
           type: 'string',
@@ -123,7 +132,6 @@ const TOOLS = [
           description: '可选：当 verify_command 通过后自动触发一次 L3 Critic diff_review 并附带评审结果（默认 false）',
         },
       },
-      required: ['spec'],
       additionalProperties: false,
     },
   },
@@ -214,7 +222,7 @@ const TOOLS = [
   {
     name: 'route_review',
     description:
-      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，独立 fallback 链，严格 --agent plan 只读）。支持 spec_review / diff_review / doc_review，返回结构化 verdict（APPROVE | CHANGES_REQUESTED | BLOCK）、blocking_issues、blind_spots 与 alternative_approach。',
+      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，默认超时 10min，独立 fallback 链，严格 --agent plan 只读）。大 Diff / 多文件评审时按需自动先派 L4 Review Scout（opencode-go/muse-ember-1.1，3min 超时，与 L1 异构隔离）提取独立证据包，L4 超时或失败自动回退给 L3 自行读代码。支持 spec_review / diff_review / doc_review。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -249,6 +257,10 @@ const TOOLS = [
           type: 'string',
           enum: ['normal', 'adversarial'],
           description: '可选：评审严格度，默认 adversarial（红队挑刺模式）',
+        },
+        use_scout: {
+          type: 'boolean',
+          description: '可选：强制开启（true）或跳过（false）L4 Muse Ember 预审取证；省略时按 Diff/文件规模自动触发',
         },
       },
       required: ['mode', 'content'],

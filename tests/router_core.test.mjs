@@ -216,17 +216,19 @@ test('shipped router-config.json matches the verified model configuration', () =
     model: 'opencode-go/hy4-flash',
     variant: 'none',
     reasoning_effort: 'none',
-    timeout_sec: 90,
+    timeout_sec: 300,
     max_context_hint: 983040,
   });
   assert.deepEqual(cfg.coder, {
     model: 'opencode-go/deepseek-v4.1-flash',
     variant: 'high',
     reasoning_effort: 'high',
-    timeout_sec: 300,
+    timeout_sec: 600,
+    progress_check_timeout_sec: 120,
     max_context_hint: 1000000,
     max_fix_rounds: 2,
   });
+  assert.deepEqual(cfg.verify, { timeout_sec: 300 });
   assert.equal(cfg.coder.model.includes('-fast'), false);
   assert.equal(cfg.fallback_chain.length, 2);
   assert.deepEqual(cfg.fallback_chain[0], {
@@ -234,7 +236,7 @@ test('shipped router-config.json matches the verified model configuration', () =
     model: 'opencode/deepseek-v4.1-flash-free',
     variant: 'high',
     reasoning_effort: 'high',
-    timeout_sec: 300,
+    timeout_sec: 600,
     max_context_hint: 200000,
   });
   assert.deepEqual(cfg.fallback_chain[1], {
@@ -242,9 +244,19 @@ test('shipped router-config.json matches the verified model configuration', () =
     model: 'opencode/hy4-flash-free',
     variant: 'high',
     reasoning_effort: 'high',
-    timeout_sec: 300,
+    timeout_sec: 600,
     max_context_hint: 983040,
   });
+  assert.equal(cfg.critic.timeout_sec, 600);
+  assert.equal(cfg.critic.fallback[0].timeout_sec, 600);
+  assert.equal(cfg.swarm.profiles.worker_light.timeout_sec, 600);
+  assert.equal(cfg.swarm.profiles.explore.timeout_sec, 300);
+  assert.equal(cfg.swarm.profiles.coder.timeout_sec, 600);
+  assert.equal(cfg.review_scout.enabled, true);
+  assert.equal(cfg.review_scout.model, 'opencode-go/muse-ember-1.1');
+  assert.equal(cfg.review_scout.timeout_sec, 180);
+  assert.equal(cfg.review_scout.fallback[0].model, 'opencode/muse-ember-1.1-free');
+  assert.equal(cfg.review_scout.fallback[0].timeout_sec, 180);
   assert.equal(cfg.max_output_chars, 1800);
   assert.equal(cfg.opencode_server_url, 'http://127.0.0.1:4096');
   assert.equal(cfg.log_dir, '/tmp/opencode-router-logs');
@@ -1328,8 +1340,12 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const exploreTool = tools.find((t) => t.name === 'route_explore');
   assert.deepEqual(exploreTool.inputSchema.required, ['question']);
   const implementTool = tools.find((t) => t.name === 'route_implement');
-  assert.deepEqual(implementTool.inputSchema.required, ['spec']);
+  assert.ok(implementTool.inputSchema.properties.spec);
+  assert.ok(implementTool.inputSchema.properties.session_id);
+  assert.ok(implementTool.inputSchema.properties.timeout_sec);
   assert.ok(implementTool.inputSchema.properties.allowed_files);
+  const reviewTool = tools.find((t) => t.name === 'route_review');
+  assert.ok(reviewTool.inputSchema.properties.use_scout);
 
   const callResult = byId.get(3).result;
   assert.equal(callResult.isError, false);
@@ -2063,4 +2079,307 @@ test('buildSessionTopology builds empty state, fan-out, fallback takeover, and d
   assert.ok(graph.nodes.some((n) => n.id === 'imp-1::fb' && n.kind === 'fallback'));
   assert.ok(graph.edges.some((e) => e.from === 'imp-1' && e.to === 'imp-1::fb' && e.kind === 'fallback'));
 });
+
+test('fallback_chain inherits task-role timeout (L1 5min vs L2 10min) and verify uses independent verify.timeout_sec', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    explore: { model: 'opencode-go/hy4-flash', variant: 'none', reasoning_effort: 'none', timeout_sec: 300, max_context_hint: 983040 },
+    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    verify: { timeout_sec: 240 },
+    fallback_chain: [
+      { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
+    ],
+  });
+
+  const observedTimeouts = [];
+  const shellTimeouts = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      observedTimeouts.push({ model: modelFromArgs(args), timeoutSec: opts.timeoutSec });
+      if (modelFromArgs(args) === 'opencode-go/hy4-flash#none' || modelFromArgs(args) === 'opencode-go/deepseek-v4.1-flash#high') {
+        return { exitCode: 1, stdout: ndjson([{ type: 'error', error: { message: '429 rate limit exceeded' } }]), stderr: '', timedOut: false, durationMs: 5 };
+      }
+      return { exitCode: 0, stdout: ndjson([{ type: 'text', part: { type: 'text', text: 'fallback succeeded' } }]), stderr: '', timedOut: false, durationMs: 5 };
+    },
+    execCommand: async (command, opts) => {
+      if (command === 'npm test') {
+        shellTimeouts.push(opts.timeoutSec);
+      }
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 2 };
+    },
+  });
+
+  const expRes = await router.routeExplore({ question: 'Where is foo?', workspace_dir: dir });
+  assert.equal(expRes.status, 'ok');
+  assert.equal(expRes.fallback_level, 1);
+
+  const impRes = await router.routeImplement({ spec: 'Edit foo', verify_command: 'npm test', workspace_dir: dir });
+  assert.equal(impRes.status, 'ok');
+  assert.equal(impRes.fallback_level, 1);
+
+  assert.deepEqual(observedTimeouts, [
+    { model: 'opencode-go/hy4-flash#none', timeoutSec: 300 },
+    { model: 'opencode/deepseek-v4.1-flash-free#high', timeoutSec: 300 },
+    { model: 'opencode-go/deepseek-v4.1-flash#high', timeoutSec: 600 },
+    { model: 'opencode/deepseek-v4.1-flash-free#high', timeoutSec: 600 },
+  ]);
+  assert.deepEqual(shellTimeouts, [240]);
+});
+
+test('routeImplement: L2 timeout runs 2-min read-only progress check without fallback cascade, and L0 can resume session_id with custom timeout_sec', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    fallback_chain: [
+      { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
+    ],
+  });
+
+  const calls = [];
+  const verifyCommandsRun = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      calls.push({ args, timeoutSec: opts.timeoutSec });
+      if (calls.length === 1) {
+        // Initial L2 run times out after emitting a sessionID event
+        const partialNdjson = `${JSON.stringify({ type: 'step_start', sessionID: 'ses_l2_timeout_1' })}\n`;
+        return { exitCode: 124, stdout: partialNdjson, stderr: '', timedOut: true, durationMs: 600000 };
+      }
+      if (calls.length === 2) {
+        // 2-min read-only progress check on the exact session
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            { type: 'step_start', sessionID: 'ses_l2_timeout_1' },
+            { type: 'text', part: { type: 'text', text: '1. Completed: updated parser\n2. Remaining: add tests\n3. Blockers: none\n4. Estimated remaining time: 8 minutes' } },
+          ]),
+          stderr: '',
+          timedOut: false,
+          durationMs: 2500,
+        };
+      }
+      // 3rd call: L0 resumes session_id with custom timeout_sec=900 and finishes
+      return {
+        exitCode: 0,
+        stdout: ndjson([
+          { type: 'step_start', sessionID: 'ses_l2_timeout_1' },
+          { type: 'text', part: { type: 'text', text: 'STATUS: DONE\nFinished tests and verification.' } },
+        ]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 12000,
+      };
+    },
+    execCommand: async (command) => {
+      if (command === 'git status --short') {
+        return { exitCode: 0, stdout: ' M src/parser.mjs\n', stderr: '', timedOut: false, durationMs: 2 };
+      }
+      if (command === 'git diff --stat') {
+        return { exitCode: 0, stdout: ' src/parser.mjs | 24 ++++++++++++++++++++++++\n', stderr: '', timedOut: false, durationMs: 2 };
+      }
+      if (command === 'npm test') {
+        verifyCommandsRun.push(command);
+        return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false, durationMs: 5 };
+      }
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 2 };
+    },
+  });
+
+  const timedOutRes = await router.routeImplement({
+    spec: 'Refactor parser and add tests',
+    allowed_files: ['src/parser.mjs'],
+    verify_command: 'npm test',
+    workspace_dir: dir,
+  });
+
+  assert.equal(timedOutRes.status, 'timed_out');
+  assert.equal(timedOutRes.timed_out, true);
+  assert.equal(timedOutRes.session_id, 'ses_l2_timeout_1');
+  assert.equal(timedOutRes.fallback_level, 0);
+  assert.deepEqual(timedOutRes.modified_files, ['src/parser.mjs']);
+  assert.equal(timedOutRes.verify_exit_code, null);
+  assert.equal(verifyCommandsRun.length, 0); // verify skipped on timeout
+  assert.equal(timedOutRes.progress_check.attempted, true);
+  assert.equal(timedOutRes.progress_check.ok, true);
+  assert.equal(timedOutRes.progress_check.timeout_sec, 120);
+  assert.match(timedOutRes.progress_check.report, /Estimated remaining time: 8 minutes/);
+  assert.match(timedOutRes.summary, /ses_l2_timeout_1/);
+
+  // Must NOT cascade to fallback_1_deepseek_free; 2nd call must be read-only --agent plan --session ses_l2_timeout_1
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].timeoutSec, 600);
+  assert.equal(calls[1].timeoutSec, 120);
+  assert.equal(calls[1].args[calls[1].args.indexOf('--session') + 1], 'ses_l2_timeout_1');
+  assert.equal(calls[1].args[calls[1].args.indexOf('--agent') + 1], 'plan');
+  assert.equal(modelFromArgs(calls[1].args), 'opencode-go/deepseek-v4.1-flash#high');
+
+  // L0 decides to continue the session with custom timeout_sec=900
+  const resumedRes = await router.routeImplement({
+    session_id: 'ses_l2_timeout_1',
+    timeout_sec: 900,
+    verify_command: 'npm test',
+    workspace_dir: dir,
+  });
+  assert.equal(resumedRes.status, 'ok');
+  assert.equal(resumedRes.verify_exit_code, 0);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].timeoutSec, 900);
+  assert.equal(calls[2].args[calls[2].args.indexOf('--session') + 1], 'ses_l2_timeout_1');
+  assert.ok(calls[2].args.includes('--auto'));
+  assert.equal(verifyCommandsRun.length, 1);
+});
+
+test('routeImplement: when 2-min progress check also times out, hands back directly to L0 without fallback', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    fallback_chain: [
+      { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
+    ],
+  });
+
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      calls.push({ model: modelFromArgs(args), timeoutSec: opts.timeoutSec });
+      if (calls.length === 1) {
+        return {
+          exitCode: 124,
+          stdout: `${JSON.stringify({ type: 'step_start', sessionID: 'ses_hung_2' })}\n`,
+          stderr: '',
+          timedOut: true,
+          durationMs: 600000,
+        };
+      }
+      return { exitCode: 124, stdout: '', stderr: '', timedOut: true, durationMs: 120000 };
+    },
+    execCommand: async (command) => {
+      if (command === 'git status --short') {
+        return { exitCode: 0, stdout: ' M src/partial.mjs\n', stderr: '', timedOut: false, durationMs: 1 };
+      }
+      return { exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 };
+    },
+  });
+
+  const res = await router.routeImplement({ spec: 'Big edit', workspace_dir: dir });
+  assert.equal(res.status, 'timed_out');
+  assert.equal(res.timed_out, true);
+  assert.equal(res.progress_check.attempted, true);
+  assert.equal(res.progress_check.ok, false);
+  assert.equal(res.progress_check.timed_out, true);
+  assert.deepEqual(res.modified_files, ['src/partial.mjs']);
+  assert.equal(calls.length, 2); // never touched fallback_1_deepseek_free
+});
+
+test('routeReview: L4 Muse Ember auto-triggers on multi-file review, feeds evidence to L3, and gracefully falls back to L3 on L4 timeout', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    critic: {
+      model: 'opencode-go/kimi-k3.1-pro',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 262144,
+      fallback: [],
+    },
+    review_scout: {
+      enabled: true,
+      model: 'opencode-go/muse-ember-1.1',
+      variant: '',
+      reasoning_effort: '',
+      timeout_sec: 180,
+      max_context_hint: 262144,
+      auto_trigger_diff_chars: 4000,
+      auto_trigger_content_chars: 3000,
+      auto_trigger_min_files: 3,
+      fallback: [
+        { name: 'review_scout_fallback_free', model: 'opencode/muse-ember-1.1-free', variant: '', reasoning_effort: '', timeout_sec: 180, max_context_hint: 262144 },
+      ],
+    },
+  });
+
+  // Case 1: L4 succeeds and injects evidence pack into L3 Critic prompt
+  const calls1 = [];
+  const router1 = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      calls1.push({ model: modelFromArgs(args), timeoutSec: opts.timeoutSec, prompt: args[args.length - 1], args });
+      if (modelFromArgs(args) === 'opencode-go/muse-ember-1.1') {
+        return { exitCode: 0, stdout: ndjson([{ type: 'text', part: { type: 'text', text: 'Evidence: src/a.mjs:10-20 lacks null check' } }]), stderr: '', timedOut: false, durationMs: 500 };
+      }
+      return {
+        exitCode: 0,
+        stdout: ndjson([{ type: 'text', part: { type: 'text', text: '```json\n{"verdict":"CHANGES_REQUESTED","blocking_issues":[],"blind_spots":["null check"],"alternative_approach":null,"summary":"Add null check"}\n```' } }]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 1200,
+      };
+    },
+  });
+
+  const rev1 = await router1.routeReview({
+    mode: 'spec_review',
+    content: 'Review multi-file change',
+    target_paths: ['src/a.mjs', 'src/b.mjs', 'src/c.mjs'],
+    workspace_dir: dir,
+  });
+  assert.equal(rev1.status, 'ok');
+  assert.equal(rev1.verdict, 'CHANGES_REQUESTED');
+  assert.equal(rev1.scout.triggered, true);
+  assert.equal(rev1.scout.ok, true);
+  assert.equal(rev1.scout.model_used, 'opencode-go/muse-ember-1.1');
+  assert.equal(calls1.length, 2);
+  assert.equal(calls1[0].timeoutSec, 180);
+  assert.equal(calls1[0].args[calls1[0].args.indexOf('--agent') + 1], 'plan');
+  assert.equal(calls1[1].model, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls1[1].timeoutSec, 600);
+  assert.match(calls1[1].prompt, /L4 Independent Evidence Pack/);
+  assert.match(calls1[1].prompt, /src\/a\.mjs:10-20 lacks null check/);
+
+  // Case 2: L4 times out on both primary & free fallback -> L3 still runs and succeeds
+  const calls2 = [];
+  const router2 = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const m = modelFromArgs(args);
+      calls2.push(m);
+      if (m.includes('muse-ember')) {
+        return { exitCode: 124, stdout: '', stderr: '', timedOut: true, durationMs: 180000 };
+      }
+      return {
+        exitCode: 0,
+        stdout: ndjson([{ type: 'text', part: { type: 'text', text: '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Approved directly by L3"}\n```' } }]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 1000,
+      };
+    },
+  });
+
+  const rev2 = await router2.routeReview({
+    mode: 'spec_review',
+    content: 'Review multi-file change',
+    target_paths: ['src/a.mjs', 'src/b.mjs', 'src/c.mjs'],
+    workspace_dir: dir,
+  });
+  assert.equal(rev2.status, 'ok');
+  assert.equal(rev2.verdict, 'APPROVE');
+  assert.equal(rev2.scout.triggered, true);
+  assert.equal(rev2.scout.ok, false);
+  assert.equal(rev2.scout.timed_out, true);
+  assert.deepEqual(calls2, [
+    'opencode-go/muse-ember-1.1',
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/kimi-k3.1-pro#high',
+  ]);
+});
+
 

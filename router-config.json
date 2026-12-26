@@ -3,16 +3,20 @@
     "model": "opencode-go/hy4-flash",
     "variant": "none",
     "reasoning_effort": "none",
-    "timeout_sec": 90,
+    "timeout_sec": 300,
     "max_context_hint": 983040
   },
   "coder": {
     "model": "opencode-go/deepseek-v4.1-flash",
     "variant": "high",
     "reasoning_effort": "high",
-    "timeout_sec": 300,
+    "timeout_sec": 600,
+    "progress_check_timeout_sec": 120,
     "max_context_hint": 1000000,
     "max_fix_rounds": 2
+  },
+  "verify": {
+    "timeout_sec": 300
   },
   "fallback_chain": [
     {
@@ -20,7 +24,7 @@
       "model": "opencode/deepseek-v4.1-flash-free",
       "variant": "high",
       "reasoning_effort": "high",
-      "timeout_sec": 300,
+      "timeout_sec": 600,
       "max_context_hint": 200000
     },
     {
@@ -28,7 +32,7 @@
       "model": "opencode/hy4-flash-free",
       "variant": "high",
       "reasoning_effort": "high",
-      "timeout_sec": 300,
+      "timeout_sec": 600,
       "max_context_hint": 983040
     }
   ],
@@ -51,21 +55,21 @@
         "model": "opencode-go/kimi-k3.2-flash",
         "variant": "none",
         "reasoning_effort": "none",
-        "timeout_sec": 180,
+        "timeout_sec": 600,
         "max_context_hint": 262144
       },
       "explore": {
         "model": "opencode-go/hy4-flash",
         "variant": "none",
         "reasoning_effort": "none",
-        "timeout_sec": 90,
+        "timeout_sec": 300,
         "max_context_hint": 983040
       },
       "coder": {
         "model": "opencode-go/deepseek-v4.1-flash",
         "variant": "high",
         "reasoning_effort": "high",
-        "timeout_sec": 300,
+        "timeout_sec": 600,
         "max_context_hint": 1000000
       }
     }
@@ -74,7 +78,7 @@
     "model": "opencode-go/kimi-k3.1-pro",
     "variant": "high",
     "reasoning_effort": "high",
-    "timeout_sec": 240,
+    "timeout_sec": 600,
     "max_context_hint": 262144,
     "fallback": [
       {
@@ -82,6 +86,27 @@
         "model": "opencode-go/kimi-k3.1-pro-fast",
         "variant": "high",
         "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 262144
+      }
+    ]
+  },
+  "review_scout": {
+    "enabled": true,
+    "model": "opencode-go/muse-ember-1.1",
+    "variant": "",
+    "reasoning_effort": "",
+    "timeout_sec": 180,
+    "max_context_hint": 262144,
+    "auto_trigger_diff_chars": 4000,
+    "auto_trigger_content_chars": 3000,
+    "auto_trigger_min_files": 3,
+    "fallback": [
+      {
+        "name": "review_scout_fallback_free",
+        "model": "opencode/muse-ember-1.1-free",
+        "variant": "",
+        "reasoning_effort": "",
         "timeout_sec": 180,
         "max_context_hint": 262144
       }

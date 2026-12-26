@@ -17,10 +17,10 @@ const USAGE = `Usage: opencode-router <command> [options]
 
 Commands:
   explore | route_explore       Read-only exploration (--question, --workspace, --target-path, --target-paths, --max-chars, --profile)
-  implement | route_implement   Implementation task (--spec, --spec-file, --workspace, --allowed-file, --allowed-files, --verify, --verify-command, --profile, --review-after-verify)
+  implement | route_implement   Implementation task (--spec, --spec-file, --session-id, --timeout-sec, --workspace, --allowed-file, --allowed-files, --verify, --verify-command, --profile, --review-after-verify)
   verify | route_verify         Verify a command or goal (--command, --goal, --command-or-goal, --workspace)
   swarm | route_swarm           Parallel sharded fan-out/fan-in (--mode, --shared-sop, --sop-file, --tasks, --tasks-file, --profile, --max-concurrency, --isolate-worktree, --fail-fast, --workspace)
-  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --workspace)
+  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --use-scout, --no-scout, --workspace)
   status | router_status        Show router status
 
 Global options:
@@ -75,6 +75,10 @@ const KNOWN_FLAGS = new Set([
   '--profile',
   '--spec',
   '--spec-file',
+  '--session',
+  '--session-id',
+  '--timeout',
+  '--timeout-sec',
   '--allowed-file',
   '--allowed-files',
   '--verify',
@@ -97,6 +101,8 @@ const KNOWN_FLAGS = new Set([
   '--focus-area',
   '--focus-areas',
   '--strictness',
+  '--use-scout',
+  '--no-scout',
 ]);
 
 class CliArgumentError extends Error {
@@ -165,8 +171,10 @@ function validateRequired(command, input) {
       throw new CliArgumentError('explore requires a non-empty --question (or positional question)');
     }
   } else if (command === 'implement') {
-    if (typeof input.spec !== 'string' || !input.spec.trim()) {
-      throw new CliArgumentError('implement requires a non-empty --spec or --spec-file');
+    const hasSpec = typeof input.spec === 'string' && Boolean(input.spec.trim());
+    const hasSession = typeof input.session_id === 'string' && Boolean(input.session_id.trim());
+    if (!hasSpec && !hasSession) {
+      throw new CliArgumentError('implement requires a non-empty --spec, --spec-file, or --session-id');
     }
   } else if (command === 'verify') {
     if (typeof input.command_or_goal !== 'string' || !input.command_or_goal.trim()) {
@@ -318,6 +326,19 @@ export function parseCliArgs(argv = []) {
           cliInput.spec = readTextFile(takeValue(), 'spec file');
           continue;
         }
+        if (name === '--session' || name === '--session-id') {
+          cliInput.session_id = takeValue();
+          continue;
+        }
+        if (name === '--timeout' || name === '--timeout-sec') {
+          const raw = takeValue();
+          const num = Number(raw.trim());
+          if (!Number.isFinite(num) || num <= 0) {
+            throw new CliArgumentError(`${name} must be a positive number: ${raw}`);
+          }
+          cliInput.timeout_sec = num;
+          continue;
+        }
         if (name === '--allowed-file') {
           setArrayFlag(cliInput, 'allowed_files', [takeValue()]);
           continue;
@@ -424,6 +445,16 @@ export function parseCliArgs(argv = []) {
         }
         if (name === '--strictness') {
           cliInput.strictness = takeValue();
+          continue;
+        }
+        if (name === '--use-scout') {
+          noValue();
+          cliInput.use_scout = true;
+          continue;
+        }
+        if (name === '--no-scout') {
+          noValue();
+          cliInput.use_scout = false;
           continue;
         }
       }

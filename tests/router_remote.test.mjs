@@ -911,3 +911,45 @@ test('router_cli parses and dispatches swarm, review, --profile, and --review-af
   assert.equal(calls[2].input.review_after_verify, true);
 });
 
+test('router_cli parses implement --session-id/--timeout-sec without --spec and review --use-scout/--no-scout', async () => {
+  const calls = [];
+  const fakeRouter = {
+    async routeImplement(input) {
+      calls.push({ fn: 'routeImplement', input });
+      return { status: 'ok', summary: 'resumed' };
+    },
+    async routeReview(input) {
+      calls.push({ fn: 'routeReview', input });
+      return { status: 'ok', verdict: 'APPROVE', summary: 'ok' };
+    },
+  };
+
+  const out1 = [];
+  const code1 = await runCli(
+    ['implement', '--session-id', 'ses_resume_1', '--timeout-sec', '1200', '--compact'],
+    { router: fakeRouter, stdout: out1 },
+  );
+  assert.equal(code1, 0);
+  assert.equal(calls[0].fn, 'routeImplement');
+  assert.equal(calls[0].input.session_id, 'ses_resume_1');
+  assert.equal(calls[0].input.timeout_sec, 1200);
+
+  const out2 = [];
+  const code2 = await runCli(
+    ['review', '--mode', 'diff_review', '--content', 'Check diff', '--use-scout', '--compact'],
+    { router: fakeRouter, stdout: out2 },
+  );
+  assert.equal(code2, 0);
+  assert.equal(calls[1].fn, 'routeReview');
+  assert.equal(calls[1].input.use_scout, true);
+
+  const out3 = [];
+  const code3 = await runCli(
+    ['review', '--mode', 'spec_review', '--content', 'Check spec', '--no-scout', '--compact'],
+    { router: fakeRouter, stdout: out3 },
+  );
+  assert.equal(code3, 0);
+  assert.equal(calls[2].input.use_scout, false);
+});
+
+

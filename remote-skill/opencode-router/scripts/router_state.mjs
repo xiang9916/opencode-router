@@ -38,6 +38,9 @@ export function generateTaskId(tool = 'task') {
 
 export function resolveTierNodeId(mode, level) {
   if (mode === 'shell') return 'shell';
+  if (mode === 'review_scout') {
+    return Number(level) > 0 ? `review_scout_fallback_${Number(level)}` : 'L4';
+  }
   if (mode === 'review' || mode === 'critic') {
     return Number(level) > 0 ? `critic_fallback_${Number(level)}` : 'L3';
   }
@@ -81,13 +84,14 @@ export function buildTopology(config = {}, tasks = []) {
   const exploreCfg = config?.explore || {};
   const coderCfg = config?.coder || {};
   const criticCfg = config?.critic || {};
+  const reviewScoutCfg = config?.review_scout || {};
   const swarmCfg = config?.swarm || {};
   const swarmProfiles = swarmCfg?.profiles && typeof swarmCfg.profiles === 'object' ? swarmCfg.profiles : {};
   const defaultSwarmProfileName = swarmCfg.default_profile || 'worker_light';
   const defaultSwarmProfile = swarmProfiles[defaultSwarmProfileName] || {
     model: 'opencode-go/kimi-k3.2-flash',
     variant: 'none',
-    timeout_sec: 180,
+    timeout_sec: 600,
     max_context_hint: 262144,
   };
   const fallbacks = Array.isArray(config?.fallback_chain) ? config.fallback_chain : [];
@@ -154,7 +158,19 @@ export function buildTopology(config = {}, tasks = []) {
     variant: criticCfg.variant || 'high',
     model_spec: formatModelSpec(criticCfg.model || 'opencode-go/kimi-k3.1-pro', criticCfg.variant || 'high'),
     max_context_hint: criticCfg.max_context_hint ?? 262144,
-    timeout_sec: criticCfg.timeout_sec ?? 240,
+    timeout_sec: criticCfg.timeout_sec ?? 600,
+  });
+
+  addNode({
+    id: 'L4',
+    label: 'L4 Review Scout',
+    role: 'review_scout',
+    tier: 'L4',
+    model: reviewScoutCfg.model || 'opencode-go/muse-ember-1.1',
+    variant: reviewScoutCfg.variant || '',
+    model_spec: formatModelSpec(reviewScoutCfg.model || 'opencode-go/muse-ember-1.1', reviewScoutCfg.variant || ''),
+    max_context_hint: reviewScoutCfg.max_context_hint ?? 262144,
+    timeout_sec: reviewScoutCfg.timeout_sec ?? 180,
   });
 
   addNode({
@@ -171,7 +187,7 @@ export function buildTopology(config = {}, tasks = []) {
       defaultSwarmProfile.variant || 'none',
     ),
     max_context_hint: defaultSwarmProfile.max_context_hint ?? 262144,
-    timeout_sec: defaultSwarmProfile.timeout_sec ?? 180,
+    timeout_sec: defaultSwarmProfile.timeout_sec ?? 600,
   });
 
   addNode({

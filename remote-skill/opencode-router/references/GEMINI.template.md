@@ -24,6 +24,7 @@ opencode-router implement --spec "<spec>" --allowed-file <path> --verify "<comma
 ```
 
   3. If the 2-round circuit breaker trips (the same error fails 2 consecutive fix rounds), L2 stops. L0 must take over root-cause diagnosis, revise the Spec, and re-dispatch; never blindly retry.
+  4. If L2 hits its timeout (default 10min), the router automatically asks L2 for a 2min read-only progress report and returns `status: "timed_out"`, `session_id`, `progress_check`, and `modified_files`. L0 evaluates whether to resume via `opencode-router implement --session-id <id> --timeout-sec <sec>` or stop/take over.
 
 ## Rule 3: Parallel Sharded Swarm (`opencode-router swarm`)
 
@@ -43,6 +44,7 @@ opencode-router swarm --mode readonly --shared-sop "<sop>" --tasks-file .swarm-t
 opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ```
 
+- For large diffs / multi-file reviews, `review` automatically runs heterogeneous **L4 Review Scout** (`opencode-go/muse-ember-1.1`, 3min read-only) first to extract an independent evidence pack for L3 (gracefully falling back to L3 reading files directly if L4 times out/fails).
 - When `verdict === "BLOCK"`, prioritize fixing `blocking_issues` or explicitly explain the override rationale to the user; L0 retains final decision authority.
 
 ## Rule 5: Mandatory Verification (`opencode-router verify`)

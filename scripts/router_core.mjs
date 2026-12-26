@@ -36,16 +36,20 @@ export const DEFAULT_EXPLORE = {
   model: 'opencode-go/hy4-flash',
   variant: 'none',
   reasoning_effort: 'none',
-  timeout_sec: 90,
+  timeout_sec: 300,
   max_context_hint: 983040,
 };
 export const DEFAULT_CODER = {
   model: 'opencode-go/deepseek-v4.1-flash',
   variant: 'high',
   reasoning_effort: 'high',
-  timeout_sec: 300,
+  timeout_sec: 600,
+  progress_check_timeout_sec: 120,
   max_context_hint: 1000000,
   max_fix_rounds: 2,
+};
+export const DEFAULT_VERIFY = {
+  timeout_sec: 300,
 };
 export const DEFAULT_CONCURRENCY = {
   max_parallel_tasks: 4,
@@ -59,21 +63,21 @@ export const DEFAULT_SWARM = {
       model: 'opencode-go/kimi-k3.2-flash',
       variant: 'none',
       reasoning_effort: 'none',
-      timeout_sec: 180,
+      timeout_sec: 600,
       max_context_hint: 262144,
     },
     explore: {
       model: 'opencode-go/hy4-flash',
       variant: 'none',
       reasoning_effort: 'none',
-      timeout_sec: 90,
+      timeout_sec: 300,
       max_context_hint: 983040,
     },
     coder: {
       model: 'opencode-go/deepseek-v4.1-flash',
       variant: 'high',
       reasoning_effort: 'high',
-      timeout_sec: 300,
+      timeout_sec: 600,
       max_context_hint: 1000000,
     },
   },
@@ -82,7 +86,7 @@ export const DEFAULT_CRITIC = {
   model: 'opencode-go/kimi-k3.1-pro',
   variant: 'high',
   reasoning_effort: 'high',
-  timeout_sec: 240,
+  timeout_sec: 600,
   max_context_hint: 262144,
   fallback: [
     {
@@ -90,6 +94,27 @@ export const DEFAULT_CRITIC = {
       model: 'opencode-go/kimi-k3.1-pro-fast',
       variant: 'high',
       reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 262144,
+    },
+  ],
+};
+export const DEFAULT_REVIEW_SCOUT = {
+  enabled: true,
+  model: 'opencode-go/muse-ember-1.1',
+  variant: '',
+  reasoning_effort: '',
+  timeout_sec: 180,
+  max_context_hint: 262144,
+  auto_trigger_diff_chars: 4000,
+  auto_trigger_content_chars: 3000,
+  auto_trigger_min_files: 3,
+  fallback: [
+    {
+      name: 'review_scout_fallback_free',
+      model: 'opencode/muse-ember-1.1-free',
+      variant: '',
+      reasoning_effort: '',
       timeout_sec: 180,
       max_context_hint: 262144,
     },
@@ -313,6 +338,10 @@ export function loadConfig(configPath) {
       swarmProfiles[k] = { ...v };
     }
   }
+  const verifyObj =
+    parsed.verify && typeof parsed.verify === 'object' && !Array.isArray(parsed.verify)
+      ? parsed.verify
+      : {};
   const criticObj =
     parsed.critic && typeof parsed.critic === 'object' && !Array.isArray(parsed.critic)
       ? parsed.critic
@@ -322,6 +351,15 @@ export function loadConfig(configPath) {
         .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
         .map((entry) => ({ ...entry }))
     : DEFAULT_CRITIC.fallback.map((entry) => ({ ...entry }));
+  const reviewScoutObj =
+    parsed.review_scout && typeof parsed.review_scout === 'object' && !Array.isArray(parsed.review_scout)
+      ? parsed.review_scout
+      : {};
+  const reviewScoutFallback = Array.isArray(reviewScoutObj.fallback)
+    ? reviewScoutObj.fallback
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map((entry) => ({ ...entry }))
+    : DEFAULT_REVIEW_SCOUT.fallback.map((entry) => ({ ...entry }));
   const maxParallelTasks = clampPositiveInt(
     concurrencyObj.max_parallel_tasks,
     DEFAULT_CONCURRENCY.max_parallel_tasks,
@@ -334,6 +372,9 @@ export function loadConfig(configPath) {
     ...parsed,
     explore: { ...DEFAULT_EXPLORE, ...exploreObj },
     coder: { ...DEFAULT_CODER, ...coderObj },
+    verify: {
+      timeout_sec: clampPositiveInt(verifyObj.timeout_sec, DEFAULT_VERIFY.timeout_sec),
+    },
     fallback_chain: fallbackChain.map((entry) => ({ ...entry })),
     concurrency: {
       max_parallel_tasks: maxParallelTasks,
@@ -351,6 +392,25 @@ export function loadConfig(configPath) {
       ...DEFAULT_CRITIC,
       ...criticObj,
       fallback: criticFallback,
+    },
+    review_scout: {
+      ...DEFAULT_REVIEW_SCOUT,
+      ...reviewScoutObj,
+      enabled: reviewScoutObj.enabled !== false,
+      timeout_sec: clampPositiveInt(reviewScoutObj.timeout_sec, DEFAULT_REVIEW_SCOUT.timeout_sec),
+      auto_trigger_diff_chars: clampPositiveInt(
+        reviewScoutObj.auto_trigger_diff_chars,
+        DEFAULT_REVIEW_SCOUT.auto_trigger_diff_chars,
+      ),
+      auto_trigger_content_chars: clampPositiveInt(
+        reviewScoutObj.auto_trigger_content_chars,
+        DEFAULT_REVIEW_SCOUT.auto_trigger_content_chars,
+      ),
+      auto_trigger_min_files: clampPositiveInt(
+        reviewScoutObj.auto_trigger_min_files,
+        DEFAULT_REVIEW_SCOUT.auto_trigger_min_files,
+      ),
+      fallback: reviewScoutFallback,
     },
     max_output_chars: clampPositiveInt(parsed.max_output_chars, DEFAULT_MAX_OUTPUT_CHARS),
     opencode_server_url:
@@ -1332,6 +1392,88 @@ function buildImplementPrompt({ workspaceDir, spec, allowedFiles, verifyCommand,
   ].join('\n');
 }
 
+function buildProgressCheckPrompt({ timeoutSec, workspaceDir }) {
+  return [
+    'URGENT STATUS CHECK — READ-ONLY.',
+    `Your previous L2 implementation run in ${workspaceDir} reached its ${timeoutSec}s timeout.`,
+    'STOP all editing immediately. Do NOT modify files and do NOT run tests or long commands.',
+    '',
+    'Report your current status concisely (under 1000 characters) so L0 can decide whether to continue your session or stop:',
+    '1. Completed: what is already done and which files were modified',
+    '2. Remaining: what work is still left',
+    '3. Blockers: any bugs, test failures, or uncertainties (or "none")',
+    '4. Estimated remaining time: approximate minutes needed to finish and verify',
+  ].join('\n');
+}
+
+function buildContinuePrompt({ workspaceDir, spec, allowedFiles, verifyCommand, maxFixRounds }) {
+  const lines = [
+    'Continue your previous L2 implementation session from where you left off.',
+    `Workspace: ${workspaceDir}`,
+  ];
+  if (spec) {
+    lines.push('', '## L0 Continuation Instruction', spec);
+  } else {
+    lines.push(
+      '',
+      '## L0 Continuation Instruction',
+      'Resume from your last progress, complete the remaining implementation changes, run verification, and return the concise final report.',
+    );
+  }
+  if (allowedFiles && allowedFiles.length > 0) {
+    lines.push('', '## Allowed Files (STRICT boundary)', formatListOrNone(allowedFiles, ''));
+  }
+  if (verifyCommand) {
+    lines.push(
+      '',
+      '## Verification Command',
+      `\`${verifyCommand}\` (respect the ${maxFixRounds}-round circuit breaker if the same error repeats).`,
+    );
+  }
+  lines.push(
+    '',
+    '## Final Report Format',
+    '1. STATUS: DONE | BLOCKED | NEEDS_HUMAN',
+    '2. Changes: files edited and what changed',
+    '3. Verification: command run and exit status / key output',
+    'Keep the report concise (under 1200 characters).',
+  );
+  return lines.join('\n');
+}
+
+function buildReviewScoutPrompt({ workspaceDir, mode, content, targetPaths, focusAreas, diffText }) {
+  const lines = [
+    'You are the L4 Review Scout — a fast, strictly READ-ONLY heterogeneous pre-review analyst.',
+    `Workspace: ${workspaceDir}`,
+    `Review Mode: ${mode}`,
+    '',
+    '## Goal',
+    'Independently inspect the target files, diff, and relevant callers/callees to assemble a compact factual evidence pack for L3 Critic.',
+    'Do NOT issue a final verdict. Focus on concrete facts, file:line anchors, invariants, and suspicious spots.',
+    '',
+    '## Content / Goal Under Review',
+    capTail(content, 8000),
+    '',
+    '## Target Paths',
+    formatListOrNone(targetPaths, '(inspect only files directly referenced by the diff or content)'),
+    '',
+    '## Focus Areas',
+    formatListOrNone(focusAreas, '(correctness, concurrency, edge cases, backward compatibility, security)'),
+  ];
+  if (mode === 'diff_review' && diffText) {
+    lines.push('', '## Captured Git Diff (excerpt)', capTail(diffText, 16000));
+  }
+  lines.push(
+    '',
+    '## Output Format (strictly read-only, <= 2200 chars)',
+    '1. Key Files & Line Ranges: relevant definitions, callers, and state mutations',
+    '2. Call Chains & Invariants: assumptions that must hold across modules',
+    '3. Suspicious Spots & Edge Cases: concrete potential defects or missing tests for L3 Critic to verify',
+    'Do NOT dump full files and do NOT edit any files.',
+  );
+  return lines.join('\n');
+}
+
 function buildReviewPrompt({
   workspaceDir,
   mode,
@@ -1340,6 +1482,7 @@ function buildReviewPrompt({
   focusAreas,
   strictness,
   diffText,
+  scoutEvidence = '',
 }) {
   const modeDesc =
     mode === 'spec_review'
@@ -1371,6 +1514,14 @@ function buildReviewPrompt({
     '## Focus Areas',
     formatListOrNone(focusAreas, '(general: correctness, concurrency, edge cases, backward compatibility, security)'),
   ];
+  if (scoutEvidence) {
+    lines.push(
+      '',
+      '## L4 Independent Evidence Pack (pre-scanned by heterogeneous scout)',
+      capTail(scoutEvidence, 4000),
+      '(Verify any critical finding directly against the diff/files before blocking.)',
+    );
+  }
   if (mode === 'diff_review') {
     lines.push('', '## Captured Git Diff', diffText ? capTail(diffText, 24000) : '(no git diff captured; inspect target_paths directly)');
   }
@@ -1766,7 +1917,17 @@ export function createRouter(deps = {}) {
     return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
   }
 
-  function tierList(cfg, kind, profileOverride = null) {
+  function tierList(cfg, kind, profileOverride = null, timeoutSecOverride = null) {
+    if (kind === 'review_scout') {
+      const scoutFallbacks = Array.isArray(cfg.review_scout?.fallback)
+        ? cfg.review_scout.fallback.map((entry, idx) => ({
+            ...entry,
+            name: entry.name || `review_scout_fallback_${idx + 1}`,
+          }))
+        : [];
+      return [{ ...cfg.review_scout, name: 'review_scout' }, ...scoutFallbacks];
+    }
+
     if (kind === 'critic' || kind === 'review') {
       const criticFallbacks = Array.isArray(cfg.critic?.fallback)
         ? cfg.critic.fallback.map((entry, idx) => ({
@@ -1777,15 +1938,24 @@ export function createRouter(deps = {}) {
       return [{ ...cfg.critic, name: 'critic' }, ...criticFallbacks];
     }
 
-    const fallbacks = cfg.fallback_chain.map((entry, idx) => ({
-      ...entry,
-      name: entry.name || `fallback_${idx + 1}`,
-    }));
+    const overrideNum = Number(timeoutSecOverride);
+    const hasTimeoutOverride = Number.isFinite(overrideNum) && overrideNum > 0;
+    const applyRoleTimeout = (primary) => {
+      const resolvedPrimary = hasTimeoutOverride ? { ...primary, timeout_sec: overrideNum } : primary;
+      const roleTimeout = Number(resolvedPrimary.timeout_sec) > 0 ? Number(resolvedPrimary.timeout_sec) : null;
+      const fallbacks = cfg.fallback_chain.map((entry, idx) => ({
+        ...entry,
+        name: entry.name || `fallback_${idx + 1}`,
+        ...(roleTimeout !== null ? { timeout_sec: roleTimeout } : {}),
+      }));
+      return [resolvedPrimary, ...fallbacks];
+    };
+
     if (kind === 'explore') {
       const primary = profileOverride
         ? resolveProfileConfig(cfg, profileOverride, { ...cfg.explore, name: 'explore' }).tier
         : { ...cfg.explore, name: 'explore' };
-      return [primary, ...fallbacks];
+      return applyRoleTimeout(primary);
     }
     if (kind === 'swarm') {
       const defName = cfg.swarm?.default_profile || 'worker_light';
@@ -1795,17 +1965,27 @@ export function createRouter(deps = {}) {
         ...fallbackTier,
         name: defName,
       }).tier;
-      return [primary, ...fallbacks];
+      return applyRoleTimeout(primary);
     }
     const primary = profileOverride
       ? resolveProfileConfig(cfg, profileOverride, { ...cfg.coder, name: 'coder' }).tier
       : { ...cfg.coder, name: 'coder' };
-    return [primary, ...fallbacks];
+    return applyRoleTimeout(primary);
   }
 
-  function buildRunArgs(mode, modelSpec, server, prompt) {
-    const args = ['run', '--model', modelSpec];
-    if (mode === 'explore' || mode === 'review' || mode === 'critic' || mode === 'swarm_readonly') {
+  function buildRunArgs(mode, modelSpec, server, prompt, sessionId = null) {
+    const args = ['run'];
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      args.push('--session', sessionId.trim());
+    }
+    args.push('--model', modelSpec);
+    if (
+      mode === 'explore' ||
+      mode === 'review' ||
+      mode === 'critic' ||
+      mode === 'review_scout' ||
+      mode === 'swarm_readonly'
+    ) {
       args.push('--agent', 'plan');
     } else if (mode === 'implement' || mode === 'swarm_write') {
       args.push('--auto');
@@ -1821,7 +2001,49 @@ export function createRouter(deps = {}) {
     return args;
   }
 
-  async function runTierSequence({ tiers, prompt, mode, workspaceDir, server, taskId = null }) {
+  async function runSingleOpenCodeCall({ args, workspaceDir, timeoutSec }) {
+    return taskSemaphore.run(async () => {
+      if (runProcessImpl) {
+        try {
+          return normalizeExecResult(
+            await runProcessImpl('opencode', args, {
+              cwd: workspaceDir,
+              env: buildChildEnv({}),
+              timeoutMs: timeoutSec * 1000,
+              timeoutSec,
+              timeout_sec: timeoutSec,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: process.platform !== 'win32',
+            }),
+          );
+        } catch (err) {
+          return {
+            exitCode: 127,
+            stdout: '',
+            stderr: `Failed to spawn opencode: ${err?.message || err}`,
+            timedOut: false,
+            durationMs: 0,
+          };
+        }
+      }
+      return runOpenCodeProcess(
+        { args, cwd: workspaceDir, timeoutSec, env: {} },
+        { spawn: spawnImpl, now: nowFn },
+      );
+    });
+  }
+
+  async function runTierSequence({
+    tiers,
+    prompt,
+    mode,
+    workspaceDir,
+    server,
+    taskId = null,
+    sessionId = null,
+    progressCheckOnTimeout = false,
+    progressCheckTimeoutSec = DEFAULT_CODER.progress_check_timeout_sec,
+  }) {
     const attempts = [];
     const fallbackReasons = [];
     const estimatedTokens = estimatePromptTokens(prompt);
@@ -1864,8 +2086,8 @@ export function createRouter(deps = {}) {
 
       for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
         const spec = formatModelSpec(tier.model, variant);
-        const args = buildRunArgs(mode, spec, server, prompt);
-        const timeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 300;
+        const args = buildRunArgs(mode, spec, server, prompt, sessionId);
+        const timeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 600;
         if (taskId) {
           stateStore.markAttemptStart(taskId, {
             tier_id: tierId,
@@ -1875,35 +2097,7 @@ export function createRouter(deps = {}) {
             model: spec,
           });
         }
-        const res = await taskSemaphore.run(async () => {
-          if (runProcessImpl) {
-            try {
-              return normalizeExecResult(
-                await runProcessImpl('opencode', args, {
-                  cwd: workspaceDir,
-                  env: buildChildEnv({}),
-                  timeoutMs: timeoutSec * 1000,
-                  timeoutSec,
-                  timeout_sec: timeoutSec,
-                  stdio: ['ignore', 'pipe', 'pipe'],
-                  detached: process.platform !== 'win32',
-                }),
-              );
-            } catch (err) {
-              return {
-                exitCode: 127,
-                stdout: '',
-                stderr: `Failed to spawn opencode: ${err?.message || err}`,
-                timedOut: false,
-                durationMs: 0,
-              };
-            }
-          }
-          return runOpenCodeProcess(
-            { args, cwd: workspaceDir, timeoutSec, env: {} },
-            { spawn: spawnImpl, now: nowFn },
-          );
-        });
+        const res = await runSingleOpenCodeCall({ args, workspaceDir, timeoutSec });
         const parsed = parseOpenCodeJsonOutput(res.stdout);
         const parsedError = parsed.errors.length > 0
           ? parsed.errors.join(' | ')
@@ -1982,6 +2176,85 @@ export function createRouter(deps = {}) {
           parsedError,
           classification,
         };
+
+        // L2 coding timeout: query progress (2-min read-only check-in) and hand back to L0
+        // instead of blindly cascading to fallback tiers.
+        if (res.timedOut && progressCheckOnTimeout) {
+          const checkTimeoutSec =
+            Number(progressCheckTimeoutSec) > 0
+              ? Number(progressCheckTimeoutSec)
+              : DEFAULT_CODER.progress_check_timeout_sec;
+          const capturedSessionId = parsed.sessionID || (typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null);
+          let timeoutCheck;
+          if (capturedSessionId) {
+            const checkPrompt = buildProgressCheckPrompt({ timeoutSec, workspaceDir });
+            const checkArgs = buildRunArgs('explore', spec, server, checkPrompt, capturedSessionId);
+            const checkRes = await runSingleOpenCodeCall({
+              args: checkArgs,
+              workspaceDir,
+              timeoutSec: checkTimeoutSec,
+            });
+            const parsedCheck = parseOpenCodeJsonOutput(checkRes.stdout);
+            const checkOk = checkRes.exitCode === 0 && !checkRes.timedOut && parsedCheck.errors.length === 0;
+            const checkError = checkOk
+              ? null
+              : checkRes.timedOut
+                ? `Progress check timed out after ${checkTimeoutSec}s`
+                : parsedCheck.errorText || firstLine(stripThinkingTags(checkRes.stderr)) || `exit code ${checkRes.exitCode}`;
+            attempts.push({
+              level,
+              name: `${label}_progress_check`,
+              phase: 'progress_check',
+              model: spec,
+              args: checkArgs,
+              exit_code: checkRes.exitCode,
+              timed_out: checkRes.timedOut,
+              duration_ms: checkRes.durationMs,
+              ok: checkOk,
+              classification: checkOk ? 'none' : (checkRes.timedOut ? 'timeout' : 'progress_check_failed'),
+              reason: checkOk ? 'progress reported' : checkError,
+              session_id: parsedCheck.sessionID || capturedSessionId,
+              text_length: parsedCheck.text.length,
+              tokens: parsedCheck.tokens,
+              stdout: checkRes.stdout,
+              stderr: checkRes.stderr,
+            });
+            timeoutCheck = {
+              attempted: true,
+              ok: checkOk,
+              timed_out: Boolean(checkRes.timedOut),
+              timeout_sec: checkTimeoutSec,
+              duration_ms: checkRes.durationMs,
+              session_id: parsedCheck.sessionID || capturedSessionId,
+              model_used: spec,
+              report: checkOk ? parsedCheck.text.trim() : null,
+              error: checkError,
+            };
+          } else {
+            timeoutCheck = {
+              attempted: false,
+              ok: false,
+              timed_out: false,
+              timeout_sec: checkTimeoutSec,
+              duration_ms: 0,
+              session_id: null,
+              model_used: spec,
+              report: null,
+              error: 'No session_id captured before timeout; unable to query L2 progress.',
+            };
+          }
+          return {
+            ok: false,
+            failure: lastFailure,
+            attempts,
+            fallbackReasons,
+            estimatedTokens,
+            stoppedEarly: true,
+            stoppedOnTimeout: true,
+            timeoutCheck,
+            timeoutSec,
+          };
+        }
 
         // Variant unavailable: retry the same model once without the #variant suffix.
         if (classification.category === 'variant_unavailable' && tier.variant && !variantRetried) {
@@ -2151,12 +2424,18 @@ export function createRouter(deps = {}) {
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const spec = String(input.spec ?? '').trim();
+    const sessionId = typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
+    const rawTimeoutSec = input.timeout_sec;
+    const timeoutSecOverride =
+      rawTimeoutSec !== undefined && rawTimeoutSec !== null && rawTimeoutSec !== '' && Number.isFinite(Number(rawTimeoutSec)) && Number(rawTimeoutSec) > 0
+        ? Number(rawTimeoutSec)
+        : null;
     const allowedFiles = normalizeStringList(input.allowed_files);
     const verifyCommand = typeof input.verify_command === 'string' ? input.verify_command.trim() : '';
     const profileOverride = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : null;
     const reviewAfterVerify = Boolean(input.review_after_verify);
 
-    if (!spec) {
+    if (!spec && !sessionId) {
       return {
         status: 'failed',
         model_used: null,
@@ -2164,7 +2443,7 @@ export function createRouter(deps = {}) {
         fallback_reasons: [],
         modified_files: [],
         git_diff_stat: '',
-        summary: 'spec is required',
+        summary: 'spec or session_id is required',
         verify_exit_code: null,
         verify_errors: '',
         log_path: null,
@@ -2172,19 +2451,31 @@ export function createRouter(deps = {}) {
       };
     }
 
-    const tiers = tierList(cfg, 'implement', profileOverride);
+    const tiers = tierList(cfg, 'implement', profileOverride, timeoutSecOverride);
     const primaryTier = tiers[0] || cfg.coder;
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
-    const prompt = buildImplementPrompt({
-      workspaceDir,
-      spec,
-      allowedFiles,
-      verifyCommand,
-      maxFixRounds,
-    });
+    const progressCheckTimeoutSec = clampPositiveInt(
+      cfg.coder.progress_check_timeout_sec,
+      DEFAULT_CODER.progress_check_timeout_sec,
+    );
+    const prompt = sessionId
+      ? buildContinuePrompt({
+          workspaceDir,
+          spec,
+          allowedFiles,
+          verifyCommand,
+          maxFixRounds,
+        })
+      : buildImplementPrompt({
+          workspaceDir,
+          spec,
+          allowedFiles,
+          verifyCommand,
+          maxFixRounds,
+        });
     const task = stateStore.startTask({
       tool: 'route_implement',
-      input: { spec },
+      input: { spec: spec || `[continue session ${sessionId}]` },
       workspace_dir: workspaceDir,
       initial_tier: 'L2',
       initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
@@ -2214,9 +2505,12 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         taskId: task.id,
+        sessionId,
+        progressCheckOnTimeout: true,
+        progressCheckTimeoutSec,
       });
 
-      status = seq.ok ? 'ok' : 'failed';
+      status = seq.ok ? 'ok' : (seq.stoppedOnTimeout ? 'timed_out' : 'failed');
 
       const gitStatus = await execCommandImpl('git status --short', {
         cwd: workspaceDir,
@@ -2246,8 +2540,8 @@ export function createRouter(deps = {}) {
         gitDiffStat = String(gitDiff.stdout || '').trim();
       }
 
-      if (verifyCommand) {
-        const verifyTimeout = Number(cfg.coder.timeout_sec) > 0 ? Number(cfg.coder.timeout_sec) : 300;
+      if (verifyCommand && !seq.stoppedOnTimeout) {
+        const verifyTimeout = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
         const vres = await execCommandImpl(verifyCommand, {
           cwd: workspaceDir,
           timeoutSec: verifyTimeout,
@@ -2272,13 +2566,39 @@ export function createRouter(deps = {}) {
 
     const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
     const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
-    const summaryText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+    let summaryText;
+    if (seq.ok) {
+      summaryText = seq.parsed.text.trim();
+    } else if (seq.stoppedOnTimeout) {
+      const check = seq.timeoutCheck || {};
+      const sid = check.session_id || null;
+      const lines = [`L2 timed out after ${seq.timeoutSec}s${sid ? ` (session_id: ${sid})` : ''}.`];
+      if (check.ok && check.report) {
+        lines.push('', '## L2 Progress Report', check.report);
+      } else {
+        lines.push('', `Progress check failed: ${check.error || 'unavailable'}.`);
+      }
+      if (sid) {
+        lines.push(
+          '',
+          `[L0 Decision Required] Continue this session via route_implement(session_id="${sid}", timeout_sec=...) with optional follow-up spec, or stop/take over.`,
+        );
+      } else {
+        lines.push(
+          '',
+          '[L0 Decision Required] Inspect modified_files and log_path to decide whether to re-dispatch or take over.',
+        );
+      }
+      summaryText = lines.join('\n');
+    } else {
+      summaryText = buildFailureSummary(seq.failure, seq.fallbackReasons);
+    }
 
     let reviewResult = null;
     if (reviewAfterVerify && status === 'ok') {
       reviewResult = await routeReview({
         mode: 'diff_review',
-        content: spec,
+        content: spec || `[continue session ${sessionId}]`,
         workspace_dir: workspaceDir,
         target_paths: modifiedFiles.length > 0 ? modifiedFiles : allowedFiles,
         strictness: 'adversarial',
@@ -2292,6 +2612,9 @@ export function createRouter(deps = {}) {
       `## git status --short\n${gitStatusRaw}`,
       `## git diff --stat\n${gitDiffRaw}`,
     ];
+    if (seq.stoppedOnTimeout && seq.timeoutCheck) {
+      extraSections.push(`## L2 timeout progress_check\n${JSON.stringify(seq.timeoutCheck, null, 2)}`);
+    }
     if (verifyCommand) {
       extraSections.push(
         `## verify command: ${verifyCommand}\nexit_code: ${verifyExitCode}\nduration_ms: ${verifyDurationMs}\n--- stdout ---\n${verifyStdout}\n--- stderr ---\n${verifyStderr}`,
@@ -2309,6 +2632,8 @@ export function createRouter(deps = {}) {
         task_id: task.id,
         workspace_dir: workspaceDir,
         spec,
+        session_id: sessionId || seq.timeoutCheck?.session_id || (seq.ok ? seq.parsed?.sessionID : seq.failure?.parsed?.sessionID) || null,
+        timeout_sec_override: timeoutSecOverride,
         profile: profileOverride,
         allowed_files: allowedFiles,
         verify_command: verifyCommand || null,
@@ -2316,6 +2641,8 @@ export function createRouter(deps = {}) {
         server,
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
+        timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+        progress_check: seq.timeoutCheck || null,
         model_used: modelUsed,
         fallback_level: fallbackLevel,
         fallback_reasons: seq.fallbackReasons,
@@ -2372,6 +2699,11 @@ export function createRouter(deps = {}) {
       log_path: logPath,
       duration_ms: durationMs,
     };
+    if (seq.stoppedOnTimeout) {
+      output.timed_out = true;
+      output.session_id = seq.timeoutCheck?.session_id ?? null;
+      output.progress_check = seq.timeoutCheck;
+    }
     if (reviewResult) {
       output.review = reviewResult;
     }
@@ -2403,7 +2735,7 @@ export function createRouter(deps = {}) {
 
     const server = await detectServerNow(cfg);
     const commandLike = looksLikeShellCommand(commandOrGoal);
-    const coderTimeoutSec = Number(cfg.coder.timeout_sec) > 0 ? Number(cfg.coder.timeout_sec) : 300;
+    const verifyTimeoutSec = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
 
     const task = stateStore.startTask({
@@ -2422,7 +2754,7 @@ export function createRouter(deps = {}) {
     if (commandLike) {
       direct = await execCommandImpl(commandOrGoal, {
         cwd: workspaceDir,
-        timeoutSec: coderTimeoutSec,
+        timeoutSec: verifyTimeoutSec,
         env: {},
       });
       exitCode = direct.timedOut ? 124 : direct.exitCode;
@@ -2712,15 +3044,6 @@ export function createRouter(deps = {}) {
 
     const tiers = tierList(cfg, 'critic');
     const primaryTier = tiers[0] || cfg.critic;
-    const prompt = buildReviewPrompt({
-      workspaceDir,
-      mode,
-      content,
-      targetPaths,
-      focusAreas,
-      strictness,
-      diffText,
-    });
 
     const task = stateStore.startTask({
       tool: 'route_review',
@@ -2735,6 +3058,68 @@ export function createRouter(deps = {}) {
     });
 
     const server = await detectServerNow(cfg);
+
+    // L4 Review Scout (Muse Ember): on-demand heterogeneous read-only evidence pack
+    // before L3 Critic on large diffs / multi-file reviews / long specs.
+    const scoutCfg = cfg.review_scout || DEFAULT_REVIEW_SCOUT;
+    const autoTriggerScout =
+      scoutCfg.enabled !== false &&
+      (diffText.length >= scoutCfg.auto_trigger_diff_chars ||
+        content.length >= scoutCfg.auto_trigger_content_chars ||
+        targetPaths.length >= scoutCfg.auto_trigger_min_files);
+    const shouldUseScout =
+      typeof input.use_scout === 'boolean' ? input.use_scout : autoTriggerScout;
+
+    let scoutEvidence = '';
+    let scoutMeta = null;
+    const scoutAttempts = [];
+    if (shouldUseScout) {
+      const scoutStartedAt = nowFn();
+      const scoutPrompt = buildReviewScoutPrompt({
+        workspaceDir,
+        mode,
+        content,
+        targetPaths,
+        focusAreas,
+        diffText,
+      });
+      const scoutSeq = await runTierSequence({
+        tiers: tierList(cfg, 'review_scout'),
+        prompt: scoutPrompt,
+        mode: 'review_scout',
+        workspaceDir,
+        server,
+        taskId: task.id,
+      });
+      scoutAttempts.push(...scoutSeq.attempts);
+      const scoutText = scoutSeq.ok ? scoutSeq.parsed.text.trim() : '';
+      const scoutOk = Boolean(scoutSeq.ok && scoutText);
+      if (scoutOk) {
+        scoutEvidence = scoutText;
+      }
+      scoutMeta = {
+        triggered: true,
+        ok: scoutOk,
+        model_used: scoutSeq.ok ? scoutSeq.spec : (scoutSeq.failure?.spec ?? null),
+        fallback_level: scoutSeq.ok ? scoutSeq.level : (scoutSeq.failure?.level ?? 0),
+        fallback_reasons: scoutSeq.fallbackReasons,
+        timed_out: Boolean(!scoutSeq.ok && scoutSeq.failure?.result?.timedOut),
+        duration_ms: Math.max(0, nowFn() - scoutStartedAt),
+        error: scoutOk ? null : buildFailureSummary(scoutSeq.failure, scoutSeq.fallbackReasons),
+      };
+    }
+
+    const prompt = buildReviewPrompt({
+      workspaceDir,
+      mode,
+      content,
+      targetPaths,
+      focusAreas,
+      strictness,
+      diffText,
+      scoutEvidence,
+    });
+
     const seq = await runTierSequence({
       tiers,
       prompt,
@@ -2744,6 +3129,7 @@ export function createRouter(deps = {}) {
       taskId: task.id,
     });
 
+    const combinedAttempts = [...scoutAttempts, ...seq.attempts];
     const durationMs = Math.max(0, nowFn() - startedAt);
     const status = seq.ok ? 'ok' : 'failed';
     const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
@@ -2761,6 +3147,13 @@ export function createRouter(deps = {}) {
         };
 
     const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
+    const extraParts = [];
+    if (scoutMeta) {
+      extraParts.push(`## L4 Review Scout\n${JSON.stringify(scoutMeta, null, 2)}${scoutEvidence ? `\n\n### L4 Evidence Pack\n${scoutEvidence}` : ''}`);
+    }
+    if (diffText) {
+      extraParts.push(`## captured git diff\n${diffText}`);
+    }
     const logPath = writeFullLog(cfg.log_dir, 'route_review', {
       duration_ms: durationMs,
       metadata: {
@@ -2780,10 +3173,11 @@ export function createRouter(deps = {}) {
         model_used: modelUsed,
         fallback_level: fallbackLevel,
         fallback_reasons: seq.fallbackReasons,
+        scout: scoutMeta,
       },
       request: prompt,
-      attempts: seq.attempts,
-      extra: diffText ? `## captured git diff\n${diffText}` : undefined,
+      attempts: combinedAttempts,
+      extra: extraParts.length > 0 ? extraParts.join('\n\n') : undefined,
       stdout: lastAttempt?.stdout,
       stderr: lastAttempt?.stderr,
     });
@@ -2818,7 +3212,7 @@ export function createRouter(deps = {}) {
       timestamp: timestamp(),
     };
 
-    return {
+    const output = {
       status,
       verdict: parsedReview.verdict,
       model_used: modelUsed,
@@ -2833,6 +3227,10 @@ export function createRouter(deps = {}) {
       raw_log_path: logPath,
       duration_ms: durationMs,
     };
+    if (scoutMeta) {
+      output.scout = scoutMeta;
+    }
+    return output;
   }
 
   // -------------------------------------------------------------------------
@@ -3042,6 +3440,11 @@ export function createRouter(deps = {}) {
           shard,
         });
         const runMode = mode === 'write' ? 'swarm_write' : 'swarm_readonly';
+        const enableCoderProgressCheck = mode === 'write' && profileName === 'coder';
+        const progressCheckTimeoutSec = clampPositiveInt(
+          cfg.coder.progress_check_timeout_sec,
+          DEFAULT_CODER.progress_check_timeout_sec,
+        );
         const seq = await runTierSequence({
           tiers,
           prompt,
@@ -3049,9 +3452,11 @@ export function createRouter(deps = {}) {
           workspaceDir: execDir,
           server,
           taskId: shardTask.id,
+          progressCheckOnTimeout: enableCoderProgressCheck,
+          progressCheckTimeoutSec,
         });
 
-        let status = seq.ok ? 'ok' : 'failed';
+        let status = seq.ok ? 'ok' : (seq.stoppedOnTimeout ? 'timed_out' : 'failed');
         let modifiedFiles = [];
         let gitDiffStat = '';
         let verifyExitCode = null;
@@ -3075,8 +3480,8 @@ export function createRouter(deps = {}) {
             gitDiffStat = String(gd.stdout || '').trim();
           }
 
-          if (shard.verify_command) {
-            const vTimeout = Number(primaryTier.timeout_sec) > 0 ? Number(primaryTier.timeout_sec) : 180;
+          if (shard.verify_command && !seq.stoppedOnTimeout) {
+            const vTimeout = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
             const vres = await execCommandImpl(shard.verify_command, {
               cwd: execDir,
               timeoutSec: vTimeout,
@@ -3106,7 +3511,18 @@ export function createRouter(deps = {}) {
         const shardDurationMs = Math.max(0, nowFn() - shardStartedAt);
         const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
         const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
-        const rawSummary = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+        let rawSummary;
+        if (seq.ok) {
+          rawSummary = seq.parsed.text.trim();
+        } else if (seq.stoppedOnTimeout) {
+          const check = seq.timeoutCheck || {};
+          const sid = check.session_id || null;
+          rawSummary = check.ok && check.report
+            ? `Shard timed out after ${seq.timeoutSec}s${sid ? ` (session_id: ${sid})` : ''}. Progress: ${check.report}`
+            : `Shard timed out after ${seq.timeoutSec}s and progress check failed: ${check.error || 'unavailable'}.`;
+        } else {
+          rawSummary = buildFailureSummary(seq.failure, seq.fallbackReasons);
+        }
         const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
 
         const logPath = writeFullLog(cfg.log_dir, `route_swarm_${safeShardId}`, {
@@ -3124,6 +3540,8 @@ export function createRouter(deps = {}) {
             allowed_files: shard.allowed_files,
             verify_command: shard.verify_command || null,
             status,
+            timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+            progress_check: seq.timeoutCheck || null,
             model_used: modelUsed,
             fallback_level: fallbackLevel,
             fallback_reasons: seq.fallbackReasons,
@@ -3133,6 +3551,7 @@ export function createRouter(deps = {}) {
           request: prompt,
           attempts: seq.attempts,
           extra: [
+            seq.stoppedOnTimeout && seq.timeoutCheck ? `## timeout progress_check\n${JSON.stringify(seq.timeoutCheck, null, 2)}` : '',
             gitDiffStat ? `## git diff --stat\n${gitDiffStat}` : '',
             verifyErrors ? `## verify_errors\n${verifyErrors}` : '',
           ]
@@ -3167,7 +3586,7 @@ export function createRouter(deps = {}) {
           safeShardId,
           shardTaskId: shardTask.id,
         };
-        shardOutputs[idx] = {
+        const shardOutput = {
           id: shard.id,
           status,
           model_used: modelUsed,
@@ -3178,6 +3597,12 @@ export function createRouter(deps = {}) {
           log_path: logPath,
           duration_ms: shardDurationMs,
         };
+        if (seq.stoppedOnTimeout) {
+          shardOutput.timed_out = true;
+          shardOutput.session_id = seq.timeoutCheck?.session_id ?? null;
+          shardOutput.progress_check = seq.timeoutCheck;
+        }
+        shardOutputs[idx] = shardOutput;
       };
 
       try {
@@ -3456,15 +3881,22 @@ export function createRouter(deps = {}) {
         explore: { ...cfg.explore },
         coder: { ...cfg.coder },
         critic: { ...cfg.critic },
+        review_scout: { ...cfg.review_scout },
+        verify: { ...cfg.verify },
         swarm: { ...cfg.swarm },
         fallback_chain: cfg.fallback_chain.map((entry) => ({ ...entry })),
       },
       max_output_chars: cfg.max_output_chars,
       log_dir: cfg.log_dir,
       server,
+      verify: { ...cfg.verify },
       explore: describeTier(cfg.explore, 0, 'explore'),
       coder: describeTier(cfg.coder, 0, 'coder'),
       critic: describeTier(cfg.critic, 0, 'critic'),
+      review_scout: {
+        ...describeTier(cfg.review_scout, 0, 'review_scout'),
+        enabled: cfg.review_scout.enabled !== false,
+      },
       swarm: {
         default_profile: cfg.swarm.default_profile,
         max_concurrency: cfg.swarm.max_concurrency,
