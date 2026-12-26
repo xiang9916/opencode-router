@@ -6,6 +6,7 @@
  * and emits real-time events for the Local Plugin Dashboard SSE stream.
  */
 
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -30,13 +31,19 @@ function formatModelSpec(model, variant) {
 
 export function generateTaskId(tool = 'task') {
   const ts = Date.now().toString(36);
-  const rand = Math.random().toString(36).slice(2, 7);
+  const rand = crypto.randomBytes(3).toString('hex');
   const shortTool = String(tool).replace(/^route_/, '').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'task';
   return `${shortTool}-${ts}-${rand}`;
 }
 
 export function resolveTierNodeId(mode, level) {
   if (mode === 'shell') return 'shell';
+  if (mode === 'review' || mode === 'critic') {
+    return Number(level) > 0 ? `critic_fallback_${Number(level)}` : 'L3';
+  }
+  if (mode === 'swarm' || mode === 'swarm_readonly' || mode === 'swarm_write') {
+    return Number(level) > 0 ? `fallback_${Number(level)}` : 'Swarm';
+  }
   if (Number(level) > 0) return `fallback_${Number(level)}`;
   return mode === 'explore' ? 'L1' : 'L2';
 }
@@ -49,6 +56,15 @@ function summarizeTitle(tool, input = {}) {
     raw = String(input.spec || '');
   } else if (tool === 'route_verify') {
     raw = String(input.command_or_goal || '');
+  } else if (tool === 'route_review') {
+    const modeTag = input.mode ? `[${input.mode}] ` : '';
+    raw = `${modeTag}${String(input.content || '')}`;
+  } else if (tool === 'route_swarm') {
+    const count = Array.isArray(input.tasks) ? input.tasks.length : Number(input.total_shards) || 0;
+    const modeTag = `[Swarm ${input.mode || 'readonly'}${count ? ` · ${count}` : ''}] `;
+    raw = `${modeTag}${String(input.shared_sop || '')}`;
+  } else if (tool === 'route_swarm_shard') {
+    raw = `${input.shard_id || 'shard'}: ${String(input.target || '')}`;
   }
   const firstLine = raw
     .split(/\r?\n/)
@@ -64,7 +80,18 @@ function summarizeTitle(tool, input = {}) {
 export function buildTopology(config = {}, tasks = []) {
   const exploreCfg = config?.explore || {};
   const coderCfg = config?.coder || {};
+  const criticCfg = config?.critic || {};
+  const swarmCfg = config?.swarm || {};
+  const swarmProfiles = swarmCfg?.profiles && typeof swarmCfg.profiles === 'object' ? swarmCfg.profiles : {};
+  const defaultSwarmProfileName = swarmCfg.default_profile || 'worker_light';
+  const defaultSwarmProfile = swarmProfiles[defaultSwarmProfileName] || {
+    model: 'opencode-go/kimi-k3.2-flash',
+    variant: 'none',
+    timeout_sec: 180,
+    max_context_hint: 262144,
+  };
   const fallbacks = Array.isArray(config?.fallback_chain) ? config.fallback_chain : [];
+  const criticFallbacks = Array.isArray(criticCfg?.fallback) ? criticCfg.fallback : [];
 
   const nodesMap = new Map();
   const addNode = (node) => {
@@ -119,6 +146,35 @@ export function buildTopology(config = {}, tasks = []) {
   });
 
   addNode({
+    id: 'L3',
+    label: 'L3 Critic',
+    role: 'critic',
+    tier: 'L3',
+    model: criticCfg.model || 'opencode-go/kimi-k3.1-pro',
+    variant: criticCfg.variant || 'high',
+    model_spec: formatModelSpec(criticCfg.model || 'opencode-go/kimi-k3.1-pro', criticCfg.variant || 'high'),
+    max_context_hint: criticCfg.max_context_hint ?? 262144,
+    timeout_sec: criticCfg.timeout_sec ?? 240,
+  });
+
+  addNode({
+    id: 'Swarm',
+    label: 'Swarm Pool',
+    role: 'swarm',
+    tier: 'SWARM',
+    profile: defaultSwarmProfileName,
+    max_concurrency: swarmCfg.max_concurrency ?? 4,
+    model: defaultSwarmProfile.model || 'opencode-go/kimi-k3.2-flash',
+    variant: defaultSwarmProfile.variant || 'none',
+    model_spec: formatModelSpec(
+      defaultSwarmProfile.model || 'opencode-go/kimi-k3.2-flash',
+      defaultSwarmProfile.variant || 'none',
+    ),
+    max_context_hint: defaultSwarmProfile.max_context_hint ?? 262144,
+    timeout_sec: defaultSwarmProfile.timeout_sec ?? 180,
+  });
+
+  addNode({
     id: 'shell',
     label: 'Direct Shell',
     role: 'shell',
@@ -138,6 +194,22 @@ export function buildTopology(config = {}, tasks = []) {
       role: 'fallback',
       tier: `FB${level}`,
       name: fb.name || `fallback_${level}`,
+      model: fb.model || '',
+      variant: fb.variant || '',
+      model_spec: formatModelSpec(fb.model || '', fb.variant || ''),
+      max_context_hint: fb.max_context_hint ?? null,
+      timeout_sec: fb.timeout_sec ?? null,
+    });
+  });
+
+  criticFallbacks.forEach((fb, idx) => {
+    const level = idx + 1;
+    addNode({
+      id: `critic_fallback_${level}`,
+      label: `Critic FB ${level}`,
+      role: 'fallback',
+      tier: `CFB${level}`,
+      name: fb.name || `critic_fallback_${level}`,
       model: fb.model || '',
       variant: fb.variant || '',
       model_spec: formatModelSpec(fb.model || '', fb.variant || ''),
@@ -167,29 +239,45 @@ export function buildTopology(config = {}, tasks = []) {
 
   ensureEdge('L0', 'L1', 'primary');
   ensureEdge('L0', 'L2', 'primary');
+  ensureEdge('L0', 'L3', 'primary');
+  ensureEdge('L0', 'Swarm', 'primary');
   ensureEdge('L0', 'shell', 'primary');
   ensureEdge('L1', 'L2', 'escalation');
+  ensureEdge('L2', 'L3', 'review');
   if (fallbacks.length > 0) {
     ensureEdge('L1', 'fallback_1', 'fallback');
     ensureEdge('L2', 'fallback_1', 'fallback');
+    ensureEdge('Swarm', 'fallback_1', 'fallback');
     for (let i = 1; i < fallbacks.length; i++) {
       ensureEdge(`fallback_${i}`, `fallback_${i + 1}`, 'fallback');
+    }
+  }
+  if (criticFallbacks.length > 0) {
+    ensureEdge('L3', 'critic_fallback_1', 'fallback');
+    for (let i = 1; i < criticFallbacks.length; i++) {
+      ensureEdge(`critic_fallback_${i}`, `critic_fallback_${i + 1}`, 'fallback');
     }
   }
 
   // Aggregate live + historical task telemetry onto nodes and edges
   const l0Node = nodesMap.get('L0');
+  const swarmNode = nodesMap.get('Swarm');
   for (const task of tasks) {
     const isRunning = task.status === 'running';
-    l0Node.total_count += 1;
-    if (isRunning) {
-      l0Node.active_count += 1;
-      l0Node.active_tasks.push({
-        id: task.id,
-        tool: task.tool,
-        title: task.title,
-        started_at: task.started_at,
-      });
+    if (task.tool !== 'route_swarm_shard') {
+      l0Node.total_count += 1;
+      if (isRunning) {
+        l0Node.active_count += 1;
+        l0Node.active_tasks.push({
+          id: task.id,
+          tool: task.tool,
+          title: task.title,
+          started_at: task.started_at,
+        });
+      }
+    }
+    if (task.swarm_profile && isRunning && swarmNode) {
+      swarmNode.profile = task.swarm_profile;
     }
 
     const pathNodes = Array.isArray(task.route_path) && task.route_path.length > 0 ? task.route_path : ['L0'];
@@ -200,11 +288,13 @@ export function buildTopology(config = {}, tasks = []) {
       const to = pathNodes[i];
       if (!nodesMap.has(from) || !nodesMap.has(to)) continue;
       const kind =
-        to.startsWith('fallback_')
+        to.startsWith('fallback_') || to.startsWith('critic_fallback_')
           ? 'fallback'
           : from === 'L1' && to === 'L2'
             ? 'escalation'
-            : 'primary';
+            : to === 'L3' && from === 'L2'
+              ? 'review'
+              : 'primary';
       const edge = ensureEdge(from, to, kind);
       edge.count += 1;
       if (isRunning && i === pathNodes.length - 1) {
@@ -276,6 +366,284 @@ export function buildTopology(config = {}, tasks = []) {
   return {
     nodes: [...nodesMap.values()],
     edges: [...edgesMap.values()],
+  };
+}
+
+function classifySessionKind(task) {
+  if (task.tool === 'route_swarm') return 'batch';
+  if (task.tool === 'route_swarm_shard') return 'shard';
+  if (task.tool === 'route_review') return 'review';
+  if (task.tool === 'route_explore') return 'explore';
+  if (task.tool === 'route_implement') return 'implement';
+  if (task.tool === 'route_verify') return task.source === 'shell' ? 'shell' : 'verify';
+  return 'task';
+}
+
+/**
+ * Builds the dynamic session-to-session topology graph:
+ * - Always includes all active (running) sessions and their batches/shards.
+ * - Includes the most recent completed batch (all shards) and up to 8 recent
+ *   top-level sessions (rendered dimmed in the UI for post-run inspection).
+ * - Strong solid edges: L0 dispatch, Swarm batch -> shards fan-out,
+ *   parent_task_id -> child review, and primary -> fallback takeover.
+ * - Dashed edges: lightweight workspace+time-window relay (L1 -> L2 -> L3).
+ */
+export function buildSessionTopology(tasks = []) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return {
+      empty: true,
+      active_count: 0,
+      recent_count: 0,
+      nodes: [],
+      edges: [],
+    };
+  }
+
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const selectedIds = new Set();
+
+  // 1. All running tasks + their parent/batch peers
+  const activeBatchIds = new Set();
+  for (const t of tasks) {
+    if (t.status === 'running') {
+      selectedIds.add(t.id);
+      if (t.batch_id) activeBatchIds.add(t.batch_id);
+      if (t.parent_task_id && byId.has(t.parent_task_id)) {
+        selectedIds.add(t.parent_task_id);
+      }
+    }
+  }
+
+  // 2. Include all shards belonging to active batches
+  for (const t of tasks) {
+    if (t.batch_id && activeBatchIds.has(t.batch_id)) {
+      selectedIds.add(t.id);
+    }
+  }
+
+  // 3. Include the most recent completed Swarm batch (with all its shards) + up to 8 recent top-level sessions
+  const sortedByStartDesc = [...tasks].sort((a, b) =>
+    String(b.started_at || '').localeCompare(String(a.started_at || '')),
+  );
+
+  let latestCompletedBatchId = null;
+  let recentTopCount = 0;
+  for (const t of sortedByStartDesc) {
+    if (t.tool === 'route_swarm_shard') continue;
+    if (t.status !== 'running') {
+      if (t.tool === 'route_swarm' && !latestCompletedBatchId && !activeBatchIds.has(t.batch_id || t.id)) {
+        latestCompletedBatchId = t.batch_id || t.id;
+        selectedIds.add(t.id);
+        recentTopCount += 1;
+        continue;
+      }
+      if (recentTopCount < 8) {
+        selectedIds.add(t.id);
+        recentTopCount += 1;
+      }
+    }
+  }
+
+  if (latestCompletedBatchId) {
+    for (const t of tasks) {
+      if (t.batch_id === latestCompletedBatchId) {
+        selectedIds.add(t.id);
+      }
+    }
+  }
+
+  // 4. Pull in explicit parent/child review links for any selected session
+  for (const t of tasks) {
+    if (t.parent_task_id && (selectedIds.has(t.parent_task_id) || selectedIds.has(t.id))) {
+      if (byId.has(t.parent_task_id)) selectedIds.add(t.parent_task_id);
+      selectedIds.add(t.id);
+    }
+  }
+
+  const visibleTasks = tasks
+    .filter((t) => selectedIds.has(t.id))
+    .sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
+
+  const activeCount = visibleTasks.filter((t) => t.status === 'running').length;
+  const nodes = [
+    {
+      id: 'L0',
+      task_id: null,
+      kind: 'orchestrator',
+      label: 'L0 Orchestrator',
+      tier: 'L0',
+      status: activeCount > 0 ? 'running' : 'idle',
+      is_live: activeCount > 0,
+      active_count: activeCount,
+      total_visible: visibleTasks.length,
+    },
+  ];
+
+  const edges = [];
+  const edgeKeys = new Set();
+  const pushEdge = (edge) => {
+    const key = `${edge.from}->${edge.to}:${edge.kind}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({ id: key, ...edge });
+  };
+
+  const visibleIds = new Set(visibleTasks.map((t) => t.id));
+  const batchHubByBatchId = new Map();
+  for (const t of visibleTasks) {
+    if (t.tool === 'route_swarm') {
+      batchHubByBatchId.set(t.batch_id || t.id, t.id);
+    }
+  }
+
+  for (const t of visibleTasks) {
+    const kind = classifySessionKind(t);
+    const isLive = t.status === 'running';
+    nodes.push({
+      id: t.id,
+      task_id: t.id,
+      kind,
+      tool: t.tool,
+      label: t.shard_id ? `${t.shard_id}` : t.title,
+      title: t.title,
+      tier: t.current_tier || (kind === 'review' ? 'L3' : kind === 'explore' ? 'L1' : kind === 'implement' ? 'L2' : kind === 'batch' || kind === 'shard' ? 'SWARM' : 'SHELL'),
+      model: t.model_used || t.current_model || (t.source === 'shell' ? 'Direct Shell' : ''),
+      status: t.status,
+      is_live: isLive,
+      started_at: t.started_at,
+      duration_ms: t.duration_ms || 0,
+      workspace_dir: t.workspace_dir || '',
+      batch_id: t.batch_id || null,
+      shard_id: t.shard_id || null,
+      parent_task_id: t.parent_task_id || null,
+      verdict: t.verdict || t.review?.verdict || null,
+      fallback_level: Number(t.fallback_level) || 0,
+      modified_count: Array.isArray(t.modified_files) ? t.modified_files.length : 0,
+      swarm_mode: t.swarm_mode || null,
+      swarm_profile: t.swarm_profile || null,
+      total_shards: t.total_shards ?? null,
+      succeeded_shards: t.succeeded_shards ?? null,
+      failed_shards: t.failed_shards ?? null,
+      merge_status: t.merge_status || null,
+    });
+
+    // Strong solid edges
+    if (t.tool === 'route_swarm_shard') {
+      const parentId = (t.parent_task_id && visibleIds.has(t.parent_task_id))
+        ? t.parent_task_id
+        : (t.batch_id && batchHubByBatchId.get(t.batch_id)) || 'L0';
+      pushEdge({
+        from: parentId,
+        to: t.id,
+        kind: 'fanout',
+        style: 'solid',
+        active: isLive,
+        label: t.merge_status === 'conflict' ? 'conflict' : t.swarm_profile || '',
+      });
+    } else if (t.parent_task_id && visibleIds.has(t.parent_task_id)) {
+      pushEdge({
+        from: t.parent_task_id,
+        to: t.id,
+        kind: t.tool === 'route_review' ? 'review_chain' : 'child',
+        style: 'solid',
+        active: isLive,
+        label: t.tool === 'route_review' ? 'auto review' : 'child',
+      });
+    } else {
+      pushEdge({
+        from: 'L0',
+        to: t.id,
+        kind: 'dispatch',
+        style: 'solid',
+        active: isLive,
+        label: '',
+      });
+    }
+
+    // Explicit fallback takeover node when fallback_level > 0 or fallback attempt recorded
+    const fbAttempts = Array.isArray(t.attempts)
+      ? t.attempts.filter((a) => Number(a.level) > 0 && !a.skipped)
+      : [];
+    if (Number(t.fallback_level) > 0 || fbAttempts.length > 0) {
+      const lastFb = fbAttempts[fbAttempts.length - 1];
+      const fbNodeId = `${t.id}::fb`;
+      const fbLevel = Number(t.fallback_level) || Number(lastFb?.level) || 1;
+      const fbModel = lastFb?.model || t.model_used || t.current_model || '';
+      const fbLive = isLive && String(t.current_tier || '').includes('fallback');
+      nodes.push({
+        id: fbNodeId,
+        task_id: t.id,
+        kind: 'fallback',
+        tool: t.tool,
+        label: `Fallback L${fbLevel}`,
+        title: t.fallback_reasons?.[t.fallback_reasons.length - 1] || `Fallback takeover for ${t.title}`,
+        tier: `FB${fbLevel}`,
+        model: fbModel,
+        status: t.status,
+        is_live: fbLive,
+        started_at: lastFb?.started_at || t.updated_at || t.started_at,
+        duration_ms: lastFb?.duration_ms || 0,
+        parent_task_id: t.id,
+        fallback_level: fbLevel,
+      });
+      pushEdge({
+        from: t.id,
+        to: fbNodeId,
+        kind: 'fallback',
+        style: 'solid',
+        active: fbLive,
+        label: `FB L${fbLevel}`,
+      });
+    }
+  }
+
+  // Lightweight inferred dashed relay edges within same workspace_dir & 15-minute window
+  const RELAY_WINDOW_MS = 15 * 60 * 1000;
+  const topLevelChrono = visibleTasks.filter((t) => t.tool !== 'route_swarm_shard' && t.workspace_dir);
+  for (let i = 0; i < topLevelChrono.length; i++) {
+    const cur = topLevelChrono[i];
+    const curTime = Date.parse(cur.started_at || '');
+    if (!Number.isFinite(curTime)) continue;
+    // Skip if already explicitly linked to a parent
+    if (cur.parent_task_id && visibleIds.has(cur.parent_task_id)) continue;
+
+    // Look back for the closest preceding stage in the same workspace
+    let prevMatch = null;
+    for (let j = i - 1; j >= 0; j--) {
+      const prev = topLevelChrono[j];
+      if (prev.workspace_dir !== cur.workspace_dir) continue;
+      const prevTime = Date.parse(prev.started_at || '');
+      if (!Number.isFinite(prevTime) || curTime - prevTime > RELAY_WINDOW_MS) break;
+
+      const isExploreToImpl =
+        prev.tool === 'route_explore' && (cur.tool === 'route_implement' || cur.tool === 'route_swarm');
+      const isImplToReview =
+        (prev.tool === 'route_implement' || prev.tool === 'route_swarm') && cur.tool === 'route_review';
+      const isExploreToReview = prev.tool === 'route_explore' && cur.tool === 'route_review';
+
+      if (isExploreToImpl || isImplToReview || isExploreToReview) {
+        prevMatch = prev;
+        break;
+      }
+    }
+    if (prevMatch) {
+      pushEdge({
+        from: prevMatch.id,
+        to: cur.id,
+        kind: 'relay',
+        style: 'dashed',
+        active: cur.status === 'running',
+        label: 'relay',
+      });
+    }
+  }
+
+  return {
+    empty: false,
+    active_count: activeCount,
+    recent_count: visibleTasks.length - activeCount,
+    nodes,
+    edges,
   };
 }
 
@@ -391,7 +759,7 @@ export function createStateStore(options = {}) {
     if (!filePath) return;
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+      const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       const payload = {
         updated_at: new Date().toISOString(),
         tasks: getTasks({ skipDiskLoad: true }),
@@ -425,7 +793,17 @@ export function createStateStore(options = {}) {
     if (info.log_dir) setLogDir(info.log_dir);
     const id = info.id || generateTaskId(info.tool);
     const nowIso = info.started_at || new Date().toISOString();
-    const initialTier = info.initial_tier || (info.tool === 'route_explore' ? 'L1' : info.tool === 'route_implement' ? 'L2' : 'shell');
+    const initialTier =
+      info.initial_tier ||
+      (info.tool === 'route_explore'
+        ? 'L1'
+        : info.tool === 'route_implement'
+          ? 'L2'
+          : info.tool === 'route_review'
+            ? 'L3'
+            : info.tool === 'route_swarm' || info.tool === 'route_swarm_shard'
+              ? 'Swarm'
+              : 'shell');
     const routePath = ['L0'];
     if (initialTier && initialTier !== 'L0') routePath.push(initialTier);
 
@@ -457,6 +835,19 @@ export function createStateStore(options = {}) {
       source: null,
       summary: '',
       log_path: null,
+      batch_id: info.batch_id || null,
+      shard_id: info.shard_id || null,
+      parent_task_id: info.parent_task_id || null,
+      verdict: info.verdict || null,
+      review_mode: info.review_mode || null,
+      review: null,
+      swarm_mode: info.swarm_mode || null,
+      swarm_profile: info.swarm_profile || null,
+      total_shards: info.total_shards ?? null,
+      succeeded_shards: null,
+      failed_shards: null,
+      merge_status: null,
+      patch_path: null,
       tokens: { input: 0, output: 0, reasoning: 0 },
     };
 
@@ -562,6 +953,12 @@ export function createStateStore(options = {}) {
     task.summary = typeof finalInfo.summary === 'string' ? finalInfo.summary : task.summary;
     task.log_path = finalInfo.log_path ?? task.log_path;
     task.timed_out = Boolean(finalInfo.timed_out);
+    if (finalInfo.verdict !== undefined) task.verdict = finalInfo.verdict;
+    if (finalInfo.review !== undefined) task.review = finalInfo.review;
+    if (finalInfo.succeeded_shards !== undefined) task.succeeded_shards = finalInfo.succeeded_shards;
+    if (finalInfo.failed_shards !== undefined) task.failed_shards = finalInfo.failed_shards;
+    if (finalInfo.merge_status !== undefined) task.merge_status = finalInfo.merge_status;
+    if (finalInfo.patch_path !== undefined) task.patch_path = finalInfo.patch_path;
 
     // Aggregate tokens across all attempts
     const agg = { input: 0, output: 0, reasoning: 0 };
@@ -613,6 +1010,7 @@ export function createStateStore(options = {}) {
       },
       server_info: extra.server_info || null,
       topology: buildTopology(config, tasks),
+      session_graph: buildSessionTopology(tasks),
       tasks,
       metrics: computeMetrics(tasks),
     };

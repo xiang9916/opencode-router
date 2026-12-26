@@ -32,22 +32,28 @@ L0 基于摸底摘要产出可验收的 Spec，必须包含：
 - 边界条件与错误路径；
 - `verify_command`：完成后由路由直接执行的权威验证命令。
 
-## 3. L2 分批执行与 2 轮熔断（强制）
+## 3. L2 分批执行 / Swarm 并行分片与 2 轮熔断（强制）
 
-- 独立子任务拆成多次 `route_implement` 调用，每次只下发一个 Spec、文件白名单和 `verify_command`。
-- 路由回收 `modified_files`、`git_diff_stat`、`verify_exit_code`、`verify_errors`，并自动运行验证命令。
+- 独立子任务拆成 `route_implement` 调用，每次下发精确 Spec、文件白名单与 `verify_command`（可传 `profile` 覆盖模型档位，或设 `review_after_verify: true` 在验证通过后自动触发 L3 Critic 评审）。
+- **批量并行分片（`route_swarm`）**：当 SOP 已锁定、需对多个独立文件/模块并行审计（`mode: "readonly"`）或批量改造（`mode: "write"`）时，直接调用 `route_swarm`（默认 `worker_light: opencode-go/kimi-k3.2-flash#none`）。`write` 模式下非 worktree 要求各分片 `allowed_files` 非空且两两互斥；开启 `isolate_worktree: true` 时在独立 worktree 执行，无冲突的成功分片自动合并，有冲突或失败的分片保留 patch 交由 L0 处理。
 - **2 轮熔断（`max_fix_rounds: 2`）**：同一错误连续 2 轮修复仍失败时立即停止，上报根因线索与已尝试内容，禁止盲目重试。L0 必须接管根因诊断、修订 Spec 后再重新下发。
 - 额度、上下文或服务错误由路由按 `fallback_chain` 自动降级，返回 `fallback_level` 与 `fallback_reasons`。
 
-## 4. L0 终审与看板观测
+## 4. L3 Critic 异构对抗评审（`route_review`，推荐触发 + 软拦截）
 
-- 只审查最终 `git diff --stat`、关键 diff hunk 和验证输出，不整文件重读。
+- 复杂 Spec 定稿前（`mode: "spec_review"`）、跨多文件/高风险改动后（`mode: "diff_review"`）或重要文档定稿前（`mode: "doc_review"`），建议调用 `route_review`（严格只读，默认异构模型 `opencode-go/kimi-k3.1-pro#high`）。
+- 派发前极简汇报示例：`派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`、`并行派出 4 个 Swarm 分片子代理（worker_light: opencode-go/kimi-k3.2-flash#none）`。
+- 若返回 `verdict: "BLOCK"`，L0 应优先修复 `blocking_issues` 或向用户明确说明放行理由，最终裁决权归 L0。
+
+## 5. L0 终审与看板观测
+
+- 只审查最终 `git diff --stat`、关键 diff hunk、评审结论与验证输出，不整文件重读。
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
-- 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`log_path` 与验证证据。
+- 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`verdict`（如有）、`log_path` 与验证证据。
 
 ## 辅助工具与本地可视化看板
 
-- `router_dashboard`：查看/启停本地插件可视化看板（默认 `http://127.0.0.1:4098`），实时展示动态委派拓扑结构（L0 → L1/L2/Direct Shell → Fallback 链）与任务列表/日志详情。
+- `router_dashboard`：查看/启停本地插件可视化看板（默认 `http://127.0.0.1:4098`），实时展示**动态会话关联拓扑**（活跃与最近会话的派发、Swarm 扇出、Review 串联、Fallback 接管与同工作区接力关系）及任务详情/日志查看器。
 - `route_verify`：命令直接执行（通过则 0 token）；失败日志或描述性核验交给 L1 压缩，必要时升级 L2。
-- `router_status`：查看 OpenCode 版本、热服务状态、强制路由策略、看板地址、各档模型、变体、超时与 `last_call`。
+- `router_status`：查看 OpenCode 版本、热服务状态、并发上限、L3 Critic、Swarm 档位、强制路由策略、看板地址与 `last_call`。
 - `router-config.json` 每次工具调用热加载，修改后下一次调用即生效。

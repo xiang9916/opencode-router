@@ -25,14 +25,34 @@ opencode-router implement --spec "<spec>" --allowed-file <path> --verify "<comma
 
   3. If the 2-round circuit breaker trips (the same error fails 2 consecutive fix rounds), L2 stops. L0 must take over root-cause diagnosis, revise the Spec, and re-dispatch; never blindly retry.
 
-## Rule 3: Mandatory Verification (`opencode-router verify`)
+## Rule 3: Parallel Sharded Swarm (`opencode-router swarm`)
+
+- When a locked SOP applies to multiple independent files or modules, run parallel sharded execution via:
+
+```bash
+opencode-router swarm --mode readonly --shared-sop "<sop>" --tasks-file .swarm-tasks.json --profile worker_light --workspace "$PWD"
+```
+
+- For `--mode write`: declare non-empty, pairwise-disjoint `allowed_files` per task, or pass `--isolate-worktree` (conflict-free succeeded shards auto-merge; conflicted/failed patches are preserved in `log_dir`).
+
+## Rule 4: Heterogeneous L3 Critic Review (`opencode-router review`)
+
+- **Recommended trigger + soft-block**: before finalizing complex Specs (`--mode spec_review`), after multi-file/high-risk changes (`--mode diff_review`, or `implement --review-after-verify`), or before delivering key docs (`--mode doc_review`), invoke:
+
+```bash
+opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
+```
+
+- When `verdict === "BLOCK"`, prioritize fixing `blocking_issues` or explicitly explain the override rationale to the user; L0 retains final decision authority.
+
+## Rule 5: Mandatory Verification (`opencode-router verify`)
 
 - Run test/build checks or descriptive verification goals through `opencode-router verify --command "<cmd>" --workspace "$PWD"` (or `--verify` inside `implement`). Passing shell commands return immediately with 0 model tokens; failures compress via L1 and escalate to L2 if needed.
 
-## Rule 4: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
+## Rule 6: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
 
 - Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0.
-- **Pre-dispatch brief (mandatory)**: Before dispatching any subagent (`opencode-router explore` / `implement` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` or `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`).
+- **Pre-dispatch brief (mandatory)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）`, `并行派出 4 个 Swarm 分片子代理（worker_light: opencode-go/kimi-k3.2-flash#none）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.

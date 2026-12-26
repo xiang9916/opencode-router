@@ -39,6 +39,54 @@
     "mandatory_delegation": true,
     "max_direct_read_lines": 120
   },
+  "concurrency": {
+    "max_parallel_tasks": 4,
+    "max_parallel_writes": 2
+  },
+  "swarm": {
+    "default_profile": "worker_light",
+    "max_concurrency": 4,
+    "profiles": {
+      "worker_light": {
+        "model": "opencode-go/kimi-k3.2-flash",
+        "variant": "none",
+        "reasoning_effort": "none",
+        "timeout_sec": 180,
+        "max_context_hint": 262144
+      },
+      "explore": {
+        "model": "opencode-go/hy4-flash",
+        "variant": "none",
+        "reasoning_effort": "none",
+        "timeout_sec": 90,
+        "max_context_hint": 983040
+      },
+      "coder": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 300,
+        "max_context_hint": 1000000
+      }
+    }
+  },
+  "critic": {
+    "model": "opencode-go/kimi-k3.1-pro",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 240,
+    "max_context_hint": 262144,
+    "fallback": [
+      {
+        "name": "critic_fallback_fast",
+        "model": "opencode-go/kimi-k3.1-pro-fast",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 180,
+        "max_context_hint": 262144
+      }
+    ]
+  },
   "dashboard": {
     "enabled": true,
     "host": "127.0.0.1",

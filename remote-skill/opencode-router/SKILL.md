@@ -86,14 +86,36 @@ opencode-router implement \
 - 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`log_path` 与验证证据。
 - NEVER let a subagent run `git commit` or `git push`; NEVER print or leak `OPENCODE_API_KEY` or any other secret.
 
-## 辅助命令
+## 辅助与进阶命令（v1.3 Swarm 并行分片 + L3 Critic 对抗评审）
 
 ```bash
+# 并行分片 Swarm（默认轻模型 worker_light: kimi-k3.2-flash#none）
+opencode-router swarm \
+  --mode readonly \
+  --shared-sop "按统一清单审计每个模块的边界条件与错误处理" \
+  --tasks '[{"id":"s1","target":"src/a.mjs"},{"id":"s2","target":"src/b.mjs"}]' \
+  --workspace "$PWD"
+
+# 写模式开启 worktree 隔离（无冲突成功分片自动合并，冲突/失败保留 patch）
+opencode-router swarm \
+  --mode write \
+  --isolate-worktree \
+  --sop-file .swarm-sop.md \
+  --tasks-file .swarm-tasks.json \
+  --workspace "$PWD"
+
+# L3 Critic 异构强模型对抗评审（严格只读，kimi-k3.1-pro#high；推荐触发 + 软拦截）
+opencode-router review --mode spec_review --content-file .spec.md --workspace "$PWD"
+opencode-router review --mode diff_review --content "审查本次重构 Diff" --workspace "$PWD"
+
+# 实现验证通过后自动触发 L3 diff_review
+opencode-router implement --spec-file .spec.md --allowed-file src/a.mjs --verify "npm test" --review-after-verify --workspace "$PWD"
+
 # 命令直接执行；失败日志或描述性核验交给 L1 压缩，必要时升级 L2
 opencode-router verify --command "npm test" --workspace "$PWD"
 opencode-router verify --goal "确认未登录访问是否会跳转登录页" --workspace "$PWD"
 
-# 查看 OpenCode 版本、热服务状态、强制路由策略、各档模型、变体、超时与 last_call
+# 查看 OpenCode 版本、热服务状态、并发上限、L3 Critic、Swarm 档位、强制路由策略与 last_call
 opencode-router status
 ```
 

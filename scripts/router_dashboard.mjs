@@ -20,7 +20,7 @@ import { createStateStore, STATE_FILENAME } from './router_state.mjs';
 const __filename = fileURLToPath(import.meta.url);
 export const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, 'assets', 'dashboard.html');
 export const DASHBOARD_RESOURCE_URI = 'ui://opencode-router/dashboard.html';
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const MAX_LOG_PREVIEW_BYTES = 64 * 1024;
 
 function isInsideDir(targetPath, dirPath) {

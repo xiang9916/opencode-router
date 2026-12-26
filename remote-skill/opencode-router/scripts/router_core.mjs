@@ -13,13 +13,14 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createStateStore, resolveTierNodeId } from './router_state.mjs';
+import { createStateStore, generateTaskId, resolveTierNodeId } from './router_state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +47,54 @@ export const DEFAULT_CODER = {
   max_context_hint: 1000000,
   max_fix_rounds: 2,
 };
+export const DEFAULT_CONCURRENCY = {
+  max_parallel_tasks: 4,
+  max_parallel_writes: 2,
+};
+export const DEFAULT_SWARM = {
+  default_profile: 'worker_light',
+  max_concurrency: 4,
+  profiles: {
+    worker_light: {
+      model: 'opencode-go/kimi-k3.2-flash',
+      variant: 'none',
+      reasoning_effort: 'none',
+      timeout_sec: 180,
+      max_context_hint: 262144,
+    },
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'none',
+      reasoning_effort: 'none',
+      timeout_sec: 90,
+      max_context_hint: 983040,
+    },
+    coder: {
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 1000000,
+    },
+  },
+};
+export const DEFAULT_CRITIC = {
+  model: 'opencode-go/kimi-k3.1-pro',
+  variant: 'high',
+  reasoning_effort: 'high',
+  timeout_sec: 240,
+  max_context_hint: 262144,
+  fallback: [
+    {
+      name: 'critic_fallback_fast',
+      model: 'opencode-go/kimi-k3.1-pro-fast',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 180,
+      max_context_hint: 262144,
+    },
+  ],
+};
 export const DEFAULT_ROUTING_POLICY = {
   mandatory_delegation: true,
   max_direct_read_lines: 120,
@@ -56,6 +105,72 @@ export const DEFAULT_DASHBOARD = {
   port: 4098,
   auto_start: true,
 };
+
+// ---------------------------------------------------------------------------
+// Async Semaphore (bounded concurrency)
+// ---------------------------------------------------------------------------
+
+export function createSemaphore(initialLimit = 4) {
+  let limit = Math.max(1, Math.floor(Number(initialLimit) || 1));
+  let active = 0;
+  const waiters = [];
+
+  function pump() {
+    while (active < limit && waiters.length > 0) {
+      active += 1;
+      const next = waiters.shift();
+      next();
+    }
+  }
+
+  function setLimit(nextLimit) {
+    const n = Math.floor(Number(nextLimit));
+    if (Number.isFinite(n) && n >= 1) {
+      limit = n;
+      pump();
+    }
+  }
+
+  function acquire() {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      waiters.push(resolve);
+    });
+  }
+
+  function release() {
+    if (active > 0) active -= 1;
+    pump();
+  }
+
+  async function run(fn) {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  return {
+    acquire,
+    release,
+    run,
+    setLimit,
+    get active() {
+      return active;
+    },
+    get limit() {
+      return limit;
+    },
+    get pending() {
+      return waiters.length;
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -176,11 +291,67 @@ export function loadConfig(configPath) {
     parsed.dashboard && typeof parsed.dashboard === 'object' && !Array.isArray(parsed.dashboard)
       ? parsed.dashboard
       : {};
+  const concurrencyObj =
+    parsed.concurrency && typeof parsed.concurrency === 'object' && !Array.isArray(parsed.concurrency)
+      ? parsed.concurrency
+      : {};
+  const swarmObj =
+    parsed.swarm && typeof parsed.swarm === 'object' && !Array.isArray(parsed.swarm)
+      ? parsed.swarm
+      : {};
+  const swarmProfilesRaw =
+    swarmObj.profiles && typeof swarmObj.profiles === 'object' && !Array.isArray(swarmObj.profiles)
+      ? swarmObj.profiles
+      : {};
+  const swarmProfiles = {
+    worker_light: { ...DEFAULT_SWARM.profiles.worker_light, ...(swarmProfilesRaw.worker_light || {}) },
+    explore: { ...DEFAULT_SWARM.profiles.explore, ...(swarmProfilesRaw.explore || {}) },
+    coder: { ...DEFAULT_SWARM.profiles.coder, ...(swarmProfilesRaw.coder || {}) },
+  };
+  for (const [k, v] of Object.entries(swarmProfilesRaw)) {
+    if (!swarmProfiles[k] && v && typeof v === 'object' && !Array.isArray(v)) {
+      swarmProfiles[k] = { ...v };
+    }
+  }
+  const criticObj =
+    parsed.critic && typeof parsed.critic === 'object' && !Array.isArray(parsed.critic)
+      ? parsed.critic
+      : {};
+  const criticFallback = Array.isArray(criticObj.fallback)
+    ? criticObj.fallback
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map((entry) => ({ ...entry }))
+    : DEFAULT_CRITIC.fallback.map((entry) => ({ ...entry }));
+  const maxParallelTasks = clampPositiveInt(
+    concurrencyObj.max_parallel_tasks,
+    DEFAULT_CONCURRENCY.max_parallel_tasks,
+  );
+  const maxParallelWrites = clampPositiveInt(
+    concurrencyObj.max_parallel_writes,
+    DEFAULT_CONCURRENCY.max_parallel_writes,
+  );
   return {
     ...parsed,
     explore: { ...DEFAULT_EXPLORE, ...exploreObj },
     coder: { ...DEFAULT_CODER, ...coderObj },
     fallback_chain: fallbackChain.map((entry) => ({ ...entry })),
+    concurrency: {
+      max_parallel_tasks: maxParallelTasks,
+      max_parallel_writes: maxParallelWrites,
+    },
+    swarm: {
+      default_profile:
+        typeof swarmObj.default_profile === 'string' && swarmObj.default_profile.trim()
+          ? swarmObj.default_profile.trim()
+          : DEFAULT_SWARM.default_profile,
+      max_concurrency: clampPositiveInt(swarmObj.max_concurrency, DEFAULT_SWARM.max_concurrency),
+      profiles: swarmProfiles,
+    },
+    critic: {
+      ...DEFAULT_CRITIC,
+      ...criticObj,
+      fallback: criticFallback,
+    },
     max_output_chars: clampPositiveInt(parsed.max_output_chars, DEFAULT_MAX_OUTPUT_CHARS),
     opencode_server_url:
       typeof parsed.opencode_server_url === 'string' && parsed.opencode_server_url.trim()
@@ -1013,7 +1184,7 @@ export function writeFullLog(logDir, toolName, payload = {}) {
   const date = new Date();
   const stamp = date.toISOString().replace(/[:.]/g, '-');
   const safeTool = String(toolName || 'tool').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const rand = Math.random().toString(36).slice(2, 8);
+  const rand = crypto.randomBytes(4).toString('hex');
   const logPath = path.resolve(dir, `${stamp}-${safeTool}-${rand}.log`);
 
   const out = [];
@@ -1159,6 +1330,241 @@ function buildImplementPrompt({ workspaceDir, spec, allowedFiles, verifyCommand,
     '4. Root cause: required when BLOCKED or when the circuit breaker tripped',
     'Keep the report concise (under 1200 characters).',
   ].join('\n');
+}
+
+function buildReviewPrompt({
+  workspaceDir,
+  mode,
+  content,
+  targetPaths,
+  focusAreas,
+  strictness,
+  diffText,
+}) {
+  const modeDesc =
+    mode === 'spec_review'
+      ? 'Audit this implementation Spec / architecture plan for logical flaws, hidden assumptions, missing edge cases, race conditions, and over-engineering.'
+      : mode === 'diff_review'
+        ? 'Audit the real git diff against the change goal/spec for regression risks, breaking interfaces, out-of-scope edits, concurrency/data-integrity bugs, and missing test coverage.'
+        : 'Audit this document/proposal/analysis for logical gaps, inconsistent definitions, unsupported claims, and missing evidence.';
+  const strictBlock =
+    strictness === 'adversarial'
+      ? [
+          '- ADVERSARIAL RED-TEAM MODE: Do NOT be polite, do NOT repeat background, and do NOT rubber-stamp a plan just because it looks complete.',
+          '- Actively hunt for fatal defects, subtle edge cases, race conditions, data corruption, backward-compatibility breaks, and simpler/safer alternatives.',
+        ]
+      : [
+          '- Constructive rigorous review: focus on correctness, edge cases, and maintainability.',
+        ];
+  const lines = [
+    'You are the L3 Critic — an independent, strictly READ-ONLY heterogeneous reviewer.',
+    `Workspace: ${workspaceDir}`,
+    `Review Mode: ${mode}`,
+    `Objective: ${modeDesc}`,
+    '',
+    '## Content / Goal Under Review',
+    content,
+    '',
+    '## Target Paths (read-only verification scope)',
+    formatListOrNone(targetPaths, '(none specified; inspect only directly relevant files)'),
+    '',
+    '## Focus Areas',
+    formatListOrNone(focusAreas, '(general: correctness, concurrency, edge cases, backward compatibility, security)'),
+  ];
+  if (mode === 'diff_review') {
+    lines.push('', '## Captured Git Diff', diffText ? capTail(diffText, 24000) : '(no git diff captured; inspect target_paths directly)');
+  }
+  lines.push(
+    '',
+    '## Hard Rules',
+    '- STRICTLY READ-ONLY: never edit, create, or delete files, and never run mutating commands.',
+    ...strictBlock,
+    '- Return ONLY a single valid JSON object (no markdown commentary outside the JSON block) matching this exact schema:',
+    '```json',
+    '{',
+    '  "verdict": "APPROVE | CHANGES_REQUESTED | BLOCK",',
+    '  "blocking_issues": [',
+    '    {',
+    '      "severity": "critical | major",',
+    '      "location": "path/to/file.ext:10-25 or Spec section",',
+    '      "issue": "concrete defect description",',
+    '      "why_it_breaks": "trigger condition and impact",',
+    '      "suggested_fix": "minimal fix"',
+    '    }',
+    '  ],',
+    '  "blind_spots": ["hidden assumption or edge case missed by L0/L2"],',
+    '  "alternative_approach": "simpler or safer alternative if one clearly exists, otherwise null",',
+    '  "summary": "overall verdict in <= 200 characters"',
+    '}',
+    '```',
+  );
+  return lines.join('\n');
+}
+
+const VALID_VERDICTS = new Set(['APPROVE', 'CHANGES_REQUESTED', 'BLOCK']);
+
+/**
+ * Extracts and validates the structured JSON response from L3 Critic.
+ * Falls back gracefully when the model returns non-JSON prose.
+ */
+export function parseReviewJson(rawText, fallbackSummary = '') {
+  const text = String(rawText ?? '').trim();
+  const candidates = [];
+
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m;
+  while ((m = fenceRe.exec(text)) !== null) {
+    if (m[1] && m[1].trim()) candidates.push(m[1].trim());
+  }
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(text.slice(firstBrace, lastBrace + 1));
+  }
+  if (text.startsWith('{') && text.endsWith('}')) {
+    candidates.unshift(text);
+  }
+
+  for (const cand of candidates) {
+    try {
+      const obj = JSON.parse(cand);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+      const rawVerdict = String(obj.verdict || '').trim().toUpperCase();
+      const verdict = VALID_VERDICTS.has(rawVerdict) ? rawVerdict : 'CHANGES_REQUESTED';
+      const blockingIssues = Array.isArray(obj.blocking_issues)
+        ? obj.blocking_issues
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({
+              severity: String(item.severity || 'major').toLowerCase() === 'critical' ? 'critical' : 'major',
+              location: String(item.location || 'unspecified'),
+              issue: String(item.issue || ''),
+              why_it_breaks: String(item.why_it_breaks || ''),
+              suggested_fix: String(item.suggested_fix || ''),
+            }))
+        : [];
+      const blindSpots = Array.isArray(obj.blind_spots)
+        ? obj.blind_spots.map((s) => String(s)).filter(Boolean)
+        : [];
+      const alt =
+        obj.alternative_approach === null || obj.alternative_approach === undefined || obj.alternative_approach === ''
+          ? null
+          : String(obj.alternative_approach);
+      const summary = typeof obj.summary === 'string' && obj.summary.trim()
+        ? obj.summary.trim()
+        : fallbackSummary || `Critic verdict: ${verdict}`;
+      return {
+        parsed: true,
+        verdict,
+        blocking_issues: blockingIssues,
+        blind_spots: blindSpots,
+        alternative_approach: alt,
+        summary,
+      };
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return {
+    parsed: false,
+    verdict: 'CHANGES_REQUESTED',
+    blocking_issues: [],
+    blind_spots: [],
+    alternative_approach: null,
+    summary: text || fallbackSummary || 'L3 Critic returned unstructured output.',
+  };
+}
+
+function pathsOverlap(absA, absB) {
+  if (absA === absB) return true;
+  const relAB = path.relative(absA, absB);
+  if (relAB && !relAB.startsWith('..') && !path.isAbsolute(relAB)) return true;
+  const relBA = path.relative(absB, absA);
+  if (relBA && !relBA.startsWith('..') && !path.isAbsolute(relBA)) return true;
+  return false;
+}
+
+/**
+ * Validates that every task in a non-worktree write swarm declares a non-empty
+ * `allowed_files` list and that all tasks' allowed_files are pairwise disjoint.
+ */
+export function validateDisjointAllowedFiles(tasks, workspaceDir) {
+  const normalizedPerTask = [];
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const id = String(t?.id || `shard-${i + 1}`);
+    const list = normalizeStringList(t?.allowed_files);
+    if (list.length === 0) {
+      return {
+        ok: false,
+        error: `Swarm write task "${id}" must declare non-empty allowed_files when isolate_worktree is false`,
+      };
+    }
+    const resolved = list.map((f) => ({
+      raw: f,
+      abs: path.resolve(workspaceDir, expandHome(f)),
+    }));
+    normalizedPerTask.push({ id, files: resolved });
+  }
+
+  for (let i = 0; i < normalizedPerTask.length; i++) {
+    for (let j = i + 1; j < normalizedPerTask.length; j++) {
+      const a = normalizedPerTask[i];
+      const b = normalizedPerTask[j];
+      for (const fa of a.files) {
+        for (const fb of b.files) {
+          if (pathsOverlap(fa.abs, fb.abs)) {
+            return {
+              ok: false,
+              error: `Overlapping allowed_files between swarm tasks "${a.id}" (${fa.raw}) and "${b.id}" (${fb.raw}). Use disjoint allowed_files or set isolate_worktree: true.`,
+            };
+          }
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function buildSwarmShardPrompt({ workspaceDir, mode, sharedSop, shard }) {
+  const allowedFiles = normalizeStringList(shard.allowed_files);
+  const lines = [
+    `You are a Swarm ${mode === 'write' ? 'write' : 'read-only'} worker executing shard "${shard.id}".`,
+    `Workspace: ${workspaceDir}`,
+    '',
+    '## Shared SOP (apply strictly)',
+    sharedSop,
+    '',
+    '## Shard Target',
+    shard.target,
+  ];
+  if (shard.extra_spec) {
+    lines.push('', '## Shard-Specific Instructions', String(shard.extra_spec));
+  }
+  if (mode === 'readonly') {
+    lines.push(
+      '',
+      '## Rules',
+      '- READ-ONLY: do not create, edit, or delete any file.',
+      '- Focus strictly on this shard target and follow the Shared SOP output format.',
+      '- Keep the response concise (under 1000 characters).',
+    );
+  } else {
+    lines.push(
+      '',
+      '## Allowed Files (STRICT boundary)',
+      formatListOrNone(
+        allowedFiles,
+        '(isolated worktree: modify only files strictly required by this shard)',
+      ),
+      '- Do NOT modify files outside your shard scope.',
+    );
+    if (shard.verify_command) {
+      lines.push('', '## Verification Command', `Run \`${shard.verify_command}\` after your changes and ensure it passes.`);
+    }
+    lines.push('', '## Final Report', 'Concise summary (under 800 characters): STATUS, changed files, verification outcome.');
+  }
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,11 +1717,16 @@ export function createRouter(deps = {}) {
   const serverDeps = { probeUrl: probeUrlImpl, execCommand: execCommandImpl };
   const stateStore = deps.stateStore || createStateStore({ persist: deps.persistState !== false });
 
+  const taskSemaphore = createSemaphore(DEFAULT_CONCURRENCY.max_parallel_tasks);
+  const writeSemaphore = createSemaphore(DEFAULT_CONCURRENCY.max_parallel_writes);
+
   let lastCall = null;
 
   function getConfig() {
     const cfg = loadConfig(configPath);
     stateStore.setLogDir(cfg.log_dir);
+    taskSemaphore.setLimit(cfg.concurrency?.max_parallel_tasks || DEFAULT_CONCURRENCY.max_parallel_tasks);
+    writeSemaphore.setLimit(cfg.concurrency?.max_parallel_writes || DEFAULT_CONCURRENCY.max_parallel_writes);
     return cfg;
   }
 
@@ -1343,22 +1754,60 @@ export function createRouter(deps = {}) {
     return new Date(nowFn()).toISOString();
   }
 
-  function tierList(cfg, kind) {
+  function resolveProfileConfig(cfg, profileName, fallbackCfg) {
+    const key = typeof profileName === 'string' ? profileName.trim() : '';
+    if (!key) return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
+    const profiles = cfg.swarm?.profiles || {};
+    if (profiles[key] && typeof profiles[key] === 'object') {
+      return { name: key, tier: { ...profiles[key], name: key } };
+    }
+    if (key === 'explore') return { name: 'explore', tier: { ...cfg.explore, name: 'explore' } };
+    if (key === 'coder') return { name: 'coder', tier: { ...cfg.coder, name: 'coder' } };
+    return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
+  }
+
+  function tierList(cfg, kind, profileOverride = null) {
+    if (kind === 'critic' || kind === 'review') {
+      const criticFallbacks = Array.isArray(cfg.critic?.fallback)
+        ? cfg.critic.fallback.map((entry, idx) => ({
+            ...entry,
+            name: entry.name || `critic_fallback_${idx + 1}`,
+          }))
+        : [];
+      return [{ ...cfg.critic, name: 'critic' }, ...criticFallbacks];
+    }
+
     const fallbacks = cfg.fallback_chain.map((entry, idx) => ({
       ...entry,
       name: entry.name || `fallback_${idx + 1}`,
     }));
     if (kind === 'explore') {
-      return [{ ...cfg.explore, name: 'explore' }, ...fallbacks];
+      const primary = profileOverride
+        ? resolveProfileConfig(cfg, profileOverride, { ...cfg.explore, name: 'explore' }).tier
+        : { ...cfg.explore, name: 'explore' };
+      return [primary, ...fallbacks];
     }
-    return [{ ...cfg.coder, name: 'coder' }, ...fallbacks];
+    if (kind === 'swarm') {
+      const defName = cfg.swarm?.default_profile || 'worker_light';
+      const fallbackTier =
+        cfg.swarm?.profiles?.[defName] || DEFAULT_SWARM.profiles.worker_light;
+      const primary = resolveProfileConfig(cfg, profileOverride || defName, {
+        ...fallbackTier,
+        name: defName,
+      }).tier;
+      return [primary, ...fallbacks];
+    }
+    const primary = profileOverride
+      ? resolveProfileConfig(cfg, profileOverride, { ...cfg.coder, name: 'coder' }).tier
+      : { ...cfg.coder, name: 'coder' };
+    return [primary, ...fallbacks];
   }
 
   function buildRunArgs(mode, modelSpec, server, prompt) {
     const args = ['run', '--model', modelSpec];
-    if (mode === 'explore') {
+    if (mode === 'explore' || mode === 'review' || mode === 'critic' || mode === 'swarm_readonly') {
       args.push('--agent', 'plan');
-    } else if (mode === 'implement') {
+    } else if (mode === 'implement' || mode === 'swarm_write') {
       args.push('--auto');
     }
     args.push('--archived', '--format', 'json');
@@ -1426,35 +1875,35 @@ export function createRouter(deps = {}) {
             model: spec,
           });
         }
-        let res;
-        if (runProcessImpl) {
-          try {
-            res = normalizeExecResult(
-              await runProcessImpl('opencode', args, {
-                cwd: workspaceDir,
-                env: buildChildEnv({}),
-                timeoutMs: timeoutSec * 1000,
-                timeoutSec,
-                timeout_sec: timeoutSec,
-                stdio: ['ignore', 'pipe', 'pipe'],
-                detached: process.platform !== 'win32',
-              }),
-            );
-          } catch (err) {
-            res = {
-              exitCode: 127,
-              stdout: '',
-              stderr: `Failed to spawn opencode: ${err?.message || err}`,
-              timedOut: false,
-              durationMs: 0,
-            };
+        const res = await taskSemaphore.run(async () => {
+          if (runProcessImpl) {
+            try {
+              return normalizeExecResult(
+                await runProcessImpl('opencode', args, {
+                  cwd: workspaceDir,
+                  env: buildChildEnv({}),
+                  timeoutMs: timeoutSec * 1000,
+                  timeoutSec,
+                  timeout_sec: timeoutSec,
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  detached: process.platform !== 'win32',
+                }),
+              );
+            } catch (err) {
+              return {
+                exitCode: 127,
+                stdout: '',
+                stderr: `Failed to spawn opencode: ${err?.message || err}`,
+                timedOut: false,
+                durationMs: 0,
+              };
+            }
           }
-        } else {
-          res = await runOpenCodeProcess(
+          return runOpenCodeProcess(
             { args, cwd: workspaceDir, timeoutSec, env: {} },
             { spawn: spawnImpl, now: nowFn },
           );
-        }
+        });
         const parsed = parseOpenCodeJsonOutput(res.stdout);
         const parsedError = parsed.errors.length > 0
           ? parsed.errors.join(' | ')
@@ -1600,6 +2049,9 @@ export function createRouter(deps = {}) {
     }
 
     const targetPaths = normalizeStringList(input.target_paths);
+    const profileOverride = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : null;
+    const tiers = tierList(cfg, 'explore', profileOverride);
+    const primaryTier = tiers[0] || cfg.explore;
     const requestedMax = Number(input.max_chars);
     const maxChars = Math.min(
       Number.isFinite(requestedMax) && requestedMax > 0 ? Math.floor(requestedMax) : cfg.max_output_chars,
@@ -1611,13 +2063,13 @@ export function createRouter(deps = {}) {
       input: { question },
       workspace_dir: workspaceDir,
       initial_tier: 'L1',
-      initial_model: formatModelSpec(cfg.explore.model, cfg.explore.variant),
+      initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
       target_paths: targetPaths,
       log_dir: cfg.log_dir,
     });
     const server = await detectServerNow(cfg);
     const seq = await runTierSequence({
-      tiers: tierList(cfg, 'explore'),
+      tiers,
       prompt,
       mode: 'explore',
       workspaceDir,
@@ -1639,6 +2091,7 @@ export function createRouter(deps = {}) {
         task_id: task.id,
         workspace_dir: workspaceDir,
         question,
+        profile: profileOverride,
         target_paths: targetPaths,
         max_chars: maxChars,
         server,
@@ -1700,6 +2153,8 @@ export function createRouter(deps = {}) {
     const spec = String(input.spec ?? '').trim();
     const allowedFiles = normalizeStringList(input.allowed_files);
     const verifyCommand = typeof input.verify_command === 'string' ? input.verify_command.trim() : '';
+    const profileOverride = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : null;
+    const reviewAfterVerify = Boolean(input.review_after_verify);
 
     if (!spec) {
       return {
@@ -1717,6 +2172,8 @@ export function createRouter(deps = {}) {
       };
     }
 
+    const tiers = tierList(cfg, 'implement', profileOverride);
+    const primaryTier = tiers[0] || cfg.coder;
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
     const prompt = buildImplementPrompt({
       workspaceDir,
@@ -1730,26 +2187,15 @@ export function createRouter(deps = {}) {
       input: { spec },
       workspace_dir: workspaceDir,
       initial_tier: 'L2',
-      initial_model: formatModelSpec(cfg.coder.model, cfg.coder.variant),
+      initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
       allowed_files: allowedFiles,
       verify_command: verifyCommand || null,
       log_dir: cfg.log_dir,
     });
     const server = await detectServerNow(cfg);
-    const seq = await runTierSequence({
-      tiers: tierList(cfg, 'implement'),
-      prompt,
-      mode: 'implement',
-      workspaceDir,
-      server,
-      taskId: task.id,
-    });
 
-    let status = seq.ok ? 'ok' : 'failed';
-    const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
-    const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
-    const summaryText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
-
+    let seq;
+    let status = 'failed';
     let modifiedFiles = [];
     let gitDiffStat = '';
     let verifyExitCode = null;
@@ -1760,55 +2206,84 @@ export function createRouter(deps = {}) {
     let verifyStderr = '';
     let verifyDurationMs = null;
 
-    const gitStatus = await execCommandImpl('git status --short', {
-      cwd: workspaceDir,
-      timeoutSec: 15,
-      env: {},
-    });
-    gitStatusRaw = [
-      gitStatus.stdout || '',
-      gitStatus.stderr ? `[stderr]\n${gitStatus.stderr}` : '',
-      `[exit_code] ${gitStatus.exitCode}`,
-    ].filter(Boolean).join('\n');
-    if (gitStatus.exitCode === 0) {
-      modifiedFiles = parseGitStatusShort(gitStatus.stdout);
-    }
+    await writeSemaphore.run(async () => {
+      seq = await runTierSequence({
+        tiers,
+        prompt,
+        mode: 'implement',
+        workspaceDir,
+        server,
+        taskId: task.id,
+      });
 
-    const gitDiff = await execCommandImpl('git diff --stat', {
-      cwd: workspaceDir,
-      timeoutSec: 15,
-      env: {},
-    });
-    gitDiffRaw = [
-      gitDiff.stdout || '',
-      gitDiff.stderr ? `[stderr]\n${gitDiff.stderr}` : '',
-      `[exit_code] ${gitDiff.exitCode}`,
-    ].filter(Boolean).join('\n');
-    if (gitDiff.exitCode === 0) {
-      gitDiffStat = String(gitDiff.stdout || '').trim();
-    }
+      status = seq.ok ? 'ok' : 'failed';
 
-    if (verifyCommand) {
-      const verifyTimeout = Number(cfg.coder.timeout_sec) > 0 ? Number(cfg.coder.timeout_sec) : 300;
-      const vres = await execCommandImpl(verifyCommand, {
+      const gitStatus = await execCommandImpl('git status --short', {
         cwd: workspaceDir,
-        timeoutSec: verifyTimeout,
+        timeoutSec: 15,
         env: {},
       });
-      verifyExitCode = vres.timedOut ? 124 : vres.exitCode;
-      verifyStdout = vres.stdout || '';
-      verifyStderr = vres.stderr || '';
-      verifyDurationMs = vres.durationMs ?? null;
-      if (verifyExitCode !== 0) {
-        if (seq.ok) status = 'verify_failed';
-        verifyErrors = extractVerifyErrors(verifyStdout, verifyStderr, 800);
-        if (vres.timedOut) {
-          const timeoutLine = `verify command timed out after ${verifyTimeout}s`;
-          verifyErrors = verifyErrors
-            ? (verifyErrors.toLowerCase().includes('timed out') ? verifyErrors : `${verifyErrors}\n${timeoutLine}`)
-            : timeoutLine;
+      gitStatusRaw = [
+        gitStatus.stdout || '',
+        gitStatus.stderr ? `[stderr]\n${gitStatus.stderr}` : '',
+        `[exit_code] ${gitStatus.exitCode}`,
+      ].filter(Boolean).join('\n');
+      if (gitStatus.exitCode === 0) {
+        modifiedFiles = parseGitStatusShort(gitStatus.stdout);
+      }
+
+      const gitDiff = await execCommandImpl('git diff --stat', {
+        cwd: workspaceDir,
+        timeoutSec: 15,
+        env: {},
+      });
+      gitDiffRaw = [
+        gitDiff.stdout || '',
+        gitDiff.stderr ? `[stderr]\n${gitDiff.stderr}` : '',
+        `[exit_code] ${gitDiff.exitCode}`,
+      ].filter(Boolean).join('\n');
+      if (gitDiff.exitCode === 0) {
+        gitDiffStat = String(gitDiff.stdout || '').trim();
+      }
+
+      if (verifyCommand) {
+        const verifyTimeout = Number(cfg.coder.timeout_sec) > 0 ? Number(cfg.coder.timeout_sec) : 300;
+        const vres = await execCommandImpl(verifyCommand, {
+          cwd: workspaceDir,
+          timeoutSec: verifyTimeout,
+          env: {},
+        });
+        verifyExitCode = vres.timedOut ? 124 : vres.exitCode;
+        verifyStdout = vres.stdout || '';
+        verifyStderr = vres.stderr || '';
+        verifyDurationMs = vres.durationMs ?? null;
+        if (verifyExitCode !== 0) {
+          if (seq.ok) status = 'verify_failed';
+          verifyErrors = extractVerifyErrors(verifyStdout, verifyStderr, 800);
+          if (vres.timedOut) {
+            const timeoutLine = `verify command timed out after ${verifyTimeout}s`;
+            verifyErrors = verifyErrors
+              ? (verifyErrors.toLowerCase().includes('timed out') ? verifyErrors : `${verifyErrors}\n${timeoutLine}`)
+              : timeoutLine;
+          }
         }
       }
+    });
+
+    const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
+    const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
+    const summaryText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+
+    let reviewResult = null;
+    if (reviewAfterVerify && status === 'ok') {
+      reviewResult = await routeReview({
+        mode: 'diff_review',
+        content: spec,
+        workspace_dir: workspaceDir,
+        target_paths: modifiedFiles.length > 0 ? modifiedFiles : allowedFiles,
+        strictness: 'adversarial',
+        parent_task_id: task.id,
+      });
     }
 
     const durationMs = Math.max(0, nowFn() - startedAt);
@@ -1824,6 +2299,9 @@ export function createRouter(deps = {}) {
     } else {
       extraSections.push('## verify command\n(none)');
     }
+    if (reviewResult) {
+      extraSections.push(`## L3 Critic review_after_verify\n${JSON.stringify(reviewResult, null, 2)}`);
+    }
 
     const logPath = writeFullLog(cfg.log_dir, 'route_implement', {
       duration_ms: durationMs,
@@ -1831,8 +2309,10 @@ export function createRouter(deps = {}) {
         task_id: task.id,
         workspace_dir: workspaceDir,
         spec,
+        profile: profileOverride,
         allowed_files: allowedFiles,
         verify_command: verifyCommand || null,
+        review_after_verify: reviewAfterVerify,
         server,
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
@@ -1842,6 +2322,7 @@ export function createRouter(deps = {}) {
         modified_files: modifiedFiles,
         verify_exit_code: verifyExitCode,
         verify_duration_ms: verifyDurationMs,
+        review_verdict: reviewResult?.verdict ?? null,
       },
       request: prompt,
       attempts: seq.attempts,
@@ -1865,6 +2346,8 @@ export function createRouter(deps = {}) {
       log_path: logPath,
       duration_ms: durationMs,
       timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+      verdict: reviewResult?.verdict ?? null,
+      review: reviewResult,
     });
 
     lastCall = {
@@ -1876,7 +2359,7 @@ export function createRouter(deps = {}) {
       timestamp: timestamp(),
     };
 
-    return {
+    const output = {
       status,
       model_used: modelUsed,
       fallback_level: fallbackLevel,
@@ -1889,6 +2372,10 @@ export function createRouter(deps = {}) {
       log_path: logPath,
       duration_ms: durationMs,
     };
+    if (reviewResult) {
+      output.review = reviewResult;
+    }
+    return output;
   }
 
   // -------------------------------------------------------------------------
@@ -2151,7 +2638,746 @@ export function createRouter(deps = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // Tool 4: router_status
+  // Tool 4: route_review (L3 Critic — Heterogeneous Adversarial Reviewer)
+  // -------------------------------------------------------------------------
+  async function routeReview(input = {}) {
+    const startedAt = nowFn();
+    const cfg = getConfig();
+    const workspaceDir = resolveWorkspace(input.workspace_dir);
+    const mode = typeof input.mode === 'string' ? input.mode.trim() : '';
+    const content = String(input.content ?? '').trim();
+    const validModes = new Set(['spec_review', 'diff_review', 'doc_review']);
+
+    if (!validModes.has(mode)) {
+      return {
+        status: 'failed',
+        verdict: 'BLOCK',
+        model_used: null,
+        fallback_level: 0,
+        fallback_reasons: [],
+        blocking_issues: [],
+        blind_spots: [],
+        alternative_approach: null,
+        summary: 'mode must be one of: spec_review, diff_review, doc_review',
+        log_path: null,
+        raw_log_path: null,
+        duration_ms: 0,
+      };
+    }
+    if (!content) {
+      return {
+        status: 'failed',
+        verdict: 'BLOCK',
+        model_used: null,
+        fallback_level: 0,
+        fallback_reasons: [],
+        blocking_issues: [],
+        blind_spots: [],
+        alternative_approach: null,
+        summary: 'content is required',
+        log_path: null,
+        raw_log_path: null,
+        duration_ms: 0,
+      };
+    }
+
+    const targetPaths = normalizeStringList(input.target_paths);
+    const focusAreas = normalizeStringList(input.focus_areas);
+    const strictness = input.strictness === 'normal' ? 'normal' : 'adversarial';
+    const diffRef = typeof input.diff_ref === 'string' ? input.diff_ref.trim() : '';
+    const parentTaskId = typeof input.parent_task_id === 'string' && input.parent_task_id.trim()
+      ? input.parent_task_id.trim()
+      : null;
+
+    let diffText = '';
+    if (mode === 'diff_review') {
+      const safeRef = diffRef && /^[a-zA-Z0-9._/^~:-]+$/.test(diffRef) ? diffRef : '';
+      const diffCmd = safeRef ? `git diff ${safeRef}` : 'git diff HEAD';
+      const diffRes = await execCommandImpl(diffCmd, {
+        cwd: workspaceDir,
+        timeoutSec: 20,
+        env: {},
+      });
+      if (diffRes.exitCode === 0 && diffRes.stdout) {
+        diffText = diffRes.stdout;
+      } else if (!safeRef) {
+        const fallbackDiff = await execCommandImpl('git diff', {
+          cwd: workspaceDir,
+          timeoutSec: 20,
+          env: {},
+        });
+        if (fallbackDiff.exitCode === 0) diffText = fallbackDiff.stdout || '';
+      }
+    }
+
+    const tiers = tierList(cfg, 'critic');
+    const primaryTier = tiers[0] || cfg.critic;
+    const prompt = buildReviewPrompt({
+      workspaceDir,
+      mode,
+      content,
+      targetPaths,
+      focusAreas,
+      strictness,
+      diffText,
+    });
+
+    const task = stateStore.startTask({
+      tool: 'route_review',
+      input: { mode, content },
+      workspace_dir: workspaceDir,
+      initial_tier: 'L3',
+      initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+      target_paths: targetPaths,
+      parent_task_id: parentTaskId,
+      review_mode: mode,
+      log_dir: cfg.log_dir,
+    });
+
+    const server = await detectServerNow(cfg);
+    const seq = await runTierSequence({
+      tiers,
+      prompt,
+      mode: 'review',
+      workspaceDir,
+      server,
+      taskId: task.id,
+    });
+
+    const durationMs = Math.max(0, nowFn() - startedAt);
+    const status = seq.ok ? 'ok' : 'failed';
+    const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
+    const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
+    const rawText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+    const parsedReview = seq.ok
+      ? parseReviewJson(rawText)
+      : {
+          parsed: false,
+          verdict: 'BLOCK',
+          blocking_issues: [],
+          blind_spots: [],
+          alternative_approach: null,
+          summary: rawText,
+        };
+
+    const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
+    const logPath = writeFullLog(cfg.log_dir, 'route_review', {
+      duration_ms: durationMs,
+      metadata: {
+        task_id: task.id,
+        parent_task_id: parentTaskId,
+        workspace_dir: workspaceDir,
+        mode,
+        strictness,
+        diff_ref: diffRef || null,
+        target_paths: targetPaths,
+        focus_areas: focusAreas,
+        server,
+        estimated_prompt_tokens: seq.estimatedTokens,
+        status,
+        verdict: parsedReview.verdict,
+        parsed_json: parsedReview.parsed,
+        model_used: modelUsed,
+        fallback_level: fallbackLevel,
+        fallback_reasons: seq.fallbackReasons,
+      },
+      request: prompt,
+      attempts: seq.attempts,
+      extra: diffText ? `## captured git diff\n${diffText}` : undefined,
+      stdout: lastAttempt?.stdout,
+      stderr: lastAttempt?.stderr,
+    });
+
+    const summary = truncateOutput(parsedReview.summary, cfg.max_output_chars, logPath);
+    const timedOut = Boolean(!seq.ok && seq.failure?.result?.timedOut);
+
+    stateStore.finishTask(task.id, {
+      status,
+      verdict: parsedReview.verdict,
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      fallback_reasons: seq.fallbackReasons,
+      summary,
+      log_path: logPath,
+      duration_ms: durationMs,
+      timed_out: timedOut,
+      review: {
+        verdict: parsedReview.verdict,
+        blocking_issues: parsedReview.blocking_issues,
+        blind_spots: parsedReview.blind_spots,
+        alternative_approach: parsedReview.alternative_approach,
+      },
+    });
+
+    lastCall = {
+      tool: 'route_review',
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      duration_ms: durationMs,
+      log_path: logPath,
+      timestamp: timestamp(),
+    };
+
+    return {
+      status,
+      verdict: parsedReview.verdict,
+      model_used: modelUsed,
+      fallback_level: fallbackLevel,
+      fallback_reasons: seq.fallbackReasons,
+      blocking_issues: parsedReview.blocking_issues,
+      blind_spots: parsedReview.blind_spots,
+      alternative_approach: parsedReview.alternative_approach,
+      summary,
+      parsed_json: parsedReview.parsed,
+      log_path: logPath,
+      raw_log_path: logPath,
+      duration_ms: durationMs,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Tool 5: route_swarm (Parallel Sharded Fan-out / Fan-in)
+  // -------------------------------------------------------------------------
+  async function routeSwarm(input = {}) {
+    const startedAt = nowFn();
+    const cfg = getConfig();
+    const workspaceDir = resolveWorkspace(input.workspace_dir);
+    const mode = typeof input.mode === 'string' ? input.mode.trim() : '';
+    const sharedSop = String(input.shared_sop ?? '').trim();
+    const rawTasks = Array.isArray(input.tasks) ? input.tasks : [];
+    const batchId = generateTaskId('swarm');
+
+    const profileName =
+      typeof input.profile === 'string' && input.profile.trim()
+        ? input.profile.trim()
+        : cfg.swarm?.default_profile || 'worker_light';
+    const isolateWorktree = mode === 'write' && Boolean(input.isolate_worktree);
+    const failFast = Boolean(input.fail_fast);
+
+    if (mode !== 'readonly' && mode !== 'write') {
+      return {
+        batch_id: batchId,
+        status: 'error',
+        error: 'mode must be "readonly" or "write"',
+        mode,
+        profile: profileName,
+        total: rawTasks.length,
+        succeeded: 0,
+        failed: rawTasks.length,
+        duration_ms: 0,
+        results: [],
+      };
+    }
+    if (!sharedSop) {
+      return {
+        batch_id: batchId,
+        status: 'error',
+        error: 'shared_sop is required',
+        mode,
+        profile: profileName,
+        total: rawTasks.length,
+        succeeded: 0,
+        failed: rawTasks.length,
+        duration_ms: 0,
+        results: [],
+      };
+    }
+    if (rawTasks.length === 0) {
+      return {
+        batch_id: batchId,
+        status: 'error',
+        error: 'tasks must be a non-empty array',
+        mode,
+        profile: profileName,
+        total: 0,
+        succeeded: 0,
+        failed: 0,
+        duration_ms: 0,
+        results: [],
+      };
+    }
+
+    const normalizedTasks = rawTasks.map((t, idx) => ({
+      id: String(t?.id || `shard-${idx + 1}`).trim() || `shard-${idx + 1}`,
+      target: String(t?.target ?? '').trim(),
+      extra_spec: t?.extra_spec ? String(t.extra_spec) : '',
+      allowed_files: normalizeStringList(t?.allowed_files),
+      verify_command: typeof t?.verify_command === 'string' ? t.verify_command.trim() : '',
+    }));
+
+    for (const st of normalizedTasks) {
+      if (!st.target) {
+        return {
+          batch_id: batchId,
+          status: 'error',
+          error: `Swarm task "${st.id}" is missing a non-empty target`,
+          mode,
+          profile: profileName,
+          total: normalizedTasks.length,
+          succeeded: 0,
+          failed: normalizedTasks.length,
+          duration_ms: 0,
+          results: [],
+        };
+      }
+    }
+
+    if (mode === 'write' && !isolateWorktree) {
+      const check = validateDisjointAllowedFiles(normalizedTasks, workspaceDir);
+      if (!check.ok) {
+        return {
+          batch_id: batchId,
+          status: 'error',
+          error: check.error,
+          mode,
+          profile: profileName,
+          total: normalizedTasks.length,
+          succeeded: 0,
+          failed: normalizedTasks.length,
+          duration_ms: 0,
+          results: [],
+        };
+      }
+    }
+
+    const tiers = tierList(cfg, 'swarm', profileName);
+    const primaryTier = tiers[0] || DEFAULT_SWARM.profiles.worker_light;
+    const maxAllowedConcurrency = Math.min(
+      cfg.concurrency?.max_parallel_tasks || DEFAULT_CONCURRENCY.max_parallel_tasks,
+      cfg.swarm?.max_concurrency || DEFAULT_SWARM.max_concurrency,
+    );
+    const requestedConc = Number(input.max_concurrency);
+    const effectiveConcurrency = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(requestedConc) && requestedConc > 0 ? Math.floor(requestedConc) : maxAllowedConcurrency,
+        maxAllowedConcurrency,
+        normalizedTasks.length,
+      ),
+    );
+
+    const batchTask = stateStore.startTask({
+      id: batchId,
+      tool: 'route_swarm',
+      input: { mode, shared_sop: sharedSop, tasks: normalizedTasks },
+      workspace_dir: workspaceDir,
+      initial_tier: 'Swarm',
+      initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+      batch_id: batchId,
+      swarm_mode: mode,
+      swarm_profile: profileName,
+      total_shards: normalizedTasks.length,
+      log_dir: cfg.log_dir,
+    });
+
+    const server = await detectServerNow(cfg);
+    const perShardSummaryMax = Math.max(
+      240,
+      Math.min(600, Math.floor(cfg.max_output_chars / Math.max(1, Math.min(normalizedTasks.length, 4)))),
+    );
+
+    const shardOutputs = new Array(normalizedTasks.length);
+    const worktreePatches = new Array(normalizedTasks.length);
+    let aborted = false;
+    let nextIndex = 0;
+
+    async function runOneShard(idx) {
+      const shard = normalizedTasks[idx];
+      if (aborted && failFast) {
+        shardOutputs[idx] = {
+          id: shard.id,
+          status: 'skipped',
+          model_used: null,
+          fallback_level: 0,
+          modified_files: [],
+          verify_exit_code: null,
+          summary: 'Skipped due to fail_fast after an earlier shard failure.',
+          log_path: null,
+          duration_ms: 0,
+        };
+        return;
+      }
+
+      const shardStartedAt = nowFn();
+      const shardTask = stateStore.startTask({
+        tool: 'route_swarm_shard',
+        input: { shard_id: shard.id, target: shard.target },
+        workspace_dir: workspaceDir,
+        initial_tier: 'Swarm',
+        initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+        allowed_files: shard.allowed_files,
+        verify_command: shard.verify_command || null,
+        batch_id: batchId,
+        shard_id: shard.id,
+        parent_task_id: batchTask.id,
+        swarm_mode: mode,
+        swarm_profile: profileName,
+        log_dir: cfg.log_dir,
+      });
+
+      const safeShardId = shard.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || `shard_${idx}`;
+      let execDir = workspaceDir;
+      let worktreeDir = null;
+      let patchContent = '';
+
+      const executeBody = async () => {
+        if (isolateWorktree) {
+          const wtName = `opencode-wt-${batchId}-${safeShardId}-${crypto.randomBytes(3).toString('hex')}`;
+          worktreeDir = path.join(os.tmpdir(), wtName);
+          const addRes = await execCommandImpl(`git worktree add --detach "${worktreeDir}" HEAD`, {
+            cwd: workspaceDir,
+            timeoutSec: 30,
+            env: {},
+          });
+          if (addRes.exitCode !== 0) {
+            throw new Error(`Failed to create git worktree for shard "${shard.id}": ${addRes.stderr || addRes.stdout}`);
+          }
+          execDir = worktreeDir;
+        }
+
+        const prompt = buildSwarmShardPrompt({
+          workspaceDir: execDir,
+          mode,
+          sharedSop,
+          shard,
+        });
+        const runMode = mode === 'write' ? 'swarm_write' : 'swarm_readonly';
+        const seq = await runTierSequence({
+          tiers,
+          prompt,
+          mode: runMode,
+          workspaceDir: execDir,
+          server,
+          taskId: shardTask.id,
+        });
+
+        let status = seq.ok ? 'ok' : 'failed';
+        let modifiedFiles = [];
+        let gitDiffStat = '';
+        let verifyExitCode = null;
+        let verifyErrors = '';
+
+        if (mode === 'write') {
+          const gs = await execCommandImpl('git status --short', {
+            cwd: execDir,
+            timeoutSec: 15,
+            env: {},
+          });
+          if (gs.exitCode === 0) {
+            modifiedFiles = parseGitStatusShort(gs.stdout);
+          }
+          const gd = await execCommandImpl('git diff --stat', {
+            cwd: execDir,
+            timeoutSec: 15,
+            env: {},
+          });
+          if (gd.exitCode === 0) {
+            gitDiffStat = String(gd.stdout || '').trim();
+          }
+
+          if (shard.verify_command) {
+            const vTimeout = Number(primaryTier.timeout_sec) > 0 ? Number(primaryTier.timeout_sec) : 180;
+            const vres = await execCommandImpl(shard.verify_command, {
+              cwd: execDir,
+              timeoutSec: vTimeout,
+              env: {},
+            });
+            verifyExitCode = vres.timedOut ? 124 : vres.exitCode;
+            if (verifyExitCode !== 0) {
+              if (seq.ok) status = 'verify_failed';
+              verifyErrors = extractVerifyErrors(vres.stdout || '', vres.stderr || '', 500);
+            }
+          }
+
+          if (isolateWorktree) {
+            // Stage untracked files as intent-to-add so `git diff HEAD` captures new files in the patch.
+            await execCommandImpl('git add -N .', { cwd: execDir, timeoutSec: 15, env: {} });
+            const patchRes = await execCommandImpl('git diff HEAD', {
+              cwd: execDir,
+              timeoutSec: 20,
+              env: {},
+            });
+            if (patchRes.exitCode === 0 && patchRes.stdout) {
+              patchContent = patchRes.stdout;
+            }
+          }
+        }
+
+        const shardDurationMs = Math.max(0, nowFn() - shardStartedAt);
+        const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
+        const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
+        const rawSummary = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+        const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
+
+        const logPath = writeFullLog(cfg.log_dir, `route_swarm_${safeShardId}`, {
+          duration_ms: shardDurationMs,
+          metadata: {
+            batch_id: batchId,
+            task_id: shardTask.id,
+            shard_id: shard.id,
+            mode,
+            profile: profileName,
+            isolate_worktree: isolateWorktree,
+            workspace_dir: workspaceDir,
+            exec_dir: execDir,
+            target: shard.target,
+            allowed_files: shard.allowed_files,
+            verify_command: shard.verify_command || null,
+            status,
+            model_used: modelUsed,
+            fallback_level: fallbackLevel,
+            fallback_reasons: seq.fallbackReasons,
+            modified_files: modifiedFiles,
+            verify_exit_code: verifyExitCode,
+          },
+          request: prompt,
+          attempts: seq.attempts,
+          extra: [
+            gitDiffStat ? `## git diff --stat\n${gitDiffStat}` : '',
+            verifyErrors ? `## verify_errors\n${verifyErrors}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n') || undefined,
+          stdout: lastAttempt?.stdout,
+          stderr: lastAttempt?.stderr,
+        });
+
+        const summary = truncateOutput(rawSummary, perShardSummaryMax, logPath);
+        stateStore.finishTask(shardTask.id, {
+          status,
+          model_used: modelUsed,
+          fallback_level: fallbackLevel,
+          fallback_reasons: seq.fallbackReasons,
+          modified_files: modifiedFiles,
+          git_diff_stat: gitDiffStat,
+          verify_exit_code: verifyExitCode,
+          verify_errors: verifyErrors,
+          summary,
+          log_path: logPath,
+          duration_ms: shardDurationMs,
+          timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+        });
+
+        if (status !== 'ok' && failFast) {
+          aborted = true;
+        }
+
+        worktreePatches[idx] = {
+          patch: patchContent,
+          safeShardId,
+          shardTaskId: shardTask.id,
+        };
+        shardOutputs[idx] = {
+          id: shard.id,
+          status,
+          model_used: modelUsed,
+          fallback_level: fallbackLevel,
+          modified_files: modifiedFiles,
+          verify_exit_code: verifyExitCode,
+          summary,
+          log_path: logPath,
+          duration_ms: shardDurationMs,
+        };
+      };
+
+      try {
+        if (mode === 'write' && !isolateWorktree) {
+          await writeSemaphore.run(executeBody);
+        } else {
+          await executeBody();
+        }
+      } catch (err) {
+        const shardDurationMs = Math.max(0, nowFn() - shardStartedAt);
+        const errMsg = err?.message || String(err);
+        stateStore.finishTask(shardTask.id, {
+          status: 'failed',
+          summary: errMsg,
+          duration_ms: shardDurationMs,
+        });
+        if (failFast) aborted = true;
+        shardOutputs[idx] = {
+          id: shard.id,
+          status: 'failed',
+          model_used: null,
+          fallback_level: 0,
+          modified_files: [],
+          verify_exit_code: null,
+          summary: errMsg,
+          log_path: null,
+          duration_ms: shardDurationMs,
+        };
+      } finally {
+        if (worktreeDir) {
+          try {
+            await execCommandImpl(`git worktree remove --force "${worktreeDir}"`, {
+              cwd: workspaceDir,
+              timeoutSec: 20,
+              env: {},
+            });
+          } catch {
+            // ignore
+          }
+          try {
+            fs.rmSync(worktreeDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // Bounded concurrent worker pool
+    const workers = Array.from({ length: effectiveConcurrency }, async () => {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= normalizedTasks.length) break;
+        await runOneShard(idx);
+      }
+    });
+    await Promise.all(workers);
+
+    // Worktree post-processing: auto-merge conflict-free succeeded shards; preserve conflicted/failed patches
+    if (isolateWorktree) {
+      fs.mkdirSync(cfg.log_dir, { recursive: true });
+      for (let idx = 0; idx < normalizedTasks.length; idx++) {
+        const out = shardOutputs[idx];
+        const info = worktreePatches[idx];
+        if (!out || !info) continue;
+        const patch = info.patch || '';
+        if (!patch.trim()) {
+          if (out.status === 'ok') {
+            out.merge_status = 'no_changes';
+          }
+          continue;
+        }
+
+        if (out.status === 'ok') {
+          const tmpPatch = path.join(os.tmpdir(), `opencode-patch-${batchId}-${info.safeShardId}.patch`);
+          try {
+            fs.writeFileSync(tmpPatch, patch, 'utf8');
+            const checkRes = await execCommandImpl(`git apply --check "${tmpPatch}"`, {
+              cwd: workspaceDir,
+              timeoutSec: 20,
+              env: {},
+            });
+            if (checkRes.exitCode === 0) {
+              const applyRes = await execCommandImpl(`git apply "${tmpPatch}"`, {
+                cwd: workspaceDir,
+                timeoutSec: 20,
+                env: {},
+              });
+              if (applyRes.exitCode === 0) {
+                out.merge_status = 'applied';
+              } else {
+                const savedPatch = path.resolve(cfg.log_dir, `${batchId}-${info.safeShardId}-conflict.patch`);
+                fs.writeFileSync(savedPatch, patch, 'utf8');
+                out.merge_status = 'conflict';
+                out.patch_path = savedPatch;
+                out.status = 'conflict';
+                stateStore.finishTask(info.shardTaskId, {
+                  status: 'failed',
+                  merge_status: 'conflict',
+                  patch_path: savedPatch,
+                  summary: `${out.summary}\n[worktree merge conflict; patch saved: ${savedPatch}]`,
+                  duration_ms: out.duration_ms,
+                });
+              }
+            } else {
+              const savedPatch = path.resolve(cfg.log_dir, `${batchId}-${info.safeShardId}-conflict.patch`);
+              fs.writeFileSync(savedPatch, patch, 'utf8');
+              out.merge_status = 'conflict';
+              out.patch_path = savedPatch;
+              out.status = 'conflict';
+              stateStore.finishTask(info.shardTaskId, {
+                status: 'failed',
+                merge_status: 'conflict',
+                patch_path: savedPatch,
+                summary: `${out.summary}\n[worktree merge conflict; patch saved: ${savedPatch}]`,
+                duration_ms: out.duration_ms,
+              });
+            }
+          } finally {
+            try {
+              fs.rmSync(tmpPatch, { force: true });
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          const savedPatch = path.resolve(cfg.log_dir, `${batchId}-${info.safeShardId}-failed.patch`);
+          fs.writeFileSync(savedPatch, patch, 'utf8');
+          out.merge_status = 'preserved';
+          out.patch_path = savedPatch;
+          stateStore.finishTask(info.shardTaskId, {
+            status: out.status,
+            merge_status: 'preserved',
+            patch_path: savedPatch,
+            summary: out.summary,
+            duration_ms: out.duration_ms,
+          });
+        }
+      }
+    }
+
+    const succeeded = shardOutputs.filter((r) => r && r.status === 'ok').length;
+    const failed = normalizedTasks.length - succeeded;
+    const batchStatus = succeeded === normalizedTasks.length ? 'ok' : succeeded > 0 ? 'partial' : 'error';
+    const durationMs = Math.max(0, nowFn() - startedAt);
+
+    const batchLogPath = writeFullLog(cfg.log_dir, 'route_swarm', {
+      duration_ms: durationMs,
+      metadata: {
+        batch_id: batchId,
+        mode,
+        profile: profileName,
+        isolate_worktree: isolateWorktree,
+        fail_fast: failFast,
+        max_concurrency: effectiveConcurrency,
+        workspace_dir: workspaceDir,
+        status: batchStatus,
+        total: normalizedTasks.length,
+        succeeded,
+        failed,
+      },
+      extra: JSON.stringify(shardOutputs, null, 2),
+    });
+
+    stateStore.finishTask(batchTask.id, {
+      status: batchStatus === 'ok' ? 'ok' : batchStatus === 'partial' ? 'verify_failed' : 'failed',
+      model_used: formatModelSpec(primaryTier.model, primaryTier.variant),
+      succeeded_shards: succeeded,
+      failed_shards: failed,
+      summary: `Swarm ${mode} (${profileName}): ${succeeded}/${normalizedTasks.length} succeeded, ${failed} failed in ${formatDuration(durationMs)}.`,
+      log_path: batchLogPath,
+      duration_ms: durationMs,
+    });
+
+    lastCall = {
+      tool: 'route_swarm',
+      model_used: formatModelSpec(primaryTier.model, primaryTier.variant),
+      fallback_level: 0,
+      duration_ms: durationMs,
+      log_path: batchLogPath,
+      timestamp: timestamp(),
+    };
+
+    return {
+      batch_id: batchId,
+      status: batchStatus,
+      mode,
+      profile: profileName,
+      total: normalizedTasks.length,
+      succeeded,
+      failed,
+      duration_ms: durationMs,
+      log_path: batchLogPath,
+      results: shardOutputs,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Tool 6: router_status
   // -------------------------------------------------------------------------
   async function routerStatus() {
     const startedAt = nowFn();
@@ -2221,6 +3447,7 @@ export function createRouter(deps = {}) {
       hot_server: server,
       config_path: path.resolve(expandHome(configPath)),
       routing_policy: cfg.routing_policy,
+      concurrency: cfg.concurrency,
       dashboard: {
         ...cfg.dashboard,
         url: cfg.dashboard.enabled ? `http://${cfg.dashboard.host}:${cfg.dashboard.port}` : null,
@@ -2228,6 +3455,8 @@ export function createRouter(deps = {}) {
       tiers: {
         explore: { ...cfg.explore },
         coder: { ...cfg.coder },
+        critic: { ...cfg.critic },
+        swarm: { ...cfg.swarm },
         fallback_chain: cfg.fallback_chain.map((entry) => ({ ...entry })),
       },
       max_output_chars: cfg.max_output_chars,
@@ -2235,6 +3464,14 @@ export function createRouter(deps = {}) {
       server,
       explore: describeTier(cfg.explore, 0, 'explore'),
       coder: describeTier(cfg.coder, 0, 'coder'),
+      critic: describeTier(cfg.critic, 0, 'critic'),
+      swarm: {
+        default_profile: cfg.swarm.default_profile,
+        max_concurrency: cfg.swarm.max_concurrency,
+        profiles: Object.fromEntries(
+          Object.entries(cfg.swarm.profiles || {}).map(([k, v]) => [k, describeTier(v, 0, k)]),
+        ),
+      },
       fallback_chain: cfg.fallback_chain.map((entry, idx) =>
         describeTier(entry, idx + 1, entry.name || `fallback_${idx + 1}`),
       ),
@@ -2257,6 +3494,8 @@ export function createRouter(deps = {}) {
     routeExplore,
     routeImplement,
     routeVerify,
+    routeReview,
+    routeSwarm,
     routerStatus,
   };
 }

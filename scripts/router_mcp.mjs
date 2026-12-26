@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { createRouter } from './router_core.mjs';
 import { createDashboardServer, DASHBOARD_RESOURCE_URI } from './router_dashboard.mjs';
 
-const SERVER_INFO = { name: 'opencode-router', version: '1.2.0' };
+const SERVER_INFO = { name: 'opencode-router', version: '1.3.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const MCP_UI_EXTENSION = 'io.modelcontextprotocol/ui';
@@ -79,6 +79,11 @@ const TOOLS = [
           minimum: 100,
           description: '返回摘要的最大字符数；不会超过 router-config.json 的 max_output_chars',
         },
+        profile: {
+          type: 'string',
+          enum: ['worker_light', 'explore', 'coder'],
+          description: '可选：临时覆盖默认模型档位（省略时使用 explore 默认档位）',
+        },
       },
       required: ['question'],
       additionalProperties: false,
@@ -87,7 +92,7 @@ const TOOLS = [
   {
     name: 'route_implement',
     description:
-      'L2 实现层（opencode-go/deepseek-v4.1-flash#high）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。失败时按 fallback_chain 自动降级并跳过上下文不足的模型；返回紧凑 JSON：status、model_used、fallback_level、fallback_reasons、modified_files、git_diff_stat、summary、verify_exit_code、verify_errors、log_path、duration_ms。',
+      'L2 实现层（opencode-go/deepseek-v4.1-flash#high）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。支持可选 profile 覆盖与 review_after_verify（验证通过后自动触发 L3 Critic 对抗评审）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -107,6 +112,15 @@ const TOOLS = [
         verify_command: {
           type: 'string',
           description: '实现完成后由路由直接在 workspace_dir 执行的权威验证命令',
+        },
+        profile: {
+          type: 'string',
+          enum: ['worker_light', 'explore', 'coder'],
+          description: '可选：临时覆盖默认模型档位（省略时使用 coder 默认档位）',
+        },
+        review_after_verify: {
+          type: 'boolean',
+          description: '可选：当 verify_command 通过后自动触发一次 L3 Critic diff_review 并附带评审结果（默认 false）',
         },
       },
       required: ['spec'],
@@ -130,6 +144,114 @@ const TOOLS = [
         },
       },
       required: ['command_or_goal'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'route_swarm',
+    description:
+      '并行分片执行器（Swarm Fan-out / Fan-in）。基于锁定的 shared_sop 与多个独立分片 tasks 并行派发，支持轻模型降级（默认 worker_light: kimi-k3.2-flash#none）。write 模式下非 worktree 强制校验 allowed_files 两两互斥；isolate_worktree=true 时自动隔离执行并仅自动合并无冲突的成功分片，保留冲突/失败 patch。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['readonly', 'write'],
+          description: 'readonly（--agent plan 只读并行审计/探索）或 write（--auto 并行改造）',
+        },
+        shared_sop: {
+          type: 'string',
+          description: '所有分片共享的操作规范、输出格式与验收约束',
+        },
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '分片唯一标识' },
+              target: { type: 'string', description: '该分片的目标文件、模块或子任务说明' },
+              extra_spec: { type: 'string', description: '可选：该分片附加规范' },
+              allowed_files: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'write + isolate_worktree=false 时必填，且分片间必须两两互斥',
+              },
+              verify_command: { type: 'string', description: '可选：该分片独立的验证命令' },
+            },
+            required: ['id', 'target'],
+            additionalProperties: false,
+          },
+          description: '待并行执行的独立分片列表（至少 1 项）',
+        },
+        profile: {
+          type: 'string',
+          enum: ['worker_light', 'explore', 'coder'],
+          description: '可选：模型档位（默认 swarm.default_profile，即 worker_light）',
+        },
+        max_concurrency: {
+          type: 'integer',
+          minimum: 1,
+          description: '可选：最大并行分片数（上限不超过 router-config.json 的 concurrency.max_parallel_tasks）',
+        },
+        workspace_dir: {
+          type: 'string',
+          description: '工作区目录。默认使用当前工作目录',
+        },
+        isolate_worktree: {
+          type: 'boolean',
+          description: '可选：仅 mode="write" 生效；为每个分片创建独立 git worktree 并自动合并无冲突成功分片（默认 false）',
+        },
+        fail_fast: {
+          type: 'boolean',
+          description: '可选：任意分片失败时是否跳过未开始的分片（默认 false）',
+        },
+      },
+      required: ['mode', 'shared_sop', 'tasks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'route_review',
+    description:
+      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，独立 fallback 链，严格 --agent plan 只读）。支持 spec_review / diff_review / doc_review，返回结构化 verdict（APPROVE | CHANGES_REQUESTED | BLOCK）、blocking_issues、blind_spots 与 alternative_approach。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['spec_review', 'diff_review', 'doc_review'],
+          description: '评审模式：spec_review（方案审计）、diff_review（代码 Diff 找茬）、doc_review（文档论证审计）',
+        },
+        content: {
+          type: 'string',
+          description: '待评审的 Spec、变更目标说明或文档内容',
+        },
+        workspace_dir: {
+          type: 'string',
+          description: '工作区目录。默认使用当前工作目录',
+        },
+        target_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：限定 Kimi 只读核查的关联文件路径',
+        },
+        diff_ref: {
+          type: 'string',
+          description: '可选：仅 diff_review 生效，如 "HEAD" 或 "main...HEAD"（默认采集当前工作区相对 HEAD 的变更）',
+        },
+        focus_areas: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：重点审查维度（如 concurrency, security, backward_compatibility, data_integrity）',
+        },
+        strictness: {
+          type: 'string',
+          enum: ['normal', 'adversarial'],
+          description: '可选：评审严格度，默认 adversarial（红队挑刺模式）',
+        },
+      },
+      required: ['mode', 'content'],
       additionalProperties: false,
     },
   },
@@ -263,6 +385,10 @@ async function dispatchTool(name, args) {
       return { text: await router.routeImplement(args) };
     case 'route_verify':
       return { text: await router.routeVerify(args) };
+    case 'route_swarm':
+      return { text: await router.routeSwarm(args) };
+    case 'route_review':
+      return { text: await router.routeReview(args) };
     case 'router_status': {
       if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
       const status = await router.routerStatus(args);
@@ -373,6 +499,8 @@ async function handleMessage(msg) {
     case 'notifications/initialized':
       // A notification normally has no id; if a client sends an id anyway, answer politely.
       return { jsonrpc: '2.0', id, result: {} };
+    case 'shutdown':
+      return { jsonrpc: '2.0', id, result: null };
     case 'ping':
       return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list':
@@ -437,55 +565,89 @@ function writeLine(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+const LIFECYCLE_METHODS = new Set(['initialize', 'notifications/initialized', 'shutdown', 'exit']);
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
-let queue = Promise.resolve();
+let lifecycleQueue = Promise.resolve();
+const inFlight = new Set();
+
+function trackTask(promise) {
+  inFlight.add(promise);
+  promise.finally(() => {
+    inFlight.delete(promise);
+  });
+  return promise;
+}
+
+async function processSingleMessage(msg) {
+  const resp = await handleMessage(msg);
+  if (resp) writeLine(resp);
+}
 
 rl.on('line', (line) => {
   if (!line || !line.trim()) return;
-  queue = queue
-    .then(async () => {
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        writeLine(jsonRpcError(null, -32700, 'Parse error'));
-        return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    writeLine(jsonRpcError(null, -32700, 'Parse error'));
+    return;
+  }
+
+  if (Array.isArray(msg)) {
+    if (msg.length === 0) {
+      writeLine(jsonRpcError(null, -32600, 'Invalid Request'));
+      return;
+    }
+    const batchPromise = (async () => {
+      await lifecycleQueue;
+      const results = await Promise.all(msg.map((item) => handleMessage(item)));
+      const responses = results.filter(Boolean);
+      if (responses.length > 0) {
+        writeLine(responses);
       }
-      if (Array.isArray(msg)) {
-        if (msg.length === 0) {
-          writeLine(jsonRpcError(null, -32600, 'Invalid Request'));
-          return;
+    })().catch((err) => {
+      process.stderr.write(`[opencode-router] batch request handling error: ${err?.stack || err}\n`);
+    });
+    trackTask(batchPromise);
+    return;
+  }
+
+  const isLifecycle = msg && typeof msg === 'object' && LIFECYCLE_METHODS.has(msg.method);
+  if (isLifecycle) {
+    const pendingBeforeShutdown = msg.method === 'shutdown' ? [...inFlight] : [];
+    lifecycleQueue = lifecycleQueue
+      .then(async () => {
+        if (pendingBeforeShutdown.length > 0) {
+          await Promise.allSettled(pendingBeforeShutdown);
         }
-        const responses = [];
-        for (const item of msg) {
-          const resp = await handleMessage(item);
-          if (resp) responses.push(resp);
-        }
-        if (responses.length > 0) {
-          process.stdout.write(`${JSON.stringify(responses)}\n`);
-        }
-        return;
-      }
-      const resp = await handleMessage(msg);
-      if (resp) writeLine(resp);
-    })
+        await processSingleMessage(msg);
+      })
+      .catch((err) => {
+        process.stderr.write(`[opencode-router] lifecycle handling error: ${err?.stack || err}\n`);
+      });
+    return;
+  }
+
+  // Concurrent dispatch by JSON-RPC id (waits only for any pending lifecycle handshake).
+  const reqPromise = lifecycleQueue
+    .then(() => processSingleMessage(msg))
     .catch((err) => {
       process.stderr.write(`[opencode-router] request handling error: ${err?.stack || err}\n`);
     });
+  trackTask(reqPromise);
 });
 
 rl.on('close', () => {
-  queue
-    .finally(async () => {
-      try {
-        if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
-        await dashboard.stop();
-      } catch {
-        /* ignore */
-      }
-      debugLog('stdin closed; shutting down');
-      process.exitCode = 0;
-    });
+  Promise.allSettled([lifecycleQueue, ...inFlight]).finally(async () => {
+    try {
+      if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
+      await dashboard.stop();
+    } catch {
+      /* ignore */
+    }
+    debugLog('stdin closed; shutting down');
+    process.exitCode = 0;
+  });
 });
 
 process.on('uncaughtException', (err) => {
