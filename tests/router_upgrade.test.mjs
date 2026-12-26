@@ -416,7 +416,7 @@ test('router_dashboard: serves HTML UI, /api/state, SSE /api/events, /api/logs/:
     // 1. HTML UI
     const htmlRes = await httpGetJson(`${info.url}/`);
     assert.equal(htmlRes.status, 200);
-    assert.match(htmlRes.body, /Dynamic Delegation Topology/);
+    assert.match(htmlRes.body, /Live Session Topology/);
     assert.match(htmlRes.body, /Delegation Task List/);
 
     // 2. Health endpoint
@@ -544,24 +544,24 @@ test('router_mcp: supports Antigravity MCP Apps (ui:// resource, aux_pane/global
     { jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://opencode-router/dashboard.html' } },
     { jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'ui://opencode-router/missing.html' } },
     { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'echo mcp-app-ok', workspace_dir: tmpDir } } },
-    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'router_dashboard', arguments: {} } },
-    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'router_dashboard_state', arguments: {} } },
   ];
 
-  const out = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScript], {
-      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
-      stdio: ['pipe', 'pipe', 'pipe'],
+  const runMcpBatch = (batch) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [mcpScript], {
+        env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      child.stdout.on('data', (d) => {
+        stdout += d.toString();
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout }));
+      child.stdin.end(`${batch.map((r) => JSON.stringify(r)).join('\n')}\n`);
     });
-    let stdout = '';
-    child.stdout.on('data', (d) => {
-      stdout += d.toString();
-    });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout }));
-    child.stdin.end(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
-  });
 
+  const out = await runMcpBatch(requests);
   assert.equal(out.code, 0);
   const responses = out.stdout
     .trim()
@@ -605,44 +605,36 @@ test('router_mcp: supports Antigravity MCP Apps (ui:// resource, aux_pane/global
   // 4. unknown URI returns JSON-RPC error -32002
   assert.equal(byId.get(5).error.code, -32002);
 
-  // 5. router_dashboard and router_dashboard_state return structuredContent.snapshot with the recorded task
-  const dashCall = byId.get(7).result;
+  // 5. After route_verify finishes, router_dashboard and router_dashboard_state return structuredContent.snapshot
+  const outSnap = await runMcpBatch([
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'router_dashboard', arguments: {} } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'router_dashboard_state', arguments: {} } },
+  ]);
+  assert.equal(outSnap.code, 0);
+  const byIdSnap = new Map(outSnap.stdout.trim().split('\n').map((l) => JSON.parse(l)).map((r) => [r.id, r]));
+
+  const dashCall = byIdSnap.get(7).result;
   assert.ok(dashCall.structuredContent?.snapshot);
   assert.equal(dashCall.structuredContent.snapshot.tasks.length, 1);
 
-  const stateCall = byId.get(8).result;
+  const stateCall = byIdSnap.get(8).result;
   const taskId = stateCall.structuredContent.snapshot.tasks[0].id;
   assert.ok(taskId);
 
-  // 6. Test router_dashboard_log and router_dashboard_clear in a follow-up roundtrip
-  const out2 = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScript], {
-      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    child.stdout.on('data', (d) => {
-      stdout += d.toString();
-    });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout }));
-    const reqs2 = [
-      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'router_dashboard_log', arguments: { task_id: taskId } } },
-      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'router_dashboard_clear', arguments: {} } },
-    ];
-    child.stdin.end(`${reqs2.map((r) => JSON.stringify(r)).join('\n')}\n`);
-  });
-
-  assert.equal(out2.code, 0);
-  const res2 = out2.stdout
-    .trim()
-    .split('\n')
-    .map((l) => JSON.parse(l));
-  const logStructured = res2.find((r) => r.id === 1).result.structuredContent;
+  // 6. Test router_dashboard_log then router_dashboard_clear
+  const outLog = await runMcpBatch([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'router_dashboard_log', arguments: { task_id: taskId } } },
+  ]);
+  assert.equal(outLog.code, 0);
+  const logStructured = JSON.parse(outLog.stdout.trim()).result.structuredContent;
   assert.equal(logStructured.task_id, taskId);
   assert.match(logStructured.content, /opencode-router full log/);
 
-  const clearStructured = res2.find((r) => r.id === 2).result.structuredContent;
+  const outClear = await runMcpBatch([
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'router_dashboard_clear', arguments: {} } },
+  ]);
+  assert.equal(outClear.code, 0);
+  const clearStructured = JSON.parse(outClear.stdout.trim()).result.structuredContent;
   assert.equal(clearStructured.ok, true);
   assert.equal(clearStructured.snapshot.tasks.length, 0);
 

@@ -837,3 +837,77 @@ test('install-remote.sh --skill-only does not create GEMINI.md or .agents/enviro
     '--skill-only should not create .agents/environment.json',
   );
 });
+
+test('router_cli parses and dispatches swarm, review, --profile, and --review-after-verify', async () => {
+  const calls = [];
+  const fakeRouter = {
+    async routeSwarm(input) {
+      calls.push({ fn: 'routeSwarm', input });
+      return { batch_id: 'swarm-1', status: 'ok', total: input.tasks.length, succeeded: input.tasks.length, failed: 0, results: [] };
+    },
+    async routeReview(input) {
+      calls.push({ fn: 'routeReview', input });
+      return { status: 'ok', verdict: 'APPROVE', blocking_issues: [], blind_spots: [] };
+    },
+    async routeImplement(input) {
+      calls.push({ fn: 'routeImplement', input });
+      return { status: 'ok', review: { verdict: 'APPROVE' } };
+    },
+  };
+
+  const out1 = [];
+  const code1 = await runCli(
+    [
+      'swarm',
+      '--mode', 'write',
+      '--shared-sop', 'Update exports',
+      '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+      '--profile', 'worker_light',
+      '--max-concurrency', '2',
+      '--isolate-worktree',
+      '--compact',
+    ],
+    { router: fakeRouter, stdout: out1 },
+  );
+  assert.equal(code1, 0);
+  assert.equal(calls[0].fn, 'routeSwarm');
+  assert.equal(calls[0].input.mode, 'write');
+  assert.equal(calls[0].input.profile, 'worker_light');
+  assert.equal(calls[0].input.max_concurrency, 2);
+  assert.equal(calls[0].input.isolate_worktree, true);
+
+  const out2 = [];
+  const code2 = await runCli(
+    [
+      'review',
+      '--mode', 'diff_review',
+      '--content', 'Check concurrency safety',
+      '--focus-areas', 'concurrency,security',
+      '--strictness', 'adversarial',
+      '--compact',
+    ],
+    { router: fakeRouter, stdout: out2 },
+  );
+  assert.equal(code2, 0);
+  assert.equal(calls[1].fn, 'routeReview');
+  assert.equal(calls[1].input.mode, 'diff_review');
+  assert.deepEqual(calls[1].input.focus_areas, ['concurrency', 'security']);
+  assert.equal(calls[1].input.strictness, 'adversarial');
+
+  const out3 = [];
+  const code3 = await runCli(
+    [
+      'implement',
+      '--spec', 'Do thing',
+      '--profile', 'worker_light',
+      '--review-after-verify',
+      '--compact',
+    ],
+    { router: fakeRouter, stdout: out3 },
+  );
+  assert.equal(code3, 0);
+  assert.equal(calls[2].fn, 'routeImplement');
+  assert.equal(calls[2].input.profile, 'worker_light');
+  assert.equal(calls[2].input.review_after_verify, true);
+});
+

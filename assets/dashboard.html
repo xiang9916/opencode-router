@@ -230,6 +230,8 @@
       position: relative;
       width: 100%;
       overflow-x: auto;
+      overflow-y: auto;
+      max-height: 540px;
       padding: 12px 14px 16px;
       background:
         radial-gradient(circle at 1px 1px, rgba(139,155,180,0.08) 1px, transparent 0);
@@ -238,32 +240,60 @@
     svg.topo-svg {
       display: block;
       width: 100%;
-      min-width: 820px;
-      height: 330px;
+      min-width: 780px;
       user-select: none;
     }
+    .topo-legend {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-line {
+      width: 18px;
+      height: 0;
+      border-top: 2px solid var(--edge-used);
+    }
+    .legend-line.dashed { border-top-style: dashed; border-color: var(--violet); }
+    .legend-line.live { border-color: var(--cyan); }
     .edge-path {
       fill: none;
       stroke-width: 2;
       transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
     }
-    .edge-path.idle { stroke: var(--edge-idle); opacity: 0.7; }
-    .edge-path.used { stroke: var(--edge-used); opacity: 0.9; }
-    .edge-path.fallback-used { stroke: rgba(251,191,36,0.7); stroke-dasharray: 5 4; }
-    .edge-path.escalation-used { stroke: rgba(167,139,250,0.75); stroke-dasharray: 5 4; }
+    .edge-path.solid { stroke: var(--edge-used); opacity: 0.78; }
+    .edge-path.fanout { stroke: rgba(251,146,60,0.75); opacity: 0.85; }
+    .edge-path.review_chain { stroke: rgba(244,114,182,0.85); opacity: 0.9; }
+    .edge-path.fallback { stroke: rgba(251,191,36,0.85); opacity: 0.9; }
+    .edge-path.relay { stroke: rgba(167,139,250,0.72); stroke-dasharray: 5 4; opacity: 0.78; }
+    .edge-path.dimmed { opacity: 0.14 !important; }
+    .edge-path.highlighted { stroke-width: 3 !important; opacity: 1 !important; filter: drop-shadow(0 0 5px rgba(56,189,248,0.45)); }
     .edge-path.active {
       stroke: var(--cyan);
-      stroke-width: 3;
-      stroke-dasharray: 8 6;
-      animation: flow-dash 0.8s linear infinite;
+      stroke-width: 2.8;
+      stroke-dasharray: 8 5;
+      animation: flow-dash 0.85s linear infinite;
       filter: drop-shadow(0 0 6px rgba(56,189,248,0.55));
+      opacity: 1;
     }
     .edge-path.active.fallback { stroke: var(--amber); filter: drop-shadow(0 0 6px rgba(251,191,36,0.55)); }
+    .edge-path.active.fanout { stroke: #fb923c; filter: drop-shadow(0 0 6px rgba(251,146,60,0.5)); }
+    .edge-path.active.review_chain { stroke: #f472b6; filter: drop-shadow(0 0 6px rgba(244,114,182,0.5)); }
     @keyframes flow-dash {
-      to { stroke-dashoffset: -28; }
+      to { stroke-dashoffset: -26; }
     }
 
-    .node-group { cursor: pointer; }
+    .node-group { cursor: pointer; transition: opacity 0.2s; }
+    .node-group.completed { opacity: 0.62; }
+    .node-group.completed:hover, .node-group.selected, .node-group.highlighted { opacity: 1; }
+    .node-group.dimmed { opacity: 0.18 !important; }
     .node-box {
       fill: var(--node-bg);
       stroke: var(--node-border);
@@ -272,7 +302,8 @@
       transition: stroke 0.2s, fill 0.2s;
     }
     .node-group:hover .node-box { fill: var(--node-hover); stroke: var(--cyan); }
-    .node-group.selected .node-box { stroke: var(--cyan); stroke-width: 2.2; fill: var(--node-selected); }
+    .node-group.selected .node-box { stroke: var(--cyan); stroke-width: 2.4; fill: var(--node-selected); }
+    .node-group.highlighted .node-box { stroke: var(--cyan); stroke-width: 2; }
     .node-group.active .node-box { stroke: var(--cyan); stroke-width: 2; }
     .node-pulse {
       fill: none;
@@ -353,8 +384,13 @@
       cursor: pointer;
       transition: background 0.12s;
     }
+    .task-row.shard-row {
+      padding-left: 34px;
+      background: rgba(251, 146, 60, 0.03);
+    }
     .task-row:hover { background: var(--bg-hover); }
     .task-row.selected { background: rgba(56,189,248,0.09); border-left: 3px solid var(--cyan); padding-left: 11px; }
+    .task-row.shard-row.selected { padding-left: 31px; }
     .task-main { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
     .task-title {
       font-weight: 500;
@@ -396,8 +432,19 @@
     }
     .st-running { color: var(--cyan); background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.4); }
     .st-ok, .st-passed, .st-diagnosed { color: var(--emerald); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.35); }
-    .st-verify_failed { color: var(--amber); background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.38); }
-    .st-failed { color: var(--rose); background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.38); }
+    .st-verify_failed, .st-partial { color: var(--amber); background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.38); }
+    .st-failed, .st-error, .st-conflict { color: var(--rose); background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.38); }
+
+    .verdict-badge {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .v-APPROVE { color: var(--emerald); background: rgba(52,211,153,0.16); border: 1px solid rgba(52,211,153,0.4); }
+    .v-CHANGES_REQUESTED { color: var(--amber); background: rgba(251,191,36,0.16); border: 1px solid rgba(251,191,36,0.42); }
+    .v-BLOCK { color: var(--rose); background: rgba(248,113,113,0.18); border: 1px solid rgba(248,113,113,0.45); }
 
     .tool-tag {
       padding: 1px 6px;
@@ -409,6 +456,19 @@
     .tool-explore { color: var(--violet); background: rgba(167,139,250,0.14); }
     .tool-implement { color: var(--emerald); background: rgba(52,211,153,0.14); }
     .tool-verify { color: var(--blue); background: rgba(96,165,250,0.14); }
+    .tool-review { color: #f472b6; background: rgba(244,114,182,0.16); }
+    .tool-swarm { color: #fb923c; background: rgba(251,146,60,0.16); }
+
+    .batch-toggle {
+      background: rgba(251,146,60,0.12);
+      border: 1px solid rgba(251,146,60,0.35);
+      color: #fb923c;
+      border-radius: 4px;
+      padding: 0 6px;
+      font-size: 10px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
 
     .route-pill {
       color: #c5d4ea;
@@ -561,13 +621,18 @@
     <section class="panel">
       <div class="panel-head">
         <div class="panel-title">
-          <span>Dynamic Delegation Topology</span>
+          <span>Live Session Topology</span>
+          <span class="panel-hint" id="topoStatsHint"></span>
           <span id="nodeFilterBadge"></span>
         </div>
-        <span class="panel-hint">Click any node to filter tasks · Animated edges indicate live in-flight delegations</span>
+        <div class="topo-legend">
+          <span class="legend-item"><span class="legend-line live"></span>Live flow</span>
+          <span class="legend-item"><span class="legend-line"></span>Dispatch / Fan-out / Review / Fallback</span>
+          <span class="legend-item"><span class="legend-line dashed"></span>Workspace relay</span>
+        </div>
       </div>
-      <div class="topo-wrap">
-        <svg class="topo-svg" id="topoSvg" viewBox="0 0 1120 330" preserveAspectRatio="xMidYMid meet"></svg>
+      <div class="topo-wrap" id="topoWrap">
+        <svg class="topo-svg" id="topoSvg" viewBox="0 0 1120 260" preserveAspectRatio="xMidYMid meet"></svg>
       </div>
     </section>
 
@@ -583,6 +648,8 @@
             <button class="tab" data-filter="running">Running</button>
             <button class="tab" data-filter="explore">Explore (L1)</button>
             <button class="tab" data-filter="implement">Implement (L2)</button>
+            <button class="tab" data-filter="review">Review (L3)</button>
+            <button class="tab" data-filter="swarm">Swarm</button>
             <button class="tab" data-filter="verify">Verify</button>
             <button class="tab" data-filter="issues">Fallback / Failed</button>
           </div>
@@ -597,7 +664,7 @@
           <span class="panel-hint" id="inspectorId">Select a task</span>
         </div>
         <div class="detail-body" id="detailBody">
-          <div class="empty-state">Click any task on the left to inspect its routing chain, modified files, verification output, and raw log.</div>
+          <div class="empty-state">Click any session node above or task on the left to inspect its routing chain, modified files, critic verdict, verification output, and raw log.</div>
         </div>
       </div>
     </section>
@@ -607,9 +674,10 @@
     const state = {
       snapshot: null,
       filter: 'all',
-      nodeFilter: null,
+      highlightedNodeId: null,
       search: '',
       selectedTaskId: null,
+      collapsedBatches: new Set(),
       loadedLogs: new Map(),
     };
 
@@ -650,11 +718,19 @@
       }
     }
 
-    function tierColor(role) {
-      if (role === 'orchestrator') return '#38bdf8';
-      if (role === 'explore') return '#a78bfa';
-      if (role === 'coder') return '#34d399';
-      if (role === 'shell') return '#60a5fa';
+    function kindColor(kind) {
+      if (kind === 'orchestrator') return '#38bdf8';
+      if (kind === 'explore') return '#a78bfa';
+      if (kind === 'implement') return '#34d399';
+      if (kind === 'review') return '#f472b6';
+      if (kind === 'batch' || kind === 'shard') return '#fb923c';
+      if (kind === 'shell' || kind === 'verify') return '#60a5fa';
+      return '#fbbf24';
+    }
+
+    function verdictColor(verdict) {
+      if (verdict === 'APPROVE') return '#34d399';
+      if (verdict === 'BLOCK') return '#f87171';
       return '#fbbf24';
     }
 
@@ -690,129 +766,329 @@
             ? `MCP App · ${info.dashboard_url}`
             : 'Antigravity MCP App'
           : info.dashboard_url || window.location.origin;
-      $('subInfo').textContent = `v${info.version || '1.2.0'} · ${originLabel} · logs: ${info.log_dir || '/tmp/opencode-router-logs'}`;
+      $('subInfo').textContent = `v${info.version || '1.3.0'} · ${originLabel} · logs: ${info.log_dir || '/tmp/opencode-router-logs'}`;
     }
 
-    function computeLayout(nodes) {
+    /**
+     * Computes a clean left-to-right layered layout for the dynamic session graph.
+     * - L0 sits in column 0.
+     * - Subsequent columns follow topological depth (dispatch -> fan-out/review/fallback/relay).
+     * - Swarm shards always expand into the column right of their batch hub.
+     */
+    function computeSessionLayout(graph) {
+      const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+      const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+      const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+      const colById = new Map();
+      colById.set('L0', 0);
+
+      // Iterative longest-path relaxation (capped to prevent any cycle issues)
+      for (const n of nodes) {
+        if (!colById.has(n.id)) colById.set(n.id, 1);
+      }
+      for (let pass = 0; pass < Math.min(nodes.length + 2, 12); pass++) {
+        let changed = false;
+        for (const e of edges) {
+          const fromCol = colById.get(e.from);
+          const toCol = colById.get(e.to);
+          if (fromCol === undefined || toCol === undefined) continue;
+          const minTarget = fromCol + 1;
+          if (toCol < minTarget) {
+            colById.set(e.to, minTarget);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+
+      // Group nodes by column
+      const columns = new Map();
+      for (const n of nodes) {
+        const col = colById.get(n.id) ?? 1;
+        if (!columns.has(col)) columns.set(col, []);
+        columns.get(col).push(n);
+      }
+
+      const sortedCols = [...columns.keys()].sort((a, b) => a - b);
+      const colW = 228;
+      const colGap = 72;
+      const nodeH = 80;
+      const rowGap = 18;
+      const padX = 24;
+      const padY = 22;
+
       const pos = new Map();
-      const fallbacks = nodes.filter((n) => n.role === 'fallback');
-      const W = 210;
-      const H = 82;
+      const maxRows = Math.max(1, ...sortedCols.map((c) => columns.get(c).length));
+      const totalHeight = Math.max(230, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
 
-      pos.set('L0', { x: 26, y: 124, w: W, h: H });
-      pos.set('L1', { x: 325, y: 20, w: W, h: H });
-      pos.set('L2', { x: 325, y: 124, w: W, h: H });
-      pos.set('shell', { x: 325, y: 228, w: W, h: H });
+      // Sort each column by parent y-position (barycenter) so edges stay untangled
+      const incoming = new Map();
+      for (const e of edges) {
+        if (!incoming.has(e.to)) incoming.set(e.to, []);
+        incoming.get(e.to).push(e.from);
+      }
 
-      fallbacks.forEach((fb, idx) => {
-        const colX = 635 + idx * 245;
-        const rowY = idx % 2 === 0 ? 72 : 176;
-        pos.set(fb.id, { x: colX, y: rowY, w: W, h: H });
-      });
+      for (const col of sortedCols) {
+        const list = columns.get(col);
+        if (col > 0) {
+          list.sort((a, b) => {
+            const avgY = (id) => {
+              const preds = (incoming.get(id) || []).map((p) => pos.get(p)).filter(Boolean);
+              if (preds.length === 0) return 0;
+              return preds.reduce((s, p) => s + p.y, 0) / preds.length;
+            };
+            const diff = avgY(a.id) - avgY(b.id);
+            if (Math.abs(diff) > 1) return diff;
+            return String(a.started_at || a.id).localeCompare(String(b.started_at || b.id));
+          });
+        }
 
-      const maxX = Math.max(1120, 635 + Math.max(1, fallbacks.length) * 245 + 30);
-      return { pos, width: maxX, height: 330 };
+        const colHeight = list.length * nodeH + Math.max(0, list.length - 1) * rowGap;
+        const startY = Math.max(padY, Math.round((totalHeight - colHeight) / 2));
+        const x = padX + col * (colW + colGap);
+        list.forEach((n, idx) => {
+          const w = n.id === 'L0' ? 196 : colW;
+          pos.set(n.id, { x, y: startY + idx * (nodeH + rowGap), w, h: nodeH });
+        });
+      }
+
+      const maxCol = sortedCols.length > 0 ? sortedCols[sortedCols.length - 1] : 1;
+      const totalWidth = Math.max(960, padX * 2 + (maxCol + 1) * colW + maxCol * colGap);
+      return { pos, width: totalWidth, height: totalHeight };
+    }
+
+    /**
+     * Finds the upstream + downstream connected chain for a clicked session node
+     * (stopping at L0 so unrelated sibling branches are not pulled in).
+     */
+    function computeConnectedChain(graph, startId) {
+      const nodeIds = new Set([startId]);
+      const edgeIds = new Set();
+      if (!graph || !startId || startId === 'L0') return { nodeIds, edgeIds };
+
+      const edges = Array.isArray(graph.edges) ? graph.edges : [];
+      // Backward BFS to L0
+      const upQueue = [startId];
+      const visitedUp = new Set([startId]);
+      while (upQueue.length > 0) {
+        const cur = upQueue.shift();
+        for (const e of edges) {
+          if (e.to === cur) {
+            edgeIds.add(e.id);
+            nodeIds.add(e.from);
+            if (e.from !== 'L0' && !visitedUp.has(e.from)) {
+              visitedUp.add(e.from);
+              upQueue.push(e.from);
+            }
+          }
+        }
+      }
+
+      // Forward BFS to descendants (shards, auto-reviews, fallback nodes, relays)
+      const downQueue = [startId];
+      const visitedDown = new Set([startId]);
+      while (downQueue.length > 0) {
+        const cur = downQueue.shift();
+        for (const e of edges) {
+          if (e.from === cur) {
+            edgeIds.add(e.id);
+            nodeIds.add(e.to);
+            if (!visitedDown.has(e.to)) {
+              visitedDown.add(e.to);
+              downQueue.push(e.to);
+            }
+          }
+        }
+      }
+
+      return { nodeIds, edgeIds };
     }
 
     function renderTopology(snap) {
+      const wrap = $('topoWrap');
+      const graph = snap.session_graph || { empty: true, nodes: [], edges: [], active_count: 0, recent_count: 0 };
+      const statsHint = $('topoStatsHint');
+
+      if (graph.empty || !Array.isArray(graph.nodes) || graph.nodes.length <= 1) {
+        statsHint.textContent = 'idle';
+        $('nodeFilterBadge').innerHTML = '';
+        wrap.innerHTML = `
+          <div class="empty-state" style="padding:44px 18px">
+            <div style="font-size:13.5px;font-weight:600;color:var(--text);margin-bottom:6px">No active or recent delegation sessions</div>
+            <div>When L0 dispatches L1 Explore, L2 Coder, Swarm shards, or L3 Critic reviews, their live session relationships will render here automatically.</div>
+          </div>
+        `;
+        return;
+      }
+
+      statsHint.textContent = `· ${graph.active_count || 0} live · ${graph.recent_count || 0} recent`;
+
+      if (!$('topoSvg')) {
+        wrap.innerHTML = '<svg class="topo-svg" id="topoSvg" preserveAspectRatio="xMinYMid meet"></svg>';
+      }
       const svg = $('topoSvg');
-      const topo = snap.topology || { nodes: [], edges: [] };
-      const { pos, width, height } = computeLayout(topo.nodes);
+
+      const { pos, width, height } = computeSessionLayout(graph);
       svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.style.height = `${Math.min(500, Math.max(240, height))}px`;
+
+      // Validate highlightedNodeId still exists
+      if (state.highlightedNodeId && !graph.nodes.some((n) => n.id === state.highlightedNodeId)) {
+        state.highlightedNodeId = null;
+      }
+      const chain = state.highlightedNodeId ? computeConnectedChain(graph, state.highlightedNodeId) : null;
 
       const parts = [];
       parts.push(`
         <defs>
-          <marker id="arr-idle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3a4e70" />
+          <marker id="arr-solid" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#4b658f" />
           </marker>
           <marker id="arr-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
           </marker>
+          <marker id="arr-fanout" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c" />
+          </marker>
+          <marker id="arr-review" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6" />
+          </marker>
           <marker id="arr-fb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+          <marker id="arr-relay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
           </marker>
         </defs>
       `);
 
       // Edges
-      for (const edge of topo.edges) {
+      for (const edge of graph.edges) {
         const a = pos.get(edge.from);
         const b = pos.get(edge.to);
         if (!a || !b) continue;
 
-        let x1, y1, x2, y2, d;
-        if (edge.from === 'L1' && edge.to === 'L2') {
-          x1 = a.x + a.w / 2;
-          y1 = a.y + a.h;
-          x2 = b.x + b.w / 2;
-          y2 = b.y;
-          d = `M ${x1} ${y1} L ${x2} ${y2}`;
-        } else {
-          x1 = a.x + a.w;
-          y1 = a.y + a.h / 2;
-          x2 = b.x;
-          y2 = b.y + b.h / 2;
-          const dx = Math.max(40, (x2 - x1) * 0.5);
-          d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-        }
+        const x1 = a.x + a.w;
+        const y1 = a.y + a.h / 2;
+        const x2 = b.x;
+        const y2 = b.y + b.h / 2;
+        const dx = Math.max(36, (x2 - x1) * 0.48);
+        const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 
-        let cls = 'edge-path idle';
-        let marker = 'url(#arr-idle)';
-        if (edge.active) {
-          cls = `edge-path active ${edge.kind === 'fallback' ? 'fallback' : ''}`;
-          marker = edge.kind === 'fallback' ? 'url(#arr-fb)' : 'url(#arr-active)';
-        } else if (edge.count > 0) {
-          cls =
-            edge.kind === 'fallback'
-              ? 'edge-path fallback-used'
-              : edge.kind === 'escalation'
-                ? 'edge-path escalation-used'
-                : 'edge-path used';
-          marker = edge.kind === 'fallback' ? 'url(#arr-fb)' : 'url(#arr-idle)';
-        }
+        const inChain = chain ? chain.edgeIds.has(edge.id) : false;
+        const dimmed = chain && !inChain;
+        const kindCls = edge.kind === 'dispatch' ? 'solid' : edge.kind;
+        const cls = [
+          'edge-path',
+          kindCls,
+          edge.active ? 'active' : '',
+          inChain ? 'highlighted' : '',
+          dimmed ? 'dimmed' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        const marker =
+          edge.active && edge.kind === 'dispatch'
+            ? 'url(#arr-active)'
+            : edge.kind === 'fanout'
+              ? 'url(#arr-fanout)'
+              : edge.kind === 'review_chain'
+                ? 'url(#arr-review)'
+                : edge.kind === 'fallback'
+                  ? 'url(#arr-fb)'
+                  : edge.kind === 'relay'
+                    ? 'url(#arr-relay)'
+                    : 'url(#arr-solid)';
 
         parts.push(`<path class="${cls}" d="${d}" marker-end="${marker}" />`);
 
-        if (edge.count > 0 || edge.active) {
+        if (edge.label) {
           const mx = (x1 + x2) / 2;
           const my = (y1 + y2) / 2;
-          const label = edge.active ? `${edge.count} (${edge.active_count} live)` : `${edge.count}`;
-          const pillW = Math.max(26, label.length * 6.5 + 10);
+          const pillW = Math.max(34, edge.label.length * 6 + 12);
           parts.push(`
-            <g transform="translate(${mx - pillW / 2}, ${my - 10})">
-              <rect width="${pillW}" height="18" rx="9" fill="var(--bg-elev)" stroke="${edge.active ? (edge.kind === 'fallback' ? 'var(--amber)' : 'var(--cyan)') : 'var(--border-strong)'}" stroke-width="1" />
-              <text x="${pillW / 2}" y="12.5" text-anchor="middle" fill="${edge.active ? 'var(--text)' : 'var(--text-muted)'}" font-size="10" font-family="var(--mono)">${esc(label)}</text>
+            <g transform="translate(${mx - pillW / 2}, ${my - 9})" style="${dimmed ? 'opacity:0.15' : ''}">
+              <rect width="${pillW}" height="17" rx="8" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1" />
+              <text x="${pillW / 2}" y="11.5" text-anchor="middle" fill="var(--text-muted)" font-size="9.5" font-family="var(--mono)">${esc(edge.label)}</text>
             </g>
           `);
         }
       }
 
       // Nodes
-      for (const node of topo.nodes) {
+      for (const node of graph.nodes) {
         const box = pos.get(node.id);
         if (!box) continue;
-        const accent = tierColor(node.role);
-        const isSelected = state.nodeFilter === node.id;
-        const isActive = node.active_count > 0;
-        const modelShort = (node.model_spec || node.model || '').replace(/^opencode(-go)?\//, '');
+        const accent = kindColor(node.kind);
+        const isSelected = state.highlightedNodeId === node.id || (node.task_id && state.selectedTaskId === node.task_id && node.kind !== 'fallback');
+        const inChain = chain ? chain.nodeIds.has(node.id) : false;
+        const dimmed = chain && !inChain;
+        const isLive = Boolean(node.is_live);
+        const isCompleted = node.id !== 'L0' && !isLive;
+        const modelShort = (node.model || '').replace(/^opencode(-go)?\//, '');
+
+        const nodeCls = [
+          'node-group',
+          isLive ? 'active' : '',
+          isCompleted ? 'completed' : '',
+          isSelected ? 'selected' : '',
+          inChain && !isSelected ? 'highlighted' : '',
+          dimmed ? 'dimmed' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        const rawLabel = node.id === 'L0' ? 'L0 Orchestrator' : (node.label || node.title || node.id);
+        const titleShort = rawLabel.length > 22 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
+        const tierLabel = node.id === 'L0' ? 'L0' : (node.tier || node.kind.toUpperCase()).slice(0, 6);
+
+        let subLine = '';
+        if (node.id === 'L0') {
+          subLine = `${node.active_count || 0} live · ${node.total_visible || 0} shown`;
+        } else if (node.kind === 'batch') {
+          const doneTxt = node.succeeded_shards !== null && node.succeeded_shards !== undefined
+            ? `${node.succeeded_shards}/${node.total_shards ?? '?'} ok`
+            : `${node.total_shards ?? '?'} shards`;
+          subLine = `${node.swarm_profile || 'swarm'} · ${doneTxt}`;
+        } else {
+          const elapsed = isLive && node.started_at
+            ? fmtMs(Math.max(0, Date.now() - Date.parse(node.started_at)))
+            : fmtMs(node.duration_ms || 0);
+          subLine = `${node.status || 'ok'} · ${elapsed}${node.modified_count ? ` · ${node.modified_count}f` : ''}`;
+        }
+
+        const verdictPill = node.verdict
+          ? `
+            <g transform="translate(${box.w - 76}, ${box.h - 21})">
+              <rect width="68" height="15" rx="4" fill="rgba(15,23,42,0.85)" stroke="${verdictColor(node.verdict)}" stroke-width="0.9" />
+              <text x="34" y="10.5" text-anchor="middle" fill="${verdictColor(node.verdict)}" font-size="8.5" font-weight="700" font-family="var(--mono)">${esc(node.verdict === 'CHANGES_REQUESTED' ? 'CHANGES' : node.verdict)}</text>
+            </g>
+          `
+          : '';
+
+        const livePill = isLive && node.id !== 'L0'
+          ? `
+            <g transform="translate(${box.w - 48}, ${box.h - 21})">
+              <rect width="40" height="15" rx="7" fill="rgba(56,189,248,0.22)" stroke="var(--cyan)" stroke-width="0.8" />
+              <text x="20" y="10.5" text-anchor="middle" fill="var(--cyan)" font-size="8.5" font-weight="700" font-family="var(--mono)">LIVE</text>
+            </g>
+          `
+          : '';
 
         parts.push(`
-          <g class="node-group ${isSelected ? 'selected' : ''} ${isActive ? 'active' : ''}" data-node="${esc(node.id)}" transform="translate(${box.x}, ${box.y})">
-            ${isActive ? `<rect class="node-pulse" x="-3" y="-3" width="${box.w + 6}" height="${box.h + 6}" />` : ''}
+          <g class="${nodeCls}" data-node="${esc(node.id)}" data-task="${esc(node.task_id || '')}" transform="translate(${box.x}, ${box.y})">
+            <title>${esc(node.title || node.label || node.id)}</title>
+            ${isLive ? `<rect class="node-pulse" x="-3" y="-3" width="${box.w + 6}" height="${box.h + 6}" />` : ''}
             <rect class="node-box" width="${box.w}" height="${box.h}" />
             <rect x="0" y="0" width="4" height="${box.h}" rx="2" fill="${accent}" />
-            <text x="14" y="22" fill="var(--text)" font-size="12.5" font-weight="600">${esc(node.label)}</text>
-            <rect x="${box.w - 46}" y="9" width="36" height="17" rx="5" fill="${isActive ? 'rgba(56,189,248,0.2)' : 'rgba(139,155,180,0.12)'}" />
-            <text x="${box.w - 28}" y="21" text-anchor="middle" fill="${isActive ? 'var(--cyan)' : accent}" font-size="10" font-weight="700" font-family="var(--mono)">${esc(node.tier)}</text>
-            <text x="14" y="42" fill="var(--text-muted)" font-size="10.5" font-family="var(--mono)">${esc(modelShort.slice(0, 27))}</text>
-            <text x="14" y="64" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">calls: ${node.total_count} · avg: ${fmtMs(node.avg_duration_ms)}${node.error_count ? ` · err: ${node.error_count}` : ''}</text>
-            ${isActive ? `
-              <g transform="translate(${box.w - 64}, ${box.h - 22})">
-                <rect width="54" height="16" rx="8" fill="rgba(56,189,248,0.22)" stroke="var(--cyan)" stroke-width="0.8" />
-                <text x="27" y="11.5" text-anchor="middle" fill="var(--cyan)" font-size="9.5" font-weight="700" font-family="var(--mono)">${node.active_count} LIVE</text>
-              </g>
-            ` : ''}
+            <text x="12" y="21" fill="var(--text)" font-size="12" font-weight="600">${esc(titleShort)}</text>
+            <rect x="${box.w - 48}" y="8" width="40" height="16" rx="5" fill="${isLive ? 'rgba(56,189,248,0.2)' : 'rgba(139,155,180,0.12)'}" />
+            <text x="${box.w - 28}" y="19.5" text-anchor="middle" fill="${isLive ? 'var(--cyan)' : accent}" font-size="9.5" font-weight="700" font-family="var(--mono)">${esc(tierLabel)}</text>
+            <text x="12" y="40" fill="var(--text-muted)" font-size="10" font-family="var(--mono)">${esc((modelShort || node.kind).slice(0, 28))}</text>
+            <text x="12" y="61" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">${esc(subLine.slice(0, 24))}</text>
+            ${verdictPill || livePill}
           </g>
         `);
       }
@@ -821,16 +1097,27 @@
       svg.querySelectorAll('.node-group').forEach((el) => {
         el.addEventListener('click', () => {
           const id = el.getAttribute('data-node');
-          state.nodeFilter = state.nodeFilter === id ? null : id;
+          const taskId = el.getAttribute('data-task');
+          if (id === 'L0') {
+            state.highlightedNodeId = null;
+            renderAll();
+            return;
+          }
+          if (state.highlightedNodeId === id) {
+            state.highlightedNodeId = null;
+          } else {
+            state.highlightedNodeId = id;
+            if (taskId) state.selectedTaskId = taskId;
+          }
           renderAll();
         });
       });
 
       const badgeHost = $('nodeFilterBadge');
-      if (state.nodeFilter) {
-        badgeHost.innerHTML = `<span class="filter-chip">Filtered: ${esc(state.nodeFilter)} <button class="btn btn-sm" id="clearNodeFilter" style="padding:0 5px;border:none;background:transparent;color:inherit">✕</button></span>`;
+      if (state.highlightedNodeId) {
+        badgeHost.innerHTML = `<span class="filter-chip">Chain highlighted <button class="btn btn-sm" id="clearNodeFilter" style="padding:0 5px;border:none;background:transparent;color:inherit">✕</button></span>`;
         $('clearNodeFilter').addEventListener('click', () => {
-          state.nodeFilter = null;
+          state.highlightedNodeId = null;
           renderAll();
         });
       } else {
@@ -845,13 +1132,10 @@
         if (state.filter === 'running' && t.status !== 'running') return false;
         if (state.filter === 'explore' && t.tool !== 'route_explore') return false;
         if (state.filter === 'implement' && t.tool !== 'route_implement') return false;
+        if (state.filter === 'review' && t.tool !== 'route_review') return false;
+        if (state.filter === 'swarm' && t.tool !== 'route_swarm' && t.tool !== 'route_swarm_shard') return false;
         if (state.filter === 'verify' && t.tool !== 'route_verify') return false;
-        if (state.filter === 'issues' && !(t.fallback_level > 0 || t.status === 'failed' || t.status === 'verify_failed')) return false;
-
-        if (state.nodeFilter) {
-          const pathMatch = Array.isArray(t.route_path) && t.route_path.includes(state.nodeFilter);
-          if (!pathMatch) return false;
-        }
+        if (state.filter === 'issues' && !(t.fallback_level > 0 || t.status === 'failed' || t.status === 'verify_failed' || t.verdict === 'BLOCK')) return false;
 
         if (q) {
           const hay = [
@@ -861,6 +1145,9 @@
             t.model_used,
             t.current_model,
             t.workspace_dir,
+            t.batch_id,
+            t.shard_id,
+            t.verdict,
             ...(t.modified_files || []),
           ]
             .join(' ')
@@ -874,8 +1161,16 @@
     function toolBadge(tool) {
       if (tool === 'route_explore') return '<span class="tool-tag tool-explore">L1 explore</span>';
       if (tool === 'route_implement') return '<span class="tool-tag tool-implement">L2 implement</span>';
+      if (tool === 'route_review') return '<span class="tool-tag tool-review">L3 critic</span>';
+      if (tool === 'route_swarm') return '<span class="tool-tag tool-swarm">swarm batch</span>';
+      if (tool === 'route_swarm_shard') return '<span class="tool-tag tool-swarm">shard</span>';
       if (tool === 'route_verify') return '<span class="tool-tag tool-verify">verify</span>';
       return `<span class="tool-tag">${esc(tool)}</span>`;
+    }
+
+    function verdictBadge(verdict) {
+      if (!verdict) return '';
+      return `<span class="verdict-badge v-${esc(verdict)}">${esc(verdict)}</span>`;
     }
 
     function statusBadge(status) {
@@ -884,6 +1179,43 @@
         return `<span class="badge st-running"><span class="spinner"></span>RUNNING</span>`;
       }
       return `<span class="badge st-${esc(status)}">${esc(label)}</span>`;
+    }
+
+    function renderTaskRow(t, isShard = false, shardCount = 0) {
+      const isSelected = state.selectedTaskId === t.id;
+      const routeStr = (t.route_path || ['L0']).join(' → ');
+      const elapsed =
+        t.status === 'running' && t.started_at
+          ? Math.max(0, Date.now() - Date.parse(t.started_at))
+          : t.duration_ms;
+      const modCount = Array.isArray(t.modified_files) ? t.modified_files.length : 0;
+      const collapsed = t.tool === 'route_swarm' && state.collapsedBatches.has(t.batch_id || t.id);
+      const toggleBtn = t.tool === 'route_swarm' && shardCount > 0
+        ? `<button class="batch-toggle" data-batch-toggle="${esc(t.batch_id || t.id)}">${collapsed ? `▸ ${shardCount} shards` : `▾ ${shardCount} shards`}</button>`
+        : '';
+
+      return `
+        <div class="task-row ${isShard ? 'shard-row' : ''} ${isSelected ? 'selected' : ''}" data-id="${esc(t.id)}">
+          <div>${statusBadge(t.status)}</div>
+          <div class="task-main">
+            <div class="task-title" title="${esc(t.title)}">${esc(t.title)}</div>
+            <div class="task-meta">
+              ${toolBadge(t.tool)}
+              ${toggleBtn}
+              ${verdictBadge(t.verdict || t.review?.verdict)}
+              <span class="route-pill ${t.fallback_level > 0 ? 'fb' : ''}">${esc(routeStr)}</span>
+              ${t.model_used || t.current_model ? `<span>${esc((t.model_used || t.current_model).replace(/^opencode(-go)?\//, ''))}</span>` : ''}
+              ${modCount > 0 ? `<span>${modCount} file${modCount === 1 ? '' : 's'}</span>` : ''}
+              ${t.verify_exit_code !== null && t.verify_exit_code !== undefined ? `<span>verify:${t.verify_exit_code}</span>` : ''}
+              ${t.merge_status ? `<span>merge:${esc(t.merge_status)}</span>` : ''}
+            </div>
+          </div>
+          <div class="task-right">
+            <span class="live-dur" data-started="${t.status === 'running' ? esc(t.started_at) : ''}">${fmtMs(elapsed)}</span>
+            <span style="color:var(--text-dim)">${fmtTime(t.started_at)}</span>
+          </div>
+        </div>
+      `;
     }
 
     function renderTaskList() {
@@ -896,42 +1228,56 @@
         return;
       }
 
-      list.innerHTML = tasks
-        .map((t) => {
-          const isSelected = state.selectedTaskId === t.id;
-          const routeStr = (t.route_path || ['L0']).join(' → ');
-          const elapsed =
-            t.status === 'running' && t.started_at
-              ? Math.max(0, Date.now() - Date.parse(t.started_at))
-              : t.duration_ms;
-          const modCount = Array.isArray(t.modified_files) ? t.modified_files.length : 0;
-          return `
-            <div class="task-row ${isSelected ? 'selected' : ''}" data-id="${esc(t.id)}">
-              <div>${statusBadge(t.status)}</div>
-              <div class="task-main">
-                <div class="task-title" title="${esc(t.title)}">${esc(t.title)}</div>
-                <div class="task-meta">
-                  ${toolBadge(t.tool)}
-                  <span class="route-pill ${t.fallback_level > 0 ? 'fb' : ''}">${esc(routeStr)}</span>
-                  ${t.model_used || t.current_model ? `<span>${esc((t.model_used || t.current_model).replace(/^opencode(-go)?\//, ''))}</span>` : ''}
-                  ${modCount > 0 ? `<span>${modCount} file${modCount === 1 ? '' : 's'}</span>` : ''}
-                  ${t.verify_exit_code !== null && t.verify_exit_code !== undefined ? `<span>verify:${t.verify_exit_code}</span>` : ''}
-                </div>
-              </div>
-              <div class="task-right">
-                <span class="live-dur" data-started="${t.status === 'running' ? esc(t.started_at) : ''}">${fmtMs(elapsed)}</span>
-                <span style="color:var(--text-dim)">${fmtTime(t.started_at)}</span>
-              </div>
-            </div>
-          `;
-        })
-        .join('');
+      // Group swarm shards under their batch row when batch is present
+      const shardsByBatch = new Map();
+      const batchIdsPresent = new Set();
+      for (const t of tasks) {
+        if (t.tool === 'route_swarm') batchIdsPresent.add(t.batch_id || t.id);
+      }
+      for (const t of tasks) {
+        if (t.tool === 'route_swarm_shard' && t.batch_id && batchIdsPresent.has(t.batch_id)) {
+          if (!shardsByBatch.has(t.batch_id)) shardsByBatch.set(t.batch_id, []);
+          shardsByBatch.get(t.batch_id).push(t);
+        }
+      }
+
+      const rows = [];
+      for (const t of tasks) {
+        if (t.tool === 'route_swarm_shard' && t.batch_id && batchIdsPresent.has(t.batch_id)) {
+          continue;
+        }
+        if (t.tool === 'route_swarm') {
+          const bid = t.batch_id || t.id;
+          const shards = shardsByBatch.get(bid) || [];
+          rows.push(renderTaskRow(t, false, shards.length));
+          if (!state.collapsedBatches.has(bid)) {
+            for (const s of shards) {
+              rows.push(renderTaskRow(s, true, 0));
+            }
+          }
+        } else {
+          rows.push(renderTaskRow(t, false, 0));
+        }
+      }
+
+      list.innerHTML = rows.join('');
+
+      list.querySelectorAll('.batch-toggle').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const bid = btn.getAttribute('data-batch-toggle');
+          if (state.collapsedBatches.has(bid)) state.collapsedBatches.delete(bid);
+          else state.collapsedBatches.add(bid);
+          renderTaskList();
+        });
+      });
 
       list.querySelectorAll('.task-row').forEach((row) => {
         row.addEventListener('click', () => {
-          state.selectedTaskId = row.getAttribute('data-id');
-          renderTaskList();
-          renderInspector();
+          const id = row.getAttribute('data-id');
+          state.selectedTaskId = id;
+          state.highlightedNodeId = id;
+          renderAll();
         });
       });
     }
@@ -943,17 +1289,22 @@
       $('inspectorId').textContent = task ? task.id : 'Select a task';
 
       if (!task) {
-        host.innerHTML = '<div class="empty-state">Click any task on the left to inspect its routing chain, modified files, verification output, and raw log.</div>';
+        host.innerHTML = '<div class="empty-state">Click any session node above or task on the left to inspect its routing chain, modified files, critic verdict, verification output, and raw log.</div>';
         return;
       }
 
       const attempts = Array.isArray(task.attempts) ? task.attempts : [];
       const cachedLog = state.loadedLogs.get(task.id);
+      const reviewObj = task.review && typeof task.review === 'object' ? task.review : null;
+      const verdict = task.verdict || reviewObj?.verdict || null;
+      const blockingIssues = Array.isArray(reviewObj?.blocking_issues) ? reviewObj.blocking_issues : [];
+      const blindSpots = Array.isArray(reviewObj?.blind_spots) ? reviewObj.blind_spots : [];
 
       host.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           ${statusBadge(task.status)}
           ${toolBadge(task.tool)}
+          ${verdictBadge(verdict)}
           <span class="route-pill ${task.fallback_level > 0 ? 'fb' : ''}">${esc((task.route_path || ['L0']).join(' → '))}</span>
         </div>
 
@@ -964,9 +1315,44 @@
           <span class="kv-k">Duration</span><span class="kv-v">${fmtMs(task.duration_ms)}</span>
           <span class="kv-k">Workspace</span><span class="kv-v">${esc(task.workspace_dir || '-')}</span>
           <span class="kv-k">Fallback</span><span class="kv-v">level ${task.fallback_level || 0}${task.escalated ? ' (escalated to L2)' : ''}</span>
+          ${task.batch_id ? `<span class="kv-k">Batch ID</span><span class="kv-v">${esc(task.batch_id)}${task.shard_id ? ` / ${esc(task.shard_id)}` : ''}</span>` : ''}
+          ${task.swarm_profile ? `<span class="kv-k">Swarm</span><span class="kv-v">${esc(task.swarm_mode || '')} · profile: ${esc(task.swarm_profile)}${task.merge_status ? ` · merge: ${esc(task.merge_status)}` : ''}</span>` : ''}
+          ${task.patch_path ? `<span class="kv-k">Patch</span><span class="kv-v">${esc(task.patch_path)}</span>` : ''}
           ${task.verify_command ? `<span class="kv-k">Verify Cmd</span><span class="kv-v">${esc(task.verify_command)} (exit ${task.verify_exit_code ?? 'pending'})</span>` : ''}
           ${task.tokens && (task.tokens.input || task.tokens.output) ? `<span class="kv-k">Tokens</span><span class="kv-v">${fmtNum(task.tokens.input)} in / ${fmtNum(task.tokens.output)} out / ${fmtNum(task.tokens.reasoning)} reasoning</span>` : ''}
         </div>
+
+        ${blockingIssues.length > 0 ? `
+          <div>
+            <div class="section-label" style="color:var(--rose)">L3 Critic Blocking Issues (${blockingIssues.length})</div>
+            <div class="attempt-list">
+              ${blockingIssues.map((bi) => `
+                <div class="attempt-card" style="border-color:rgba(248,113,113,0.35)">
+                  <div class="attempt-top">
+                    <strong>[${esc(bi.severity)}] ${esc(bi.location)}</strong>
+                  </div>
+                  <div>${esc(bi.issue)}</div>
+                  ${bi.why_it_breaks ? `<div style="color:var(--text-muted)">Why: ${esc(bi.why_it_breaks)}</div>` : ''}
+                  ${bi.suggested_fix ? `<div style="color:var(--emerald)">Fix: ${esc(bi.suggested_fix)}</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${blindSpots.length > 0 ? `
+          <div>
+            <div class="section-label">Blind Spots (${blindSpots.length})</div>
+            <div class="code-box">${esc(blindSpots.map((b) => `- ${b}`).join('\n'))}</div>
+          </div>
+        ` : ''}
+
+        ${reviewObj?.alternative_approach ? `
+          <div>
+            <div class="section-label">Alternative Approach</div>
+            <div class="code-box">${esc(reviewObj.alternative_approach)}</div>
+          </div>
+        ` : ''}
 
         ${attempts.length > 0 ? `
           <div>
@@ -1250,7 +1636,7 @@
       const initRes = await rpcRequest(
         'ui/initialize',
         {
-          appInfo: { name: 'opencode-router-dashboard', version: '1.2.0' },
+          appInfo: { name: 'opencode-router-dashboard', version: '1.3.0' },
           appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
           protocolVersion: '2026-01-26',
         },

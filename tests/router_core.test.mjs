@@ -11,17 +11,22 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   classifyError,
   createRouter,
+  createSemaphore,
   detectHotServer,
   estimatePromptTokens,
+  execShellCommand,
   formatModelSpec,
   loadConfig,
   looksLikeShellCommand,
   parseOpenCodeJsonOutput,
+  parseReviewJson,
   runOpenCodeProcess,
   runProcess,
   truncateOutput,
+  validateDisjointAllowedFiles,
   writeFullLog,
 } from '../scripts/router_core.mjs';
+import { buildSessionTopology } from '../scripts/router_state.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_PATH = path.join(ROOT, 'scripts', 'router_mcp.mjs');
@@ -1297,7 +1302,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const init = byId.get(1).result;
   assert.equal(init.protocolVersion, '2025-03-26');
   assert.deepEqual(init.capabilities, { tools: {}, resources: {} });
-  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.2.0' });
+  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.3.0' });
 
   const tools = byId.get(2).result.tools;
   assert.deepEqual(
@@ -1306,6 +1311,8 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       'route_explore',
       'route_implement',
       'route_verify',
+      'route_swarm',
+      'route_review',
       'router_status',
       'router_dashboard',
       'router_dashboard_state',
@@ -1616,3 +1623,444 @@ test('routeExplore never leaks reasoning from a failing raw stdout into the summ
   const logText = fs.readFileSync(res.log_path, 'utf8');
   assert.match(logText, /SECRET_FAIL_REASONING/);
 });
+
+// ---------------------------------------------------------------------------
+// v1.3 Tests: Concurrency, route_swarm, route_review (L3 Critic), Session Topology
+// ---------------------------------------------------------------------------
+
+test('createSemaphore enforces max_parallel_tasks concurrency bound', async () => {
+  const sem = createSemaphore(2);
+  let active = 0;
+  let peak = 0;
+  await Promise.all(
+    Array.from({ length: 6 }, (_, i) =>
+      sem.run(async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await sleep(35);
+        active -= 1;
+        return i;
+      }),
+    ),
+  );
+  assert.equal(peak, 2);
+  assert.equal(sem.active, 0);
+});
+
+test('MCP stdio server dispatches 3 concurrent tools/call requests in parallel', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const child = spawn(process.execPath, [MCP_PATH], {
+    env: { ...process.env, OPENCODE_ROUTER_CONFIG: configPath, OPENCODE_ROUTER_NO_DASHBOARD: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (c) => { stdout += c.toString(); });
+  child.stderr.on('data', (c) => { stderr += c.toString(); });
+
+  const startedAt = Date.now();
+  const reqs = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {} } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'node -e "setTimeout(() => console.log(1), 220)"', workspace_dir: dir } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'node -e "setTimeout(() => console.log(2), 220)"', workspace_dir: dir } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'node -e "setTimeout(() => console.log(3), 220)"', workspace_dir: dir } } },
+  ];
+  child.stdin.end(`${reqs.map((r) => JSON.stringify(r)).join('\n')}\n`);
+
+  const exitCode = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(exitCode, 0, `MCP stderr: ${stderr}`);
+  const lines = stdout.trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 4);
+  const parsed = lines.map((l) => JSON.parse(l));
+  assert.deepEqual(parsed.map((m) => m.id).sort(), [1, 2, 3, 4]);
+  // 3 * 220ms = 660ms serial; parallel should finish well under 580ms
+  assert.ok(elapsed < 580, `Expected concurrent MCP dispatch (<580ms), got ${elapsed}ms`);
+});
+
+test('routeSwarm readonly uses worker_light profile, --agent plan, and respects max_concurrency', async () => {
+  const dir = makeTmpDir();
+  const { configPath, cfg } = writeConfig(dir);
+  cfg.concurrency = { max_parallel_tasks: 2, max_parallel_writes: 1 };
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+
+  let active = 0;
+  let peak = 0;
+  const seenArgs = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      seenArgs.push(args);
+      active += 1;
+      peak = Math.max(peak, active);
+      await sleep(40);
+      active -= 1;
+      return {
+        exitCode: 0,
+        stdout: ndjson([textEvent(`checked ${args[args.length - 1].slice(0, 30)}`)]),
+        stderr: '',
+        durationMs: 40,
+      };
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Audit each target for null checks.',
+    workspace_dir: dir,
+    max_concurrency: 4, // clamped to concurrency.max_parallel_tasks = 2
+    tasks: [
+      { id: 's1', target: 'a.mjs' },
+      { id: 's2', target: 'b.mjs' },
+      { id: 's3', target: 'c.mjs' },
+      { id: 's4', target: 'd.mjs' },
+    ],
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.profile, 'worker_light');
+  assert.equal(res.total, 4);
+  assert.equal(res.succeeded, 4);
+  assert.equal(res.failed, 0);
+  assert.equal(peak, 2);
+  assert.equal(seenArgs.length, 4);
+  for (const args of seenArgs) {
+    assert.ok(args.includes('--agent') && args.includes('plan'), 'readonly swarm must pass --agent plan');
+    assert.ok(args.includes('opencode-go/kimi-k3.2-flash#none'), 'default swarm profile should be worker_light');
+  }
+});
+
+test('routeSwarm write rejects missing or overlapping allowed_files when isolate_worktree is false', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  let called = 0;
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async () => {
+      called += 1;
+      return { exitCode: 0, stdout: ndjson([textEvent('ok')]), stderr: '' };
+    },
+  });
+
+  const overlapRes = await router.routeSwarm({
+    mode: 'write',
+    shared_sop: 'Edit files',
+    workspace_dir: dir,
+    tasks: [
+      { id: 's1', target: 't1', allowed_files: ['src/a.mjs'] },
+      { id: 's2', target: 't2', allowed_files: ['src'] }, // directory prefix overlap
+    ],
+  });
+  assert.equal(overlapRes.status, 'error');
+  assert.match(overlapRes.error, /Overlapping allowed_files/);
+  assert.equal(called, 0);
+
+  const missingRes = await router.routeSwarm({
+    mode: 'write',
+    shared_sop: 'Edit files',
+    workspace_dir: dir,
+    tasks: [
+      { id: 's1', target: 't1', allowed_files: ['src/a.mjs'] },
+      { id: 's2', target: 't2' },
+    ],
+  });
+  assert.equal(missingRes.status, 'error');
+  assert.match(missingRes.error, /non-empty allowed_files/);
+  assert.equal(called, 0);
+
+  assert.equal(validateDisjointAllowedFiles([
+    { id: 'a', allowed_files: ['src/a.mjs'] },
+    { id: 'b', allowed_files: ['src/b.mjs'] },
+  ], dir).ok, true);
+});
+
+test('routeSwarm fail_fast=false completes all shards and reports partial status', async () => {
+  const dir = makeTmpDir();
+  const { configPath, cfg } = writeConfig(dir);
+  cfg.fallback_chain = [];
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1];
+      if (prompt.includes('shard "s1"')) {
+        return { exitCode: 1, stdout: '', stderr: 'syntax error in shard 1', durationMs: 10 };
+      }
+      return { exitCode: 0, stdout: ndjson([textEvent('shard 2 ok')]), stderr: '', durationMs: 10 };
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Check files',
+    workspace_dir: dir,
+    fail_fast: false,
+    tasks: [
+      { id: 's1', target: 'a.mjs' },
+      { id: 's2', target: 'b.mjs' },
+    ],
+  });
+
+  assert.equal(res.status, 'partial');
+  assert.equal(res.succeeded, 1);
+  assert.equal(res.failed, 1);
+  assert.equal(res.results[0].status, 'failed');
+  assert.equal(res.results[1].status, 'ok');
+});
+
+test('routeSwarm isolate_worktree auto-merges conflict-free shards, preserves conflict patches, and cleans up worktrees', async () => {
+  const repoDir = makeTmpDir('opencode-swarm-wt-');
+  const { configPath } = writeConfig(repoDir);
+
+  // Initialize a real git repo with two files
+  await execShellCommand('git init && git config user.email "test@example.com" && git config user.name "Test"', { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, 'a.txt'), 'line1\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'b.txt'), 'line1\n', 'utf8');
+  await execShellCommand('git add . && git commit -m "init"', { cwd: repoDir });
+
+  // Case 1: Two conflict-free shards + one conflicting shard on a.txt
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      const prompt = args[args.length - 1];
+      const wtDir = opts.cwd;
+      if (prompt.includes('shard "s1"')) {
+        fs.writeFileSync(path.join(wtDir, 'a.txt'), 'line1-from-s1\n', 'utf8');
+      } else if (prompt.includes('shard "s2"')) {
+        fs.writeFileSync(path.join(wtDir, 'b.txt'), 'line1-from-s2\n', 'utf8');
+      } else if (prompt.includes('shard "s3"')) {
+        // Conflicting edit on a.txt
+        fs.writeFileSync(path.join(wtDir, 'a.txt'), 'line1-conflict-from-s3\n', 'utf8');
+      }
+      return { exitCode: 0, stdout: ndjson([textEvent('done')]), stderr: '', durationMs: 10 };
+    },
+  });
+
+  const res = await router.routeSwarm({
+    mode: 'write',
+    isolate_worktree: true,
+    shared_sop: 'Modify target file',
+    workspace_dir: repoDir,
+    tasks: [
+      { id: 's1', target: 'edit a.txt' },
+      { id: 's2', target: 'edit b.txt' },
+      { id: 's3', target: 'conflicting edit a.txt' },
+    ],
+  });
+
+  assert.equal(res.status, 'partial');
+  assert.equal(res.succeeded, 2);
+  assert.equal(res.failed, 1);
+  assert.equal(res.results[0].merge_status, 'applied');
+  assert.equal(res.results[1].merge_status, 'applied');
+  assert.equal(res.results[2].merge_status, 'conflict');
+  assert.ok(res.results[2].patch_path && fs.existsSync(res.results[2].patch_path));
+
+  // Verify conflict-free shards were auto-merged into repoDir
+  assert.equal(fs.readFileSync(path.join(repoDir, 'a.txt'), 'utf8'), 'line1-from-s1\n');
+  assert.equal(fs.readFileSync(path.join(repoDir, 'b.txt'), 'utf8'), 'line1-from-s2\n');
+
+  // Verify all temporary worktrees were cleaned up
+  const wtList = await execShellCommand('git worktree list --porcelain', { cwd: repoDir });
+  const worktreeCount = wtList.stdout.split('\n').filter((l) => l.startsWith('worktree ')).length;
+  assert.equal(worktreeCount, 1, `Expected all temporary worktrees cleaned up, got:\n${wtList.stdout}`);
+});
+
+test('routeReview uses L3 Critic Kimi K3.1 Pro read-only, independent fallback, and structured JSON parsing', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const calls = [];
+
+  const criticJson = JSON.stringify({
+    verdict: 'CHANGES_REQUESTED',
+    blocking_issues: [
+      {
+        severity: 'major',
+        location: 'scripts/router_mcp.mjs:610',
+        issue: 'shutdown waits on self',
+        why_it_breaks: 'deadlock on shutdown',
+        suggested_fix: 'snapshot inFlight before queueing shutdown',
+      },
+    ],
+    blind_spots: ['untracked files in worktree'],
+    alternative_approach: null,
+    summary: 'Fix shutdown deadlock before merge.',
+  });
+
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push(args);
+      const modelIdx = args.indexOf('--model');
+      const model = modelIdx >= 0 ? args[modelIdx + 1] : '';
+      if (model === 'opencode-go/kimi-k3.1-pro#high') {
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 429 rate limit exceeded', durationMs: 15 };
+      }
+      return {
+        exitCode: 0,
+        stdout: ndjson([textEvent(`\`\`\`json\n${criticJson}\n\`\`\``)]),
+        stderr: '',
+        durationMs: 25,
+      };
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review concurrency RFC',
+    workspace_dir: dir,
+    focus_areas: ['concurrency'],
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.verdict, 'CHANGES_REQUESTED');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro-fast#high');
+  assert.equal(res.fallback_level, 1);
+  assert.equal(res.blocking_issues.length, 1);
+  assert.equal(res.blind_spots[0], 'untracked files in worktree');
+  assert.equal(calls.length, 2);
+  for (const args of calls) {
+    assert.ok(args.includes('--agent') && args.includes('plan'), 'route_review must be strictly read-only');
+  }
+
+  // Unstructured fallback check
+  const unstructured = parseReviewJson('Looks risky because of race condition.');
+  assert.equal(unstructured.parsed, false);
+  assert.equal(unstructured.verdict, 'CHANGES_REQUESTED');
+  assert.match(unstructured.summary, /race condition/);
+});
+
+test('routeImplement with review_after_verify triggers L3 diff_review and links session graph', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const modelIdx = args.indexOf('--model');
+      const model = modelIdx >= 0 ? args[modelIdx + 1] : '';
+      if (model.includes('kimi-k3.1-pro')) {
+        return {
+          exitCode: 0,
+          stdout: ndjson([textEvent(JSON.stringify({
+            verdict: 'APPROVE',
+            blocking_issues: [],
+            blind_spots: [],
+            alternative_approach: null,
+            summary: 'Clean diff.',
+          }))]),
+          stderr: '',
+          durationMs: 12,
+        };
+      }
+      return { exitCode: 0, stdout: ndjson([textEvent('Implemented feature.')]), stderr: '', durationMs: 20 };
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { exitCode: 0, stdout: ' M a.mjs\n', stderr: '' },
+      'git diff --stat': { exitCode: 0, stdout: ' a.mjs | 2 ++\n', stderr: '' },
+      'git diff HEAD': { exitCode: 0, stdout: 'diff --git a/a.mjs b/a.mjs\n+export const x = 1;\n', stderr: '' },
+      'npm test': { exitCode: 0, stdout: 'ok\n', stderr: '' },
+    }),
+  });
+
+  const res = await router.routeImplement({
+    spec: 'Add x export',
+    workspace_dir: dir,
+    allowed_files: ['a.mjs'],
+    verify_command: 'npm test',
+    review_after_verify: true,
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review?.verdict, 'APPROVE');
+  assert.equal(res.review?.model_used, 'opencode-go/kimi-k3.1-pro#high');
+
+  const snap = router.stateStore.getSnapshot(router.loadConfig());
+  assert.equal(snap.session_graph.empty, false);
+  const reviewEdge = snap.session_graph.edges.find((e) => e.kind === 'review_chain');
+  assert.ok(reviewEdge, 'Expected explicit solid review_chain edge from route_implement to route_review');
+  assert.equal(reviewEdge.style, 'solid');
+});
+
+test('buildSessionTopology builds empty state, fan-out, fallback takeover, and dashed workspace relay', () => {
+  const empty = buildSessionTopology([]);
+  assert.equal(empty.empty, true);
+
+  const now = Date.now();
+  const tasks = [
+    {
+      id: 'exp-1',
+      tool: 'route_explore',
+      title: 'Explore module',
+      status: 'ok',
+      started_at: new Date(now - 60000).toISOString(),
+      workspace_dir: '/repo/app',
+      current_tier: 'L1',
+      model_used: 'opencode-go/hy4-flash#none',
+      fallback_level: 0,
+      attempts: [],
+    },
+    {
+      id: 'imp-1',
+      tool: 'route_implement',
+      title: 'Implement module',
+      status: 'ok',
+      started_at: new Date(now - 30000).toISOString(),
+      workspace_dir: '/repo/app',
+      current_tier: 'fallback_1',
+      model_used: 'opencode/deepseek-v4.1-flash-free#high',
+      fallback_level: 1,
+      fallback_reasons: ['rate_limit_or_quota'],
+      attempts: [{ level: 1, model: 'opencode/deepseek-v4.1-flash-free#high', ok: true, skipped: false }],
+    },
+    {
+      id: 'swarm-1',
+      tool: 'route_swarm',
+      title: '[Swarm readonly · 2] Audit',
+      status: 'running',
+      started_at: new Date(now - 5000).toISOString(),
+      workspace_dir: '/repo/other',
+      batch_id: 'swarm-1',
+      swarm_mode: 'readonly',
+      swarm_profile: 'worker_light',
+      total_shards: 2,
+      attempts: [],
+    },
+    {
+      id: 'shard-a',
+      tool: 'route_swarm_shard',
+      title: 's1: a.mjs',
+      status: 'running',
+      started_at: new Date(now - 4000).toISOString(),
+      workspace_dir: '/repo/other',
+      batch_id: 'swarm-1',
+      shard_id: 's1',
+      parent_task_id: 'swarm-1',
+      attempts: [],
+    },
+  ];
+
+  const graph = buildSessionTopology(tasks);
+  assert.equal(graph.empty, false);
+  assert.equal(graph.active_count, 2);
+  assert.ok(graph.edges.some((e) => e.from === 'swarm-1' && e.to === 'shard-a' && e.kind === 'fanout' && e.style === 'solid'));
+  assert.ok(graph.edges.some((e) => e.from === 'exp-1' && e.to === 'imp-1' && e.kind === 'relay' && e.style === 'dashed'));
+  assert.ok(graph.nodes.some((n) => n.id === 'imp-1::fb' && n.kind === 'fallback'));
+  assert.ok(graph.edges.some((e) => e.from === 'imp-1' && e.to === 'imp-1::fb' && e.kind === 'fallback'));
+});
+

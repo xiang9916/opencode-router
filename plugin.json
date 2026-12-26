@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "opencode-router",
   "displayName": "OpenCode Hierarchical Router",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/xiang9916/opencode-router",
-  "description": "强制分层路由插件 + Antigravity 原生 MCP App 插件看板：L0 主控规划验收，通过 PreToolUse Hook 强制将代码探索与编码测试循环卸载给本机 OpenCode CLI，支持在 Antigravity 插件菜单（侧面板/全页）直接打开动态委派拓扑与实时任务看板。",
+  "description": "强制分层路由插件 + 动态会话关联拓扑看板：L0 主控规划验收，通过 PreToolUse Hook 强制卸载代码探索（L1）与编码测试（L2），支持并行分片 Swarm（worker_light 轻模型降级 + Worktree 隔离自动合并）与异构强模型 L3 Critic（kimi-k3.1-pro）对抗评审，并在 Antigravity 插件面板实时可视化活跃会话关联拓扑。",
   "suggestedPrompts": [
-    "检查路由状态，确认 OpenCode 服务、强制路由策略与看板状态。",
-    "打开 router_dashboard，在插件面板查看动态委派拓扑与任务列表。",
-    "用 /hierarchical-route 拆解并实现这个需求。"
+    "检查路由状态，确认 OpenCode 服务、并发配置、L3 Critic 与 Swarm 档位。",
+    "打开 router_dashboard，查看动态会话关联拓扑与实时任务详情。",
+    "用 /hierarchical-route 拆解、并行实现并做 L3 Critic 对抗评审。"
   ]
 }
