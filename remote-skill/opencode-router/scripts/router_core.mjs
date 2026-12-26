@@ -33,20 +33,118 @@ export const DEFAULT_SERVER_URL = 'http://127.0.0.1:4096';
 export const SERVER_PROBE_TIMEOUT_MS = 800;
 export const SERVICE_STATUS_TIMEOUT_MS = 2000;
 export const DEFAULT_EXPLORE = {
-  model: 'opencode-go/hy4-flash',
-  variant: 'none',
-  reasoning_effort: 'none',
+  model: 'opencode/hy4-flash-free',
+  variant: 'high',
+  reasoning_effort: 'high',
   timeout_sec: 300,
   max_context_hint: 983040,
+  single_chain: [
+    {
+      name: 'explore_single_1_hy4_free',
+      model: 'opencode/hy4-flash-free',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: true,
+    },
+    {
+      name: 'explore_single_2_ds_free',
+      model: 'opencode/deepseek-v4.1-flash-free',
+      variant: 'low',
+      reasoning_effort: 'low',
+      timeout_sec: 300,
+      max_context_hint: 200000,
+      free: true,
+    },
+    {
+      name: 'explore_single_3_hy4_paid',
+      model: 'opencode-go/hy4-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: false,
+    },
+    {
+      name: 'explore_single_4_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'low',
+      reasoning_effort: 'low',
+      timeout_sec: 300,
+      max_context_hint: 1000000,
+      free: false,
+    },
+  ],
+  multi_chain: [
+    {
+      name: 'explore_multi_1_hy4_paid',
+      model: 'opencode-go/hy4-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: false,
+    },
+    {
+      name: 'explore_multi_2_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'low',
+      reasoning_effort: 'low',
+      timeout_sec: 300,
+      max_context_hint: 1000000,
+      free: false,
+    },
+  ],
 };
 export const DEFAULT_CODER = {
-  model: 'opencode-go/deepseek-v4.1-flash',
+  model: 'opencode/deepseek-v4.1-flash-free',
   variant: 'high',
   reasoning_effort: 'high',
   timeout_sec: 600,
   progress_check_timeout_sec: 120,
-  max_context_hint: 1000000,
+  max_context_hint: 200000,
   max_fix_rounds: 2,
+  single_chain: [
+    {
+      name: 'coder_single_1_ds_free',
+      model: 'opencode/deepseek-v4.1-flash-free',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 200000,
+      free: true,
+    },
+    {
+      name: 'coder_single_2_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 1000000,
+      free: false,
+    },
+  ],
+  multi_chain: [
+    {
+      name: 'coder_multi_1_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 1000000,
+      free: false,
+    },
+    {
+      name: 'coder_multi_2_glm_paid',
+      model: 'opencode-go/glm-5.3-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 1000000,
+      free: false,
+    },
+  ],
 };
 export const DEFAULT_VERIFY = {
   timeout_sec: 300,
@@ -56,29 +154,22 @@ export const DEFAULT_CONCURRENCY = {
   max_parallel_writes: 2,
 };
 export const DEFAULT_SWARM = {
-  default_profile: 'worker_light',
+  default_profile: 'coder',
   max_concurrency: 4,
   profiles: {
-    worker_light: {
-      model: 'opencode-go/kimi-k3.2-flash',
-      variant: 'none',
-      reasoning_effort: 'none',
-      timeout_sec: 600,
-      max_context_hint: 262144,
-    },
-    explore: {
-      model: 'opencode-go/hy4-flash',
-      variant: 'none',
-      reasoning_effort: 'none',
-      timeout_sec: 300,
-      max_context_hint: 983040,
-    },
     coder: {
       model: 'opencode-go/deepseek-v4.1-flash',
       variant: 'high',
       reasoning_effort: 'high',
       timeout_sec: 600,
       max_context_hint: 1000000,
+    },
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
     },
   },
 };
@@ -101,22 +192,53 @@ export const DEFAULT_CRITIC = {
 };
 export const DEFAULT_REVIEW_SCOUT = {
   enabled: true,
-  model: 'opencode-go/muse-ember-1.1',
+  model: 'opencode/muse-ember-1.1-free',
   variant: '',
   reasoning_effort: '',
   timeout_sec: 180,
-  max_context_hint: 262144,
+  max_context_hint: 1048576,
   auto_trigger_diff_chars: 4000,
   auto_trigger_content_chars: 3000,
   auto_trigger_min_files: 3,
-  fallback: [
+  single_chain: [
     {
-      name: 'review_scout_fallback_free',
+      name: 'review_scout_single_1_free',
       model: 'opencode/muse-ember-1.1-free',
       variant: '',
       reasoning_effort: '',
       timeout_sec: 180,
-      max_context_hint: 262144,
+      max_context_hint: 1048576,
+      free: true,
+    },
+    {
+      name: 'review_scout_single_2_paid',
+      model: 'opencode-go/muse-ember-1.1',
+      variant: '',
+      reasoning_effort: '',
+      timeout_sec: 180,
+      max_context_hint: 1048576,
+      free: false,
+    },
+  ],
+  multi_chain: [
+    {
+      name: 'review_scout_multi_1_paid',
+      model: 'opencode-go/muse-ember-1.1',
+      variant: '',
+      reasoning_effort: '',
+      timeout_sec: 180,
+      max_context_hint: 1048576,
+      free: false,
+    },
+  ],
+  fallback: [
+    {
+      name: 'review_scout_fallback_paid',
+      model: 'opencode-go/muse-ember-1.1',
+      variant: '',
+      reasoning_effort: '',
+      timeout_sec: 180,
+      max_context_hint: 1048576,
     },
   ],
 };
@@ -329,15 +451,21 @@ export function loadConfig(configPath) {
       ? swarmObj.profiles
       : {};
   const swarmProfiles = {
-    worker_light: { ...DEFAULT_SWARM.profiles.worker_light, ...(swarmProfilesRaw.worker_light || {}) },
-    explore: { ...DEFAULT_SWARM.profiles.explore, ...(swarmProfilesRaw.explore || {}) },
     coder: { ...DEFAULT_SWARM.profiles.coder, ...(swarmProfilesRaw.coder || {}) },
+    explore: { ...DEFAULT_SWARM.profiles.explore, ...(swarmProfilesRaw.explore || {}) },
   };
   for (const [k, v] of Object.entries(swarmProfilesRaw)) {
-    if (!swarmProfiles[k] && v && typeof v === 'object' && !Array.isArray(v)) {
+    if (k === 'worker_light' || k === 'coder' || k === 'explore') continue;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
       swarmProfiles[k] = { ...v };
     }
   }
+  const rawSwarmDefaultProfile =
+    typeof swarmObj.default_profile === 'string' && swarmObj.default_profile.trim()
+      ? swarmObj.default_profile.trim()
+      : DEFAULT_SWARM.default_profile;
+  const resolvedSwarmDefaultProfile =
+    rawSwarmDefaultProfile === 'worker_light' ? 'coder' : rawSwarmDefaultProfile;
   const verifyObj =
     parsed.verify && typeof parsed.verify === 'object' && !Array.isArray(parsed.verify)
       ? parsed.verify
@@ -368,10 +496,28 @@ export function loadConfig(configPath) {
     concurrencyObj.max_parallel_writes,
     DEFAULT_CONCURRENCY.max_parallel_writes,
   );
+  const mergeRoleWithOptionalChains = (defaults, rawRole) => {
+    const merged = { ...defaults, ...rawRole };
+    if (Array.isArray(rawRole.single_chain)) {
+      merged.single_chain = rawRole.single_chain
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map((entry) => ({ ...entry }));
+    } else {
+      delete merged.single_chain;
+    }
+    if (Array.isArray(rawRole.multi_chain)) {
+      merged.multi_chain = rawRole.multi_chain
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map((entry) => ({ ...entry }));
+    } else {
+      delete merged.multi_chain;
+    }
+    return merged;
+  };
   return {
     ...parsed,
-    explore: { ...DEFAULT_EXPLORE, ...exploreObj },
-    coder: { ...DEFAULT_CODER, ...coderObj },
+    explore: mergeRoleWithOptionalChains(DEFAULT_EXPLORE, exploreObj),
+    coder: mergeRoleWithOptionalChains(DEFAULT_CODER, coderObj),
     verify: {
       timeout_sec: clampPositiveInt(verifyObj.timeout_sec, DEFAULT_VERIFY.timeout_sec),
     },
@@ -381,10 +527,7 @@ export function loadConfig(configPath) {
       max_parallel_writes: maxParallelWrites,
     },
     swarm: {
-      default_profile:
-        typeof swarmObj.default_profile === 'string' && swarmObj.default_profile.trim()
-          ? swarmObj.default_profile.trim()
-          : DEFAULT_SWARM.default_profile,
+      default_profile: resolvedSwarmDefaultProfile,
       max_concurrency: clampPositiveInt(swarmObj.max_concurrency, DEFAULT_SWARM.max_concurrency),
       profiles: swarmProfiles,
     },
@@ -394,8 +537,7 @@ export function loadConfig(configPath) {
       fallback: criticFallback,
     },
     review_scout: {
-      ...DEFAULT_REVIEW_SCOUT,
-      ...reviewScoutObj,
+      ...mergeRoleWithOptionalChains(DEFAULT_REVIEW_SCOUT, reviewScoutObj),
       enabled: reviewScoutObj.enabled !== false,
       timeout_sec: clampPositiveInt(reviewScoutObj.timeout_sec, DEFAULT_REVIEW_SCOUT.timeout_sec),
       auto_trigger_diff_chars: clampPositiveInt(
@@ -1872,6 +2014,26 @@ export function createRouter(deps = {}) {
   const writeSemaphore = createSemaphore(DEFAULT_CONCURRENCY.max_parallel_writes);
 
   let lastCall = null;
+  let inFlightSubagents = 0;
+
+  function beginDispatch(plannedConcurrency = 1) {
+    inFlightSubagents += 1;
+    const active = inFlightSubagents;
+    const planned = Math.max(1, Math.floor(Number(plannedConcurrency) || 1));
+    const isMulti = Math.max(active, planned) >= 2;
+    let released = false;
+    return {
+      mode: isMulti ? 'multi' : 'single',
+      active,
+      planned,
+      isMulti,
+      release() {
+        if (released) return;
+        released = true;
+        if (inFlightSubagents > 0) inFlightSubagents -= 1;
+      },
+    };
+  }
 
   function getConfig() {
     const cfg = loadConfig(configPath);
@@ -1906,7 +2068,8 @@ export function createRouter(deps = {}) {
   }
 
   function resolveProfileConfig(cfg, profileName, fallbackCfg) {
-    const key = typeof profileName === 'string' ? profileName.trim() : '';
+    const rawKey = typeof profileName === 'string' ? profileName.trim() : '';
+    const key = rawKey === 'worker_light' ? 'coder' : rawKey;
     if (!key) return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
     const profiles = cfg.swarm?.profiles || {};
     if (profiles[key] && typeof profiles[key] === 'object') {
@@ -1917,8 +2080,36 @@ export function createRouter(deps = {}) {
     return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
   }
 
-  function tierList(cfg, kind, profileOverride = null, timeoutSecOverride = null) {
+  function tierList(cfg, kind, profileOverride = null, timeoutSecOverride = null, plannedConcurrency = 1) {
+    const isMultiConcurrency =
+      Math.max(inFlightSubagents, Math.max(1, Math.floor(Number(plannedConcurrency) || 1))) >= 2;
+    const chainForRole = (roleObj) => {
+      const single = Array.isArray(roleObj?.single_chain) && roleObj.single_chain.length > 0
+        ? roleObj.single_chain
+        : null;
+      const multi = Array.isArray(roleObj?.multi_chain) && roleObj.multi_chain.length > 0
+        ? roleObj.multi_chain
+        : null;
+      if (!single && !multi) return null;
+      const selected = isMultiConcurrency ? (multi || single) : (single || multi);
+      return selected.map((entry, idx) => ({
+        ...entry,
+        name: entry.name || `${kind}_${isMultiConcurrency ? 'multi' : 'single'}_${idx + 1}`,
+      }));
+    };
+
     if (kind === 'review_scout') {
+      const roleChain = chainForRole(cfg.review_scout);
+      if (roleChain) {
+        const fallbacks = Array.isArray(cfg.review_scout?.fallback)
+          ? cfg.review_scout.fallback.map((entry, idx) => ({
+              ...entry,
+              name: entry.name || `review_scout_fallback_${idx + 1}`,
+            }))
+          : [];
+        const seen = new Set(roleChain.map((entry) => formatModelSpec(entry.model, entry.variant)));
+        return [...roleChain, ...fallbacks.filter((entry) => !seen.has(formatModelSpec(entry.model, entry.variant)))];
+      }
       const scoutFallbacks = Array.isArray(cfg.review_scout?.fallback)
         ? cfg.review_scout.fallback.map((entry, idx) => ({
             ...entry,
@@ -1940,33 +2131,41 @@ export function createRouter(deps = {}) {
 
     const overrideNum = Number(timeoutSecOverride);
     const hasTimeoutOverride = Number.isFinite(overrideNum) && overrideNum > 0;
+    const applyTimeoutOverride = (entry) => (hasTimeoutOverride ? { ...entry, timeout_sec: overrideNum } : entry);
     const applyRoleTimeout = (primary) => {
-      const resolvedPrimary = hasTimeoutOverride ? { ...primary, timeout_sec: overrideNum } : primary;
+      const resolvedPrimary = applyTimeoutOverride(primary);
       const roleTimeout = Number(resolvedPrimary.timeout_sec) > 0 ? Number(resolvedPrimary.timeout_sec) : null;
-      const fallbacks = cfg.fallback_chain.map((entry, idx) => ({
-        ...entry,
-        name: entry.name || `fallback_${idx + 1}`,
-        ...(roleTimeout !== null ? { timeout_sec: roleTimeout } : {}),
-      }));
+      const primaryModelSpec = formatModelSpec(resolvedPrimary.model, resolvedPrimary.variant);
+      const fallbacks = cfg.fallback_chain
+        .map((entry, idx) => ({
+          ...entry,
+          name: entry.name || `fallback_${idx + 1}`,
+          ...(roleTimeout !== null ? { timeout_sec: roleTimeout } : {}),
+        }))
+        .filter((entry) => formatModelSpec(entry.model, entry.variant) !== primaryModelSpec);
       return [resolvedPrimary, ...fallbacks];
     };
 
     if (kind === 'explore') {
+      const roleChain = !profileOverride ? chainForRole(cfg.explore) : null;
+      if (roleChain) return roleChain.map(applyTimeoutOverride);
       const primary = profileOverride
         ? resolveProfileConfig(cfg, profileOverride, { ...cfg.explore, name: 'explore' }).tier
         : { ...cfg.explore, name: 'explore' };
       return applyRoleTimeout(primary);
     }
     if (kind === 'swarm') {
-      const defName = cfg.swarm?.default_profile || 'worker_light';
+      const defName = cfg.swarm?.default_profile || 'coder';
       const fallbackTier =
-        cfg.swarm?.profiles?.[defName] || DEFAULT_SWARM.profiles.worker_light;
+        cfg.swarm?.profiles?.[defName] || DEFAULT_SWARM.profiles.coder;
       const primary = resolveProfileConfig(cfg, profileOverride || defName, {
         ...fallbackTier,
         name: defName,
       }).tier;
       return applyRoleTimeout(primary);
     }
+    const roleChain = !profileOverride ? chainForRole(cfg.coder) : null;
+    if (roleChain) return roleChain.map(applyTimeoutOverride);
     const primary = profileOverride
       ? resolveProfileConfig(cfg, profileOverride, { ...cfg.coder, name: 'coder' }).tier
       : { ...cfg.coder, name: 'coder' };
@@ -2321,10 +2520,12 @@ export function createRouter(deps = {}) {
       };
     }
 
-    const targetPaths = normalizeStringList(input.target_paths);
-    const profileOverride = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : null;
-    const tiers = tierList(cfg, 'explore', profileOverride);
-    const primaryTier = tiers[0] || cfg.explore;
+    const dispatch = beginDispatch();
+    try {
+      const targetPaths = normalizeStringList(input.target_paths);
+      const profileOverride = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : null;
+      const tiers = tierList(cfg, 'explore', profileOverride);
+      const primaryTier = tiers[0] || cfg.explore;
     const requestedMax = Number(input.max_chars);
     const maxChars = Math.min(
       Number.isFinite(requestedMax) && requestedMax > 0 ? Math.floor(requestedMax) : cfg.max_output_chars,
@@ -2413,7 +2614,12 @@ export function createRouter(deps = {}) {
       timed_out: timedOut,
       log_path: logPath,
       duration_ms: durationMs,
+      concurrency_mode: dispatch.mode,
+      active_concurrency: dispatch.active,
     };
+    } finally {
+      dispatch.release();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2451,6 +2657,8 @@ export function createRouter(deps = {}) {
       };
     }
 
+    const dispatch = beginDispatch();
+    try {
     const tiers = tierList(cfg, 'implement', profileOverride, timeoutSecOverride);
     const primaryTier = tiers[0] || cfg.coder;
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
@@ -2708,6 +2916,9 @@ export function createRouter(deps = {}) {
       output.review = reviewResult;
     }
     return output;
+    } finally {
+      dispatch.release();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2818,6 +3029,8 @@ export function createRouter(deps = {}) {
       }
     }
 
+    const dispatch = beginDispatch();
+    try {
     // L1: explore tier compresses logs / assesses the goal.
     const evidenceBlock = buildVerifyEvidence({ commandLike, commandOrGoal, exitCode, direct });
     const explorePrompt = buildExploreAnalysisPrompt({ workspaceDir, evidenceBlock });
@@ -2966,7 +3179,12 @@ export function createRouter(deps = {}) {
       summary,
       log_path: logPath,
       duration_ms: durationMs,
+      concurrency_mode: dispatch.mode,
+      active_concurrency: dispatch.active,
     };
+    } finally {
+      dispatch.release();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -3058,6 +3276,8 @@ export function createRouter(deps = {}) {
     });
 
     const server = await detectServerNow(cfg);
+    const dispatch = beginDispatch();
+    try {
 
     // L4 Review Scout (Muse Ember): on-demand heterogeneous read-only evidence pack
     // before L3 Critic on large diffs / multi-file reviews / long specs.
@@ -3226,11 +3446,16 @@ export function createRouter(deps = {}) {
       log_path: logPath,
       raw_log_path: logPath,
       duration_ms: durationMs,
+      concurrency_mode: dispatch.mode,
+      active_concurrency: dispatch.active,
     };
     if (scoutMeta) {
-      output.scout = scoutMeta;
+      output.scout = { ...scoutMeta, concurrency_mode: dispatch.mode, active_concurrency: dispatch.active };
     }
     return output;
+    } finally {
+      dispatch.release();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -3248,7 +3473,7 @@ export function createRouter(deps = {}) {
     const profileName =
       typeof input.profile === 'string' && input.profile.trim()
         ? input.profile.trim()
-        : cfg.swarm?.default_profile || 'worker_light';
+        : cfg.swarm?.default_profile || 'coder';
     const isolateWorktree = mode === 'write' && Boolean(input.isolate_worktree);
     const failFast = Boolean(input.fail_fast);
 
@@ -3338,8 +3563,6 @@ export function createRouter(deps = {}) {
       }
     }
 
-    const tiers = tierList(cfg, 'swarm', profileName);
-    const primaryTier = tiers[0] || DEFAULT_SWARM.profiles.worker_light;
     const maxAllowedConcurrency = Math.min(
       cfg.concurrency?.max_parallel_tasks || DEFAULT_CONCURRENCY.max_parallel_tasks,
       cfg.swarm?.max_concurrency || DEFAULT_SWARM.max_concurrency,
@@ -3353,6 +3576,8 @@ export function createRouter(deps = {}) {
         normalizedTasks.length,
       ),
     );
+    const tiers = tierList(cfg, 'swarm', profileName, null, Math.max(1, effectiveConcurrency));
+    const primaryTier = tiers[0] || DEFAULT_SWARM.profiles.coder;
 
     const batchTask = stateStore.startTask({
       id: batchId,
@@ -3396,6 +3621,7 @@ export function createRouter(deps = {}) {
         return;
       }
 
+      const shardDispatch = beginDispatch(Math.max(1, effectiveConcurrency));
       const shardStartedAt = nowFn();
       const shardTask = stateStore.startTask({
         tool: 'route_swarm_shard',
@@ -3648,6 +3874,7 @@ export function createRouter(deps = {}) {
             // ignore
           }
         }
+        shardDispatch.release();
       }
     }
 
@@ -3862,8 +4089,13 @@ export function createRouter(deps = {}) {
         max_context_hint: tier.max_context_hint ?? null,
       };
       if (tier.max_fix_rounds !== undefined) info.max_fix_rounds = tier.max_fix_rounds;
+      if (tier.free !== undefined) info.free = Boolean(tier.free);
       return info;
     };
+    const describeChain = (list) =>
+      Array.isArray(list)
+        ? list.map((entry, idx) => describeTier(entry, idx, entry.name || `chain_${idx + 1}`))
+        : [];
 
     return {
       status: 'ok',
@@ -3873,6 +4105,8 @@ export function createRouter(deps = {}) {
       config_path: path.resolve(expandHome(configPath)),
       routing_policy: cfg.routing_policy,
       concurrency: cfg.concurrency,
+      active_concurrency: inFlightSubagents,
+      concurrency_mode: inFlightSubagents >= 2 ? 'multi' : 'single',
       dashboard: {
         ...cfg.dashboard,
         url: cfg.dashboard.enabled ? `http://${cfg.dashboard.host}:${cfg.dashboard.port}` : null,
@@ -3890,12 +4124,22 @@ export function createRouter(deps = {}) {
       log_dir: cfg.log_dir,
       server,
       verify: { ...cfg.verify },
-      explore: describeTier(cfg.explore, 0, 'explore'),
-      coder: describeTier(cfg.coder, 0, 'coder'),
+      explore: {
+        ...describeTier(cfg.explore, 0, 'explore'),
+        single_chain: describeChain(cfg.explore.single_chain),
+        multi_chain: describeChain(cfg.explore.multi_chain),
+      },
+      coder: {
+        ...describeTier(cfg.coder, 0, 'coder'),
+        single_chain: describeChain(cfg.coder.single_chain),
+        multi_chain: describeChain(cfg.coder.multi_chain),
+      },
       critic: describeTier(cfg.critic, 0, 'critic'),
       review_scout: {
         ...describeTier(cfg.review_scout, 0, 'review_scout'),
         enabled: cfg.review_scout.enabled !== false,
+        single_chain: describeChain(cfg.review_scout.single_chain),
+        multi_chain: describeChain(cfg.review_scout.multi_chain),
       },
       swarm: {
         default_profile: cfg.swarm.default_profile,
@@ -3903,6 +4147,8 @@ export function createRouter(deps = {}) {
         profiles: Object.fromEntries(
           Object.entries(cfg.swarm.profiles || {}).map(([k, v]) => [k, describeTier(v, 0, k)]),
         ),
+        single_chain: [],
+        multi_chain: [],
       },
       fallback_chain: cfg.fallback_chain.map((entry, idx) =>
         describeTier(entry, idx + 1, entry.name || `fallback_${idx + 1}`),

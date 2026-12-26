@@ -89,6 +89,28 @@ function loadPolicyConfig(configPath) {
       const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
       const rp = parsed?.routing_policy && typeof parsed.routing_policy === 'object' ? parsed.routing_policy : {};
       const dash = parsed?.dashboard && typeof parsed.dashboard === 'object' ? parsed.dashboard : {};
+      const exploreSection = parsed?.explore && typeof parsed.explore === 'object' ? parsed.explore : {};
+      const coderSection = parsed?.coder && typeof parsed.coder === 'object' ? parsed.coder : {};
+      const swarmSection = parsed?.swarm && typeof parsed.swarm === 'object' ? parsed.swarm : {};
+      const firstChainEntry = (section, key) =>
+        Array.isArray(section?.[key]) && section[key].length > 0 && section[key][0] && typeof section[key][0] === 'object'
+          ? section[key][0]
+          : null;
+      const swarmProfileName =
+        typeof swarmSection.default_profile === 'string' && swarmSection.default_profile.trim()
+          ? swarmSection.default_profile.trim() === 'worker_light'
+            ? 'coder'
+            : swarmSection.default_profile.trim()
+          : 'coder';
+      const swarmProfiles = swarmSection.profiles && typeof swarmSection.profiles === 'object' ? swarmSection.profiles : {};
+      const swarmDefaultProfile =
+        swarmProfiles[swarmProfileName] && typeof swarmProfiles[swarmProfileName] === 'object'
+          ? swarmProfiles[swarmProfileName]
+          : swarmProfiles.coder && typeof swarmProfiles.coder === 'object'
+            ? swarmProfiles.coder
+            : {};
+      const exploreMultiEntry = firstChainEntry(exploreSection, 'multi_chain');
+      const coderMultiEntry = firstChainEntry(coderSection, 'multi_chain');
       return {
         mandatory_delegation: rp.mandatory_delegation !== false,
         max_direct_read_lines:
@@ -96,8 +118,15 @@ function loadPolicyConfig(configPath) {
             ? Math.floor(Number(rp.max_direct_read_lines))
             : DEFAULT_MAX_DIRECT_READ_LINES,
         log_dir: expandHome(parsed?.log_dir || DEFAULT_LOG_DIR),
-        explore_model: formatModelLabel(parsed?.explore, 'opencode-go/hy4-flash', 'none'),
-        coder_model: formatModelLabel(parsed?.coder, 'opencode-go/deepseek-v4.1-flash', 'high'),
+        explore_model: formatModelLabel(exploreSection, 'opencode/hy4-flash-free', 'high'),
+        coder_model: formatModelLabel(coderSection, 'opencode/deepseek-v4.1-flash-free', 'high'),
+        explore_multi_model: exploreMultiEntry
+          ? formatModelLabel(exploreMultiEntry, 'opencode-go/hy4-flash', 'high')
+          : 'opencode-go/hy4-flash#high',
+        coder_multi_model: coderMultiEntry
+          ? formatModelLabel(coderMultiEntry, 'opencode-go/deepseek-v4.1-flash', 'high')
+          : 'opencode-go/deepseek-v4.1-flash#high',
+        swarm_model: formatModelLabel(swarmDefaultProfile, 'opencode-go/deepseek-v4.1-flash', 'high'),
         dashboard: {
           enabled: dash.enabled !== false,
           host: typeof dash.host === 'string' && dash.host.trim() ? dash.host.trim() : '127.0.0.1',
@@ -113,8 +142,11 @@ function loadPolicyConfig(configPath) {
     mandatory_delegation: true,
     max_direct_read_lines: DEFAULT_MAX_DIRECT_READ_LINES,
     log_dir: DEFAULT_LOG_DIR,
-    explore_model: 'opencode-go/hy4-flash#none',
-    coder_model: 'opencode-go/deepseek-v4.1-flash#high',
+    explore_model: 'opencode/hy4-flash-free#high',
+    coder_model: 'opencode/deepseek-v4.1-flash-free#high',
+    explore_multi_model: 'opencode-go/hy4-flash#high',
+    coder_multi_model: 'opencode-go/deepseek-v4.1-flash#high',
+    swarm_model: 'opencode-go/deepseek-v4.1-flash#high',
     dashboard: { enabled: true, host: '127.0.0.1', port: 4098 },
   };
 }
@@ -187,9 +219,12 @@ export function evaluateHookPayload(payload = {}, options = {}) {
   }
 
   if (eventName === 'SessionStart') {
-    const exploreModel = policy.explore_model || 'opencode-go/hy4-flash#none';
-    const coderModel = policy.coder_model || 'opencode-go/deepseek-v4.1-flash#high';
-    const briefRule = `- Before dispatching subagent(s), briefly tell the user in one line how many subagents and which model(s) (L1: ${exploreModel}, L2: ${coderModel}).`;
+    const exploreModel = policy.explore_model || 'opencode/hy4-flash-free#high';
+    const coderModel = policy.coder_model || 'opencode/deepseek-v4.1-flash-free#high';
+    const exploreMultiModel = policy.explore_multi_model || 'opencode-go/hy4-flash#high';
+    const coderMultiModel = policy.coder_multi_model || 'opencode-go/deepseek-v4.1-flash#high';
+    const swarmModel = policy.swarm_model || 'opencode-go/deepseek-v4.1-flash#high';
+    const briefRule = `- [Pre-dispatch brief required] Before dispatching subagent(s), you MUST send one short line to the user EVERY TIME — even in long conversations — stating the subagent count and expected model/tier. Concurrency routing: L1 single=${exploreModel} / multi=${exploreMultiModel}; L2 single=${coderModel} / multi=${coderMultiModel}; Swarm=${swarmModel}.`;
     const msg =
       mode === 'remote'
         ? [

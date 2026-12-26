@@ -5,7 +5,7 @@ description: 面向 Remote Agents 的 /opencode-router 强制四档分层路由 
 
 # /opencode-router — 强制四档分层路由（Remote Agents CLI）
 
-L0（主控）负责规划、精确 Spec 与终审；L1（`opencode-go/hy4-flash#none`）负责只读探索与日志压缩；L2（`opencode-go/deepseek-v4.1-flash#high`）负责编码、单测与修复循环。L2 或 L1 遇到额度/限流/上下文/服务错误时按 `fallback_chain` 自动降级。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
+L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并发数**动态选择免费优先或直走付费：L1 单并发优先 `opencode/hy4-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/hy4-flash#high`）；L2 单并发优先 `opencode/deepseek-v4.1-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/deepseek-v4.1-flash#high`）；L4 取证单并发优先 `opencode/muse-ember-1.1-free`（多并发 ≥ 2 直走 `opencode-go/muse-ember-1.1`）；Swarm 统一默认走付费 `opencode-go/deepseek-v4.1-flash#high`。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
 
 ## 调用方式与依赖准备
 
@@ -32,7 +32,7 @@ Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents
 - **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`，L0 直接宽泛读/搜会被 Hook 拦截。
 - **强制 L2 实现**：所有工作区代码改动（不论改动行数）必须先写 Spec，再调用 `opencode-router implement`，L0 直接编辑工作区文件会被 Hook 拦截。
 - **强制验证**：测试/构建核验走 `opencode-router verify` 或 `implement --verify`。
-- **派发前极简汇报**：每次派出子代理（`explore` / `implement` / 委派型 `verify`）前，顺手用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）` 或 `并行派出 2 个 L2 实现子代理（opencode-go/deepseek-v4.1-flash#high）`）。
+- **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`explore` / `implement` / `swarm` / `review` / 委派型 `verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high，多并发直走 opencode-go/hy4-flash#high）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
 - 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理。
 
 ## 四步 SOP
@@ -89,7 +89,7 @@ opencode-router implement \
 ## 辅助与进阶命令（v1.3 Swarm 并行分片 + L3 Critic 对抗评审）
 
 ```bash
-# 并行分片 Swarm（默认轻模型 worker_light: kimi-k3.2-flash#none）
+# 并行分片 Swarm（默认付费档位 coder: opencode-go/deepseek-v4.1-flash#high）
 opencode-router swarm \
   --mode readonly \
   --shared-sop "按统一清单审计每个模块的边界条件与错误处理" \

@@ -31,9 +31,10 @@ opencode-router implement --spec "<spec>" --allowed-file <path> --verify "<comma
 - When a locked SOP applies to multiple independent files or modules, run parallel sharded execution via:
 
 ```bash
-opencode-router swarm --mode readonly --shared-sop "<sop>" --tasks-file .swarm-tasks.json --profile worker_light --workspace "$PWD"
+opencode-router swarm --mode readonly --shared-sop "<sop>" --tasks-file .swarm-tasks.json --profile coder --workspace "$PWD"
 ```
 
+- Default Swarm profile is paid `coder` (`opencode-go/deepseek-v4.1-flash#high`); `explore` override is also available.
 - For `--mode write`: declare non-empty, pairwise-disjoint `allowed_files` per task, or pass `--isolate-worktree` (conflict-free succeeded shards auto-merge; conflicted/failed patches are preserved in `log_dir`).
 
 ## Rule 4: Heterogeneous L3 Critic Review (`opencode-router review`)
@@ -44,7 +45,7 @@ opencode-router swarm --mode readonly --shared-sop "<sop>" --tasks-file .swarm-t
 opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ```
 
-- For large diffs / multi-file reviews, `review` automatically runs heterogeneous **L4 Review Scout** (`opencode-go/muse-ember-1.1`, 3min read-only) first to extract an independent evidence pack for L3 (gracefully falling back to L3 reading files directly if L4 times out/fails).
+- For large diffs / multi-file reviews, `review` automatically runs heterogeneous **L4 Review Scout** (single concurrency: `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1`; multi concurrency ≥ 2: directly `opencode-go/muse-ember-1.1`, 3min read-only) first to extract an independent evidence pack for L3 (gracefully falling back to L3 reading files directly if L4 times out/fails).
 - When `verdict === "BLOCK"`, prioritize fixing `blocking_issues` or explicitly explain the override rationale to the user; L0 retains final decision authority.
 
 ## Rule 5: Mandatory Verification (`opencode-router verify`)
@@ -54,7 +55,7 @@ opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ## Rule 6: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
 
 - Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0.
-- **Pre-dispatch brief (mandatory)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（opencode-go/hy4-flash#none）`, `并行派出 4 个 Swarm 分片子代理（worker_light: opencode-go/kimi-k3.2-flash#none）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
+- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high，多并发直走 opencode-go/hy4-flash#high）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.

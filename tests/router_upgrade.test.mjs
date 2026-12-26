@@ -129,7 +129,12 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(localMsg, /route_implement/);
   assert.match(localMsg, /router_dashboard/);
   assert.match(localMsg, /Before dispatching subagent\(s\)/);
-  assert.match(localMsg, /opencode-go\/hy4-flash#none/);
+  assert.match(localMsg, /Pre-dispatch brief required/);
+  assert.match(localMsg, /EVERY TIME/);
+  assert.match(localMsg, /even in long conversations/);
+  assert.match(localMsg, /opencode\/hy4-flash-free#high/);
+  assert.match(localMsg, /opencode-go\/hy4-flash#high/);
+  assert.match(localMsg, /opencode\/deepseek-v4\.1-flash-free#high/);
   assert.match(localMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
 
   const remoteOut = evaluateHookPayload(
@@ -141,8 +146,29 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(remoteMsg, /opencode-router explore/);
   assert.match(remoteMsg, /opencode-router implement/);
   assert.match(remoteMsg, /Before dispatching subagent\(s\)/);
-  assert.match(remoteMsg, /opencode-go\/hy4-flash#none/);
+  assert.match(remoteMsg, /Pre-dispatch brief required/);
+  assert.match(remoteMsg, /EVERY TIME/);
+  assert.match(remoteMsg, /even in long conversations/);
+  assert.match(remoteMsg, /opencode\/hy4-flash-free#high/);
+  assert.match(remoteMsg, /opencode-go\/hy4-flash#high/);
+  assert.match(remoteMsg, /opencode\/deepseek-v4\.1-flash-free#high/);
   assert.match(remoteMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
+});
+
+test('enforce_routing_hook: SessionStart reinforces mandatory pre-dispatch brief every time', () => {
+  const out = evaluateHookPayload(
+    { hookEventName: 'SessionStart', cwd: '/workspace' },
+    { mode: 'local', env: {}, policy: undefined },
+  );
+  const msg = out.injectSteps[0]?.systemMessage?.systemMessage || '';
+  assert.match(msg, /\[Pre-dispatch brief required\]/);
+  assert.match(msg, /Before dispatching subagent\(s\)/);
+  assert.match(msg, /EVERY TIME/);
+  assert.match(msg, /even in long conversations/);
+  assert.match(msg, /subagent count and expected model\/tier/);
+  assert.match(msg, /L1 single=opencode\/hy4-flash-free#high \/ multi=opencode-go\/hy4-flash#high/);
+  assert.match(msg, /L2 single=opencode\/deepseek-v4\.1-flash-free#high \/ multi=opencode-go\/deepseek-v4\.1-flash#high/);
+  assert.match(msg, /Swarm=opencode-go\/deepseek-v4\.1-flash#high/);
 });
 
 test('enforce_routing_hook: PreToolUse denies direct workspace edits and allows artifacts/logs/specs/config', () => {

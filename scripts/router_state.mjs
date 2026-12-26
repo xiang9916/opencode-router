@@ -87,12 +87,12 @@ export function buildTopology(config = {}, tasks = []) {
   const reviewScoutCfg = config?.review_scout || {};
   const swarmCfg = config?.swarm || {};
   const swarmProfiles = swarmCfg?.profiles && typeof swarmCfg.profiles === 'object' ? swarmCfg.profiles : {};
-  const defaultSwarmProfileName = swarmCfg.default_profile || 'worker_light';
+  const defaultSwarmProfileName = swarmCfg.default_profile || 'coder';
   const defaultSwarmProfile = swarmProfiles[defaultSwarmProfileName] || {
-    model: 'opencode-go/kimi-k3.2-flash',
-    variant: 'none',
+    model: 'opencode-go/deepseek-v4.1-flash',
+    variant: 'high',
     timeout_sec: 600,
-    max_context_hint: 262144,
+    max_context_hint: 1000000,
   };
   const fallbacks = Array.isArray(config?.fallback_chain) ? config.fallback_chain : [];
   const criticFallbacks = Array.isArray(criticCfg?.fallback) ? criticCfg.fallback : [];
@@ -129,9 +129,9 @@ export function buildTopology(config = {}, tasks = []) {
     label: 'L1 Explore',
     role: 'explore',
     tier: 'L1',
-    model: exploreCfg.model || 'opencode-go/hy4-flash',
-    variant: exploreCfg.variant || '',
-    model_spec: formatModelSpec(exploreCfg.model || 'opencode-go/hy4-flash', exploreCfg.variant || ''),
+    model: exploreCfg.model || 'opencode/hy4-flash-free',
+    variant: exploreCfg.variant || 'high',
+    model_spec: formatModelSpec(exploreCfg.model || 'opencode/hy4-flash-free', exploreCfg.variant || 'high'),
     max_context_hint: exploreCfg.max_context_hint ?? null,
     timeout_sec: exploreCfg.timeout_sec ?? null,
   });
@@ -141,9 +141,9 @@ export function buildTopology(config = {}, tasks = []) {
     label: 'L2 Coder',
     role: 'coder',
     tier: 'L2',
-    model: coderCfg.model || 'opencode-go/deepseek-v4.1-flash',
-    variant: coderCfg.variant || '',
-    model_spec: formatModelSpec(coderCfg.model || 'opencode-go/deepseek-v4.1-flash', coderCfg.variant || ''),
+    model: coderCfg.model || 'opencode/deepseek-v4.1-flash-free',
+    variant: coderCfg.variant || 'high',
+    model_spec: formatModelSpec(coderCfg.model || 'opencode/deepseek-v4.1-flash-free', coderCfg.variant || 'high'),
     max_context_hint: coderCfg.max_context_hint ?? null,
     timeout_sec: coderCfg.timeout_sec ?? null,
     max_fix_rounds: coderCfg.max_fix_rounds ?? 2,
@@ -166,10 +166,10 @@ export function buildTopology(config = {}, tasks = []) {
     label: 'L4 Review Scout',
     role: 'review_scout',
     tier: 'L4',
-    model: reviewScoutCfg.model || 'opencode-go/muse-ember-1.1',
+    model: reviewScoutCfg.model || 'opencode/muse-ember-1.1-free',
     variant: reviewScoutCfg.variant || '',
-    model_spec: formatModelSpec(reviewScoutCfg.model || 'opencode-go/muse-ember-1.1', reviewScoutCfg.variant || ''),
-    max_context_hint: reviewScoutCfg.max_context_hint ?? 262144,
+    model_spec: formatModelSpec(reviewScoutCfg.model || 'opencode/muse-ember-1.1-free', reviewScoutCfg.variant || ''),
+    max_context_hint: reviewScoutCfg.max_context_hint ?? 1048576,
     timeout_sec: reviewScoutCfg.timeout_sec ?? 180,
   });
 
@@ -180,13 +180,13 @@ export function buildTopology(config = {}, tasks = []) {
     tier: 'SWARM',
     profile: defaultSwarmProfileName,
     max_concurrency: swarmCfg.max_concurrency ?? 4,
-    model: defaultSwarmProfile.model || 'opencode-go/kimi-k3.2-flash',
-    variant: defaultSwarmProfile.variant || 'none',
+    model: defaultSwarmProfile.model || 'opencode-go/deepseek-v4.1-flash',
+    variant: defaultSwarmProfile.variant || 'high',
     model_spec: formatModelSpec(
-      defaultSwarmProfile.model || 'opencode-go/kimi-k3.2-flash',
-      defaultSwarmProfile.variant || 'none',
+      defaultSwarmProfile.model || 'opencode-go/deepseek-v4.1-flash',
+      defaultSwarmProfile.variant || 'high',
     ),
-    max_context_hint: defaultSwarmProfile.max_context_hint ?? 262144,
+    max_context_hint: defaultSwarmProfile.max_context_hint ?? 1000000,
     timeout_sec: defaultSwarmProfile.timeout_sec ?? 600,
   });
 

@@ -26,7 +26,7 @@ import {
   validateDisjointAllowedFiles,
   writeFullLog,
 } from '../scripts/router_core.mjs';
-import { buildSessionTopology } from '../scripts/router_state.mjs';
+import { buildSessionTopology, buildTopology } from '../scripts/router_state.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_PATH = path.join(ROOT, 'scripts', 'router_mcp.mjs');
@@ -212,54 +212,101 @@ function modelFromArgs(args) {
 
 test('shipped router-config.json matches the verified model configuration', () => {
   const cfg = loadConfig(path.join(ROOT, 'router-config.json'));
-  assert.deepEqual(cfg.explore, {
-    model: 'opencode-go/hy4-flash',
-    variant: 'none',
-    reasoning_effort: 'none',
-    timeout_sec: 300,
-    max_context_hint: 983040,
-  });
-  assert.deepEqual(cfg.coder, {
-    model: 'opencode-go/deepseek-v4.1-flash',
-    variant: 'high',
-    reasoning_effort: 'high',
-    timeout_sec: 600,
-    progress_check_timeout_sec: 120,
-    max_context_hint: 1000000,
-    max_fix_rounds: 2,
-  });
+  assert.equal(cfg.explore.model, 'opencode/hy4-flash-free');
+  assert.equal(cfg.explore.variant, 'high');
+  assert.equal(cfg.explore.reasoning_effort, 'high');
+  assert.equal(cfg.explore.timeout_sec, 300);
+  assert.equal(cfg.explore.max_context_hint, 983040);
+  assert.deepEqual(
+    cfg.explore.single_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    [
+      'opencode/hy4-flash-free#high',
+      'opencode/deepseek-v4.1-flash-free#low',
+      'opencode-go/hy4-flash#high',
+      'opencode-go/deepseek-v4.1-flash#low',
+    ],
+  );
+  assert.deepEqual(
+    cfg.explore.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    ['opencode-go/hy4-flash#high', 'opencode-go/deepseek-v4.1-flash#low'],
+  );
+  assert.equal(cfg.coder.model, 'opencode/deepseek-v4.1-flash-free');
+  assert.equal(cfg.coder.variant, 'high');
+  assert.equal(cfg.coder.reasoning_effort, 'high');
+  assert.equal(cfg.coder.timeout_sec, 600);
+  assert.equal(cfg.coder.progress_check_timeout_sec, 120);
+  assert.equal(cfg.coder.max_context_hint, 200000);
+  assert.equal(cfg.coder.max_fix_rounds, 2);
+  assert.deepEqual(
+    cfg.coder.single_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    ['opencode/deepseek-v4.1-flash-free#high', 'opencode-go/deepseek-v4.1-flash#high'],
+  );
+  assert.deepEqual(
+    cfg.coder.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    ['opencode-go/deepseek-v4.1-flash#high', 'opencode-go/glm-5.3-flash#high'],
+  );
   assert.deepEqual(cfg.verify, { timeout_sec: 300 });
   assert.equal(cfg.coder.model.includes('-fast'), false);
   assert.equal(cfg.fallback_chain.length, 2);
   assert.deepEqual(cfg.fallback_chain[0], {
-    name: 'fallback_1_deepseek_free',
-    model: 'opencode/deepseek-v4.1-flash-free',
+    name: 'fallback_1_ds_paid',
+    model: 'opencode-go/deepseek-v4.1-flash',
     variant: 'high',
     reasoning_effort: 'high',
     timeout_sec: 600,
-    max_context_hint: 200000,
+    max_context_hint: 1000000,
   });
   assert.deepEqual(cfg.fallback_chain[1], {
-    name: 'fallback_2_unlimited_free',
-    model: 'opencode/hy4-flash-free',
+    name: 'fallback_2_glm_paid',
+    model: 'opencode-go/glm-5.3-flash',
     variant: 'high',
     reasoning_effort: 'high',
     timeout_sec: 600,
+    max_context_hint: 1000000,
+  });
+  assert.equal(cfg.critic.model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.variant, 'high');
+  assert.equal(cfg.critic.timeout_sec, 600);
+  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro-fast');
+  assert.equal(cfg.critic.fallback[0].timeout_sec, 600);
+  assert.equal(cfg.swarm.default_profile, 'coder');
+  assert.equal(cfg.swarm.max_concurrency, 4);
+  assert.deepEqual(cfg.swarm.profiles.coder, {
+    model: 'opencode-go/deepseek-v4.1-flash',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 600,
+    max_context_hint: 1000000,
+  });
+  assert.deepEqual(cfg.swarm.profiles.explore, {
+    model: 'opencode-go/hy4-flash',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 300,
     max_context_hint: 983040,
   });
-  assert.equal(cfg.critic.timeout_sec, 600);
-  assert.equal(cfg.critic.fallback[0].timeout_sec, 600);
-  assert.equal(cfg.swarm.profiles.worker_light.timeout_sec, 600);
-  assert.equal(cfg.swarm.profiles.explore.timeout_sec, 300);
-  assert.equal(cfg.swarm.profiles.coder.timeout_sec, 600);
+  assert.equal(cfg.swarm.profiles.worker_light, undefined);
   assert.equal(cfg.review_scout.enabled, true);
-  assert.equal(cfg.review_scout.model, 'opencode-go/muse-ember-1.1');
+  assert.equal(cfg.review_scout.model, 'opencode/muse-ember-1.1-free');
+  assert.equal(cfg.review_scout.variant, '');
+  assert.equal(cfg.review_scout.reasoning_effort, '');
   assert.equal(cfg.review_scout.timeout_sec, 180);
-  assert.equal(cfg.review_scout.fallback[0].model, 'opencode/muse-ember-1.1-free');
+  assert.equal(cfg.review_scout.max_context_hint, 1048576);
+  assert.deepEqual(
+    cfg.review_scout.single_chain.map((e) => e.model),
+    ['opencode/muse-ember-1.1-free', 'opencode-go/muse-ember-1.1'],
+  );
+  assert.deepEqual(
+    cfg.review_scout.multi_chain.map((e) => e.model),
+    ['opencode-go/muse-ember-1.1'],
+  );
+  assert.equal(cfg.review_scout.fallback[0].name, 'review_scout_fallback_paid');
+  assert.equal(cfg.review_scout.fallback[0].model, 'opencode-go/muse-ember-1.1');
   assert.equal(cfg.review_scout.fallback[0].timeout_sec, 180);
   assert.equal(cfg.max_output_chars, 1800);
   assert.equal(cfg.opencode_server_url, 'http://127.0.0.1:4096');
   assert.equal(cfg.log_dir, '/tmp/opencode-router-logs');
+  assert.equal(JSON.stringify(cfg).includes('kimi-k3.2-flash'), false);
 });
 
 test('formatModelSpec handles variants without double #', () => {
@@ -1467,8 +1514,8 @@ test('estimatePromptTokens and parseOpenCodeJsonOutput aliases match the contrac
   const cfg = loadConfig(minimalPath);
   assert.equal(cfg.log_dir, path.join(os.homedir(), 'ocr-minimal'));
   assert.equal(cfg.max_output_chars, 500);
-  assert.equal(cfg.explore.model, 'opencode-go/hy4-flash');
-  assert.equal(cfg.coder.model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(cfg.explore.model, 'opencode/hy4-flash-free');
+  assert.equal(cfg.coder.model, 'opencode/deepseek-v4.1-flash-free');
   assert.equal(cfg.coder.max_fix_rounds, 2);
   assert.deepEqual(cfg.fallback_chain, []);
 });
@@ -1699,7 +1746,7 @@ test('MCP stdio server dispatches 3 concurrent tools/call requests in parallel',
   assert.ok(elapsed < 580, `Expected concurrent MCP dispatch (<580ms), got ${elapsed}ms`);
 });
 
-test('routeSwarm readonly uses worker_light profile, --agent plan, and respects max_concurrency', async () => {
+test('routeSwarm readonly uses coder profile, --agent plan, and respects max_concurrency', async () => {
   const dir = makeTmpDir();
   const { configPath, cfg } = writeConfig(dir);
   cfg.concurrency = { max_parallel_tasks: 2, max_parallel_writes: 1 };
@@ -1741,7 +1788,7 @@ test('routeSwarm readonly uses worker_light profile, --agent plan, and respects 
   });
 
   assert.equal(res.status, 'ok');
-  assert.equal(res.profile, 'worker_light');
+  assert.equal(res.profile, 'coder');
   assert.equal(res.total, 4);
   assert.equal(res.succeeded, 4);
   assert.equal(res.failed, 0);
@@ -1749,7 +1796,7 @@ test('routeSwarm readonly uses worker_light profile, --agent plan, and respects 
   assert.equal(seenArgs.length, 4);
   for (const args of seenArgs) {
     assert.ok(args.includes('--agent') && args.includes('plan'), 'readonly swarm must pass --agent plan');
-    assert.ok(args.includes('opencode-go/kimi-k3.2-flash#none'), 'default swarm profile should be worker_light');
+    assert.ok(args.includes('opencode-go/deepseek-v4.1-flash#high'), 'default swarm profile should be paid coder');
   }
 });
 
@@ -2380,6 +2427,413 @@ test('routeReview: L4 Muse Ember auto-triggers on multi-file review, feeds evide
     'opencode/muse-ember-1.1-free',
     'opencode-go/kimi-k3.1-pro#high',
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// Dynamic single-vs-multi concurrency routing
+// ---------------------------------------------------------------------------
+
+function concurrencyChainConfig(dir) {
+  return {
+    explore: {
+      model: 'opencode/hy4-flash-free',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      single_chain: [
+        { name: 'explore_single_1_hy4_free', model: 'opencode/hy4-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 983040, free: true },
+        { name: 'explore_single_2_ds_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'low', reasoning_effort: 'low', timeout_sec: 300, max_context_hint: 200000, free: true },
+        { name: 'explore_single_3_hy4_paid', model: 'opencode-go/hy4-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 983040, free: false },
+        { name: 'explore_single_4_ds_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'low', reasoning_effort: 'low', timeout_sec: 300, max_context_hint: 1000000, free: false },
+      ],
+      multi_chain: [
+        { name: 'explore_multi_1_hy4_paid', model: 'opencode-go/hy4-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 983040, free: false },
+        { name: 'explore_multi_2_ds_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'low', reasoning_effort: 'low', timeout_sec: 300, max_context_hint: 1000000, free: false },
+      ],
+    },
+    coder: {
+      model: 'opencode/deepseek-v4.1-flash-free',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      progress_check_timeout_sec: 120,
+      max_context_hint: 200000,
+      max_fix_rounds: 2,
+      single_chain: [
+        { name: 'coder_single_1_ds_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 200000, free: true },
+        { name: 'coder_single_2_ds_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000, free: false },
+      ],
+      multi_chain: [
+        { name: 'coder_multi_1_ds_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000, free: false },
+        { name: 'coder_multi_2_glm_paid', model: 'opencode-go/glm-5.3-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000, free: false },
+      ],
+    },
+    verify: { timeout_sec: 300 },
+    fallback_chain: [
+      { name: 'fallback_1_ds_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000 },
+      { name: 'fallback_2_glm_paid', model: 'opencode-go/glm-5.3-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000 },
+    ],
+    max_output_chars: 1800,
+    opencode_server_url: 'http://127.0.0.1:9',
+    log_dir: path.join(dir, 'logs'),
+    swarm: {
+      default_profile: 'coder',
+      max_concurrency: 4,
+      profiles: {
+        coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 1000000 },
+        explore: { model: 'opencode-go/hy4-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 300, max_context_hint: 983040 },
+      },
+    },
+    critic: {
+      model: 'opencode-go/kimi-k3.1-pro',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 262144,
+      fallback: [
+        { name: 'critic_fallback_fast', model: 'opencode-go/kimi-k3.1-pro-fast', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 262144 },
+      ],
+    },
+    review_scout: {
+      enabled: true,
+      model: 'opencode/muse-ember-1.1-free',
+      variant: '',
+      reasoning_effort: '',
+      timeout_sec: 180,
+      max_context_hint: 1048576,
+      auto_trigger_diff_chars: 4000,
+      auto_trigger_content_chars: 3000,
+      auto_trigger_min_files: 3,
+      single_chain: [
+        { name: 'review_scout_single_1_free', model: 'opencode/muse-ember-1.1-free', variant: '', reasoning_effort: '', timeout_sec: 180, max_context_hint: 1048576, free: true },
+        { name: 'review_scout_single_2_paid', model: 'opencode-go/muse-ember-1.1', variant: '', reasoning_effort: '', timeout_sec: 180, max_context_hint: 1048576, free: false },
+      ],
+      multi_chain: [
+        { name: 'review_scout_multi_1_paid', model: 'opencode-go/muse-ember-1.1', variant: '', reasoning_effort: '', timeout_sec: 180, max_context_hint: 1048576, free: false },
+      ],
+      fallback: [
+        { name: 'review_scout_fallback_paid', model: 'opencode-go/muse-ember-1.1', variant: '', reasoning_effort: '', timeout_sec: 180, max_context_hint: 1048576 },
+      ],
+    },
+  };
+}
+
+function writeConcurrencyConfig(dir, overrides = {}) {
+  const cfg = { ...concurrencyChainConfig(dir), ...overrides };
+  const configPath = path.join(dir, 'router-config.json');
+  fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+  return { configPath, cfg };
+}
+
+function rateLimitFailure() {
+  return {
+    exitCode: 1,
+    stdout: ndjson([errorEvent('429 rate limit exceeded')]),
+    stderr: '',
+    timedOut: false,
+    durationMs: 2,
+  };
+}
+
+function okText(text) {
+  return {
+    exitCode: 0,
+    stdout: ndjson([textEvent(text)]),
+    stderr: '',
+    timedOut: false,
+    durationMs: 2,
+  };
+}
+
+test('concurrency routing: L1 single tries hy4-free -> ds-free -> hy4-paid -> ds-paid', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push(modelFromArgs(args));
+      return rateLimitFailure();
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeExplore({ question: 'q', workspace_dir: dir });
+  assert.equal(res.status, 'failed');
+  assert.equal(res.concurrency_mode, 'single');
+  assert.deepEqual(calls, [
+    'opencode/hy4-flash-free#high',
+    'opencode/deepseek-v4.1-flash-free#low',
+    'opencode-go/hy4-flash#high',
+    'opencode-go/deepseek-v4.1-flash#low',
+  ]);
+});
+
+test('concurrency routing: L1 multi skips free models (cross-tier: 1 L2 running + 1 L1 starting)', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  let l2StartedResolve;
+  const l2Started = new Promise((resolve) => { l2StartedResolve = resolve; });
+  let releaseL2;
+  const l2Release = new Promise((resolve) => { releaseL2 = resolve; });
+  const exploreModels = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      if (args.includes('--auto')) {
+        l2StartedResolve();
+        await l2Release;
+        return okText('L2 finished');
+      }
+      exploreModels.push(modelFromArgs(args));
+      return rateLimitFailure();
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: '' },
+      'git diff --stat': { stdout: '' },
+    }),
+  });
+
+  const implPromise = router.routeImplement({ spec: 'Work', workspace_dir: dir });
+  await l2Started;
+  const expRes = await router.routeExplore({ question: 'q', workspace_dir: dir });
+  releaseL2();
+  const implRes = await implPromise;
+
+  assert.equal(expRes.status, 'failed');
+  assert.equal(expRes.concurrency_mode, 'multi');
+  assert.equal(expRes.active_concurrency, 2);
+  assert.deepEqual(exploreModels, [
+    'opencode-go/hy4-flash#high',
+    'opencode-go/deepseek-v4.1-flash#low',
+  ]);
+  assert.equal(implRes.status, 'ok');
+});
+
+test('concurrency routing: L2 single tries ds-free#high -> ds-paid#high', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push(modelFromArgs(args));
+      return rateLimitFailure();
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeImplement({ spec: 'Work', workspace_dir: dir });
+  assert.equal(res.status, 'failed');
+  assert.deepEqual(calls, [
+    'opencode/deepseek-v4.1-flash-free#high',
+    'opencode-go/deepseek-v4.1-flash#high',
+  ]);
+});
+
+test('concurrency routing: L2 multi skips free model and tries ds-paid#high -> glm-paid#high', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  let l1StartedResolve;
+  const l1Started = new Promise((resolve) => { l1StartedResolve = resolve; });
+  let releaseL1;
+  const l1Release = new Promise((resolve) => { releaseL1 = resolve; });
+  const implModels = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      if (args.includes('--agent')) {
+        l1StartedResolve();
+        await l1Release;
+        return okText('L1 finished');
+      }
+      implModels.push(modelFromArgs(args));
+      return rateLimitFailure();
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const l1Promise = router.routeExplore({ question: 'q', workspace_dir: dir });
+  await l1Started;
+  const impRes = await router.routeImplement({ spec: 'Work', workspace_dir: dir });
+  releaseL1();
+  const l1Res = await l1Promise;
+
+  assert.equal(l1Res.status, 'ok');
+  assert.equal(impRes.status, 'failed');
+  assert.deepEqual(implModels, [
+    'opencode-go/deepseek-v4.1-flash#high',
+    'opencode-go/glm-5.3-flash#high',
+  ]);
+});
+
+test('concurrency routing: L4 review_scout single tries free -> paid; multi skips free', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+
+  const scoutModelsSingle = [];
+  const routerSingle = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1];
+      const model = modelFromArgs(args);
+      if (prompt.includes('L4 Review Scout')) {
+        scoutModelsSingle.push(model);
+        if (model === 'opencode/muse-ember-1.1-free') return rateLimitFailure();
+        return okText('Evidence: file:1-2');
+      }
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+  const singleRes = await routerSingle.routeReview({
+    mode: 'spec_review',
+    content: 'Review short spec',
+    workspace_dir: dir,
+    use_scout: true,
+  });
+  assert.equal(singleRes.status, 'ok');
+  assert.equal(singleRes.concurrency_mode, 'single');
+  assert.deepEqual(scoutModelsSingle, [
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/muse-ember-1.1',
+  ]);
+
+  let l1StartedResolve;
+  const l1Started = new Promise((resolve) => { l1StartedResolve = resolve; });
+  let releaseL1;
+  const l1Release = new Promise((resolve) => { releaseL1 = resolve; });
+  const scoutModelsMulti = [];
+  const routerMulti = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1];
+      const model = modelFromArgs(args);
+      if (prompt.includes('L1 read-only exploration worker')) {
+        l1StartedResolve();
+        await l1Release;
+        return okText('L1 done');
+      }
+      if (prompt.includes('L4 Review Scout')) {
+        scoutModelsMulti.push(model);
+        return okText('Evidence: file:1-2');
+      }
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+  const l1Promise = routerMulti.routeExplore({ question: 'q', workspace_dir: dir });
+  await l1Started;
+  const multiRes = await routerMulti.routeReview({
+    mode: 'spec_review',
+    content: 'Review short spec',
+    workspace_dir: dir,
+    use_scout: true,
+  });
+  releaseL1();
+  await l1Promise;
+
+  assert.equal(multiRes.status, 'ok');
+  assert.equal(multiRes.concurrency_mode, 'multi');
+  assert.deepEqual(scoutModelsMulti, ['opencode-go/muse-ember-1.1']);
+});
+
+test('swarm defaults to paid coder, legacy worker_light aliases to paid coder, and no kimi-k3.2-flash remains', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConcurrencyConfig(dir);
+  const models = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      models.push(modelFromArgs(args));
+      return okText('shard ok');
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const resDefault = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Check target',
+    workspace_dir: dir,
+    tasks: [{ id: 's1', target: 'a.mjs' }],
+  });
+  assert.equal(resDefault.status, 'ok');
+  assert.equal(resDefault.profile, 'coder');
+  assert.deepEqual(models, ['opencode-go/deepseek-v4.1-flash#high']);
+
+  models.length = 0;
+  const resLegacy = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Check target',
+    profile: 'worker_light',
+    workspace_dir: dir,
+    tasks: [{ id: 's2', target: 'b.mjs' }],
+  });
+  assert.equal(resLegacy.status, 'ok');
+  assert.deepEqual(models, ['opencode-go/deepseek-v4.1-flash#high']);
+
+  const shipped = loadConfig(path.join(ROOT, 'router-config.json'));
+  assert.equal(shipped.swarm.default_profile, 'coder');
+  assert.equal(JSON.stringify(shipped).includes('kimi-k3.2-flash'), false);
+  assert.equal(JSON.stringify(buildTopology(shipped, [])).includes('kimi-k3.2-flash'), false);
+  for (const rel of [
+    'router-config.json',
+    'scripts/router_core.mjs',
+    'scripts/router_state.mjs',
+    'scripts/router_mcp.mjs',
+    'scripts/enforce_routing_hook.mjs',
+  ]) {
+    assert.equal(
+      fs.readFileSync(path.join(ROOT, rel), 'utf8').includes('kimi-k3.2-flash'),
+      false,
+      `${rel} must not reference kimi-k3.2-flash`,
+    );
+  }
+});
+
+test('L3 critic remains kimi-k3.1-pro#high -> kimi-k3.1-pro-fast#high', async () => {
+  const dir = makeTmpDir();
+  const configPath = path.join(ROOT, 'router-config.json');
+  const calls = [];
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push(model);
+      if (model === 'opencode-go/kimi-k3.1-pro#high') return rateLimitFailure();
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Short review',
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro-fast#high');
+  assert.deepEqual(calls, [
+    'opencode-go/kimi-k3.1-pro#high',
+    'opencode-go/kimi-k3.1-pro-fast#high',
+  ]);
+  const cfg = loadConfig(configPath);
+  assert.equal(cfg.critic.model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.variant, 'high');
+  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro-fast');
+  assert.equal(cfg.critic.fallback[0].variant, 'high');
+  assert.equal(cfg.critic.timeout_sec, 600);
 });
 
 

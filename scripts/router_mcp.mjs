@@ -57,7 +57,7 @@ const TOOLS = [
   {
     name: 'route_explore',
     description:
-      'L1 只读探索层（opencode-go/hy4-flash#none）。用于跨文件扫描、阅读大段代码或压缩冗长日志，只返回「关键文件路径 + 行号范围 + 核心逻辑摘要」，严格剥离思考内容并截断到 max_output_chars；完整原文写入 log_path。遇到额度/不可用时自动降级到 fallback_chain。',
+      'L1 只读探索层（单并发优先免费 opencode/hy4-flash-free#high，多并发直连付费 opencode-go/hy4-flash#high）。用于跨文件扫描、阅读大段代码或压缩冗长日志，只返回「关键文件路径 + 行号范围 + 核心逻辑摘要」，严格剥离思考内容并截断到 max_output_chars；完整原文写入 log_path。遇到额度/不可用时按 single_chain / multi_chain 自动降级。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -92,7 +92,7 @@ const TOOLS = [
   {
     name: 'route_implement',
     description:
-      'L2 实现层（opencode-go/deepseek-v4.1-flash#high，默认超时 10min）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。若跑满超时，不盲目降级重跑，而是自动发起 2min 只读进度汇报并将 session_id 与改动状态交回 L0 决策；L0 可传入 session_id 与自定义 timeout_sec 续跑原会话。支持 profile 覆盖与 review_after_verify。',
+      'L2 实现层（单并发优先免费 opencode/deepseek-v4.1-flash-free#high，多并发直连付费 opencode-go/deepseek-v4.1-flash#high，默认超时 10min）。按精确 Spec 与 allowed_files 白名单在 --auto 模式下实现、运行 verify_command 并修复（同一错误最多 2 轮熔断）。若跑满超时，不盲目降级重跑，而是自动发起 2min 只读进度汇报并将 session_id 与改动状态交回 L0 决策；L0 可传入 session_id 与自定义 timeout_sec 续跑原会话。支持 profile 覆盖与 review_after_verify。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -138,7 +138,7 @@ const TOOLS = [
   {
     name: 'route_verify',
     description:
-      '验证入口。若 command_or_goal 看起来是 shell 命令，先在 workspace_dir 直接执行；退出码为 0 时立即返回（0 模型 token）。失败或输入是描述性验证目标时，先交 L1 explore 压缩日志/定位根因，若输出 NEEDS_DEEP_DIAGNOSIS 或 L1 失败则升级到 L2 coder（含 fallback_chain 与 2 轮熔断）。',
+      '验证入口。若 command_or_goal 看起来是 shell 命令，先在 workspace_dir 直接执行；退出码为 0 时立即返回（0 模型 token）。失败或输入是描述性验证目标时，先交 L1 explore 压缩日志/定位根因，若输出 NEEDS_DEEP_DIAGNOSIS 或 L1 失败则升级到 L2 coder（含 single_chain / multi_chain 与 2 轮熔断）。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -158,7 +158,7 @@ const TOOLS = [
   {
     name: 'route_swarm',
     description:
-      '并行分片执行器（Swarm Fan-out / Fan-in）。基于锁定的 shared_sop 与多个独立分片 tasks 并行派发，支持轻模型降级（默认 worker_light: kimi-k3.2-flash#none）。write 模式下非 worktree 强制校验 allowed_files 两两互斥；isolate_worktree=true 时自动隔离执行并仅自动合并无冲突的成功分片，保留冲突/失败 patch。',
+      '并行分片执行器（Swarm Fan-out / Fan-in）。基于锁定的 shared_sop 与多个独立分片 tasks 并行派发，默认付费档位 coder: opencode-go/deepseek-v4.1-flash#high（legacy worker_light 自动映射到 coder）。write 模式下非 worktree 强制校验 allowed_files 两两互斥；isolate_worktree=true 时自动隔离执行并仅自动合并无冲突的成功分片，保留冲突/失败 patch。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,7 +195,7 @@ const TOOLS = [
         profile: {
           type: 'string',
           enum: ['worker_light', 'explore', 'coder'],
-          description: '可选：模型档位（默认 swarm.default_profile，即 worker_light）',
+          description: '可选：模型档位（默认 swarm.default_profile，即 coder；legacy worker_light 映射到 coder）',
         },
         max_concurrency: {
           type: 'integer',
@@ -222,7 +222,7 @@ const TOOLS = [
   {
     name: 'route_review',
     description:
-      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，默认超时 10min，独立 fallback 链，严格 --agent plan 只读）。大 Diff / 多文件评审时按需自动先派 L4 Review Scout（opencode-go/muse-ember-1.1，3min 超时，与 L1 异构隔离）提取独立证据包，L4 超时或失败自动回退给 L3 自行读代码。支持 spec_review / diff_review / doc_review。',
+      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，默认超时 10min，独立 fallback 链，严格 --agent plan 只读）。大 Diff / 多文件评审时按需自动先派 L4 Review Scout（单并发 opencode/muse-ember-1.1-free，多并发 opencode-go/muse-ember-1.1，3min 超时，与 L1 异构隔离）提取独立证据包，L4 超时或失败自动回退给 L3 自行读代码。支持 spec_review / diff_review / doc_review。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {

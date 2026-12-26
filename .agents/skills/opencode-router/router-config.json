@@ -1,0 +1,243 @@
+{
+  "explore": {
+    "model": "opencode/hy4-flash-free",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 300,
+    "max_context_hint": 983040,
+    "single_chain": [
+      {
+        "name": "explore_single_1_hy4_free",
+        "model": "opencode/hy4-flash-free",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 300,
+        "max_context_hint": 983040,
+        "free": true
+      },
+      {
+        "name": "explore_single_2_ds_free",
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "low",
+        "reasoning_effort": "low",
+        "timeout_sec": 300,
+        "max_context_hint": 200000,
+        "free": true
+      },
+      {
+        "name": "explore_single_3_hy4_paid",
+        "model": "opencode-go/hy4-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 300,
+        "max_context_hint": 983040,
+        "free": false
+      },
+      {
+        "name": "explore_single_4_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "low",
+        "reasoning_effort": "low",
+        "timeout_sec": 300,
+        "max_context_hint": 1000000,
+        "free": false
+      }
+    ],
+    "multi_chain": [
+      {
+        "name": "explore_multi_1_hy4_paid",
+        "model": "opencode-go/hy4-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 300,
+        "max_context_hint": 983040,
+        "free": false
+      },
+      {
+        "name": "explore_multi_2_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "low",
+        "reasoning_effort": "low",
+        "timeout_sec": 300,
+        "max_context_hint": 1000000,
+        "free": false
+      }
+    ]
+  },
+  "coder": {
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 600,
+    "progress_check_timeout_sec": 120,
+    "max_context_hint": 200000,
+    "max_fix_rounds": 2,
+    "single_chain": [
+      {
+        "name": "coder_single_1_ds_free",
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 200000,
+        "free": true
+      },
+      {
+        "name": "coder_single_2_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 1000000,
+        "free": false
+      }
+    ],
+    "multi_chain": [
+      {
+        "name": "coder_multi_1_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 1000000,
+        "free": false
+      },
+      {
+        "name": "coder_multi_2_glm_paid",
+        "model": "opencode-go/glm-5.3-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 1000000,
+        "free": false
+      }
+    ]
+  },
+  "verify": {
+    "timeout_sec": 300
+  },
+  "fallback_chain": [
+    {
+      "name": "fallback_1_ds_paid",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "variant": "high",
+      "reasoning_effort": "high",
+      "timeout_sec": 600,
+      "max_context_hint": 1000000
+    },
+    {
+      "name": "fallback_2_glm_paid",
+      "model": "opencode-go/glm-5.3-flash",
+      "variant": "high",
+      "reasoning_effort": "high",
+      "timeout_sec": 600,
+      "max_context_hint": 1000000
+    }
+  ],
+  "max_output_chars": 1800,
+  "opencode_server_url": "http://127.0.0.1:4096",
+  "log_dir": "/tmp/opencode-router-logs",
+  "routing_policy": {
+    "mandatory_delegation": true,
+    "max_direct_read_lines": 120
+  },
+  "concurrency": {
+    "max_parallel_tasks": 4,
+    "max_parallel_writes": 2
+  },
+  "swarm": {
+    "default_profile": "coder",
+    "max_concurrency": 4,
+    "profiles": {
+      "coder": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 1000000
+      },
+      "explore": {
+        "model": "opencode-go/hy4-flash",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 300,
+        "max_context_hint": 983040
+      }
+    }
+  },
+  "critic": {
+    "model": "opencode-go/kimi-k3.1-pro",
+    "variant": "high",
+    "reasoning_effort": "high",
+    "timeout_sec": 600,
+    "max_context_hint": 262144,
+    "fallback": [
+      {
+        "name": "critic_fallback_fast",
+        "model": "opencode-go/kimi-k3.1-pro-fast",
+        "variant": "high",
+        "reasoning_effort": "high",
+        "timeout_sec": 600,
+        "max_context_hint": 262144
+      }
+    ]
+  },
+  "review_scout": {
+    "enabled": true,
+    "model": "opencode/muse-ember-1.1-free",
+    "variant": "",
+    "reasoning_effort": "",
+    "timeout_sec": 180,
+    "max_context_hint": 1048576,
+    "auto_trigger_diff_chars": 4000,
+    "auto_trigger_content_chars": 3000,
+    "auto_trigger_min_files": 3,
+    "single_chain": [
+      {
+        "name": "review_scout_single_1_free",
+        "model": "opencode/muse-ember-1.1-free",
+        "variant": "",
+        "reasoning_effort": "",
+        "timeout_sec": 180,
+        "max_context_hint": 1048576,
+        "free": true
+      },
+      {
+        "name": "review_scout_single_2_paid",
+        "model": "opencode-go/muse-ember-1.1",
+        "variant": "",
+        "reasoning_effort": "",
+        "timeout_sec": 180,
+        "max_context_hint": 1048576,
+        "free": false
+      }
+    ],
+    "multi_chain": [
+      {
+        "name": "review_scout_multi_1_paid",
+        "model": "opencode-go/muse-ember-1.1",
+        "variant": "",
+        "reasoning_effort": "",
+        "timeout_sec": 180,
+        "max_context_hint": 1048576,
+        "free": false
+      }
+    ],
+    "fallback": [
+      {
+        "name": "review_scout_fallback_paid",
+        "model": "opencode-go/muse-ember-1.1",
+        "variant": "",
+        "reasoning_effort": "",
+        "timeout_sec": 180,
+        "max_context_hint": 1048576
+      }
+    ]
+  },
+  "dashboard": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 4098,
+    "auto_start": true
+  }
+}

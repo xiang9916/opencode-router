@@ -79,20 +79,21 @@ v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps�
   - `--agent plan`（L1 只读探索）、`--auto`（L2 自动批准）、`--archived`（不污染会话列表）
 - 子进程统一使用 `stdio: ['ignore','pipe','pipe']`，强制合并 `NO_PROXY=127.0.0.1,localhost`，并自动将 `~/.opencode/bin` 补入 `PATH`，避免非登录 shell 找不到命令或走本地代理挂起。
 
-## 四层模型与变体（Variant）映射
+## 四层模型与并发动态路由策略
 
-| 层级 | 角色 | 模型 `model` | `variant` | `reasoning_effort` | 超时 | 上下文提示 | 说明 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| L1 | `explore` | `opencode-go/hy4-flash` | `none` | `none` | 300s (5min) | 983,040 | 只读探索 + 日志压缩。`hy4-flash` 只暴露 `none` / `high`，**没有 `low`**；`none` 是其最低推理档，因此固定 `#none`。 |
-| L2 | `coder` | `opencode-go/deepseek-v4.1-flash` | `high` | `high` | 600s (10min) | 1,000,000 | 实现与修复循环，`max_fix_rounds: 2`（2 轮熔断）。超时后不盲目降级重跑，先发起 2min 只读进度汇报交回 L0 决定续跑（`session_id` + 自定义 `timeout_sec`）或终止。 |
-| L3 | `critic` | `opencode-go/kimi-k3.1-pro` | `high` | `high` | 600s (10min) | 262,144 | 异构对抗评审（`--agent plan` 只读），独立降级档 `kimi-k3.1-pro-fast` 同样 600s。 |
-| L4 | `review_scout` | `opencode-go/muse-ember-1.1` | `""` | `""` | 180s (3min) | 262,144 | L3 专属异构只读取证层（与 L1 异构隔离），大 Diff / 多文件评审按需自动触发；降级 `opencode/muse-ember-1.1-free`（180s），失败/超时自动回退 L3 自行读代码。 |
-| Fallback 1 | `fallback_1_deepseek_free` | `opencode/deepseek-v4.1-flash-free` | `high` | `high` | 随任务角色（L1 5min / L2 10min） | 200,000 | 额度/限流/服务不可用时降级。 |
-| Fallback 2 | `fallback_2_unlimited_free` | `opencode/hy4-flash-free` | `high` | `high` | 随任务角色（L1 5min / L2 10min） | 983,040 | 兜底「无限」免费模型。 |
+路由按**全局活跃子代理并发数**（含 L1 / L2 / L4 / Swarm）动态选择链条：**单并发（`= 1`）优先免费模型**，**多并发（`≥ 2`）跳过免费层直走付费模型**；Swarm 并行分片统一走付费 `opencode-go/deepseek-v4.1-flash#high`（已彻底移除 `kimi-k3.2-flash`）：
 
-实际下发给 CLI 的模型串由 `formatModelSpec(model, variant)` 生成，例如 `opencode-go/hy4-flash#none`、`opencode-go/deepseek-v4.1-flash#high`，不会出现重复 `#`。本地验证命令超时通过顶层 `verify.timeout_sec`（默认 300s / 5min）与 L2 解耦；Swarm 档位同步为 `explore` 300s、`coder` 600s、`worker_light` 600s。
+| 层级 | 角色 | 单并发链（活跃 = 1） | 多并发链（活跃 ≥ 2） | 超时 | 上下文提示 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| L1 | `explore` | `opencode/hy4-flash-free#high` → `opencode/deepseek-v4.1-flash-free#low` → `opencode-go/hy4-flash#high` → `opencode-go/deepseek-v4.1-flash#low` | `opencode-go/hy4-flash#high` → `opencode-go/deepseek-v4.1-flash#low` | 300s (5min) | 983K / 200K / 1M | 只读探索 + 日志压缩。`hy4-flash` / `hy4-flash-free` 仅支持 `none` / `high`，统一使用 `#high`。 |
+| L2 | `coder` | `opencode/deepseek-v4.1-flash-free#high` → `opencode-go/deepseek-v4.1-flash#high` | `opencode-go/deepseek-v4.1-flash#high` → `opencode-go/glm-5.3-flash#high` | 600s (10min) | 200K / 1M | 实现与修复循环，`max_fix_rounds: 2`（2 轮熔断）。超时后不盲目降级重跑，先发起 2min 只读进度汇报交回 L0 决定续跑或终止。 |
+| L3 | `critic` | `opencode-go/kimi-k3.1-pro#high` → `opencode-go/kimi-k3.1-pro-fast#high` | 同左（保持不变） | 600s (10min) | 262,144 | 异构对抗评审（`--agent plan` 只读）。 |
+| L4 | `review_scout` | `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1` | `opencode-go/muse-ember-1.1` | 180s (3min) | 1,048,576 | L3 专属异构只读取证层，大 Diff / 多文件评审按需自动触发；失败/超时自动回退 L3 自行读代码。 |
+| Swarm | `coder`（默认） | `opencode-go/deepseek-v4.1-flash#high` → `opencode-go/glm-5.3-flash#high` | 同左 | 600s (10min) | 1,000,000 | 统一默认付费 `coder` 档位（兼容旧 `--profile worker_light` 别名，已彻底移除 `kimi-k3.2-flash`）；保留显式 `explore` 覆盖。 |
 
-**自动降级与超时策略**：限流/额度（429、rate limit、quota、usage limit、credit 等）、上下文超限（context length、token limit、prompt is too long、200k 等）、服务不可用（502/503/504、model not found、no-route、offline、deprecated、unavailable、connection refused、ECONNREFUSED、ETIMEDOUT 等）时，按 `fallback_chain` 顺序降级（超时继承当前任务角色：L1 5min、L2 10min），并在结果里返回 `fallback_level` 与 `fallback_reasons`。对于 **L2 编码（含 Swarm `coder`）跑满超时**：不自动级联降级，而是向原会话发送一条 2min 只读进度询问并返回 `status: "timed_out"`、`session_id`、`progress_check` 与 `modified_files` 交回 L0 评估续跑或终止。调用某个 fallback 前会估算 prompt tokens（`Math.ceil(prompt.length / 3.5)`），若超过该层 `max_context_hint * 0.9` 则直接跳过并记录 `estimated context exceeds <max_context_hint>`。遇到 `Variant unavailable` 时先去掉 `#variant` 同模型重试一次，再决定是否降级。
+实际下发给 CLI 的模型串由 `formatModelSpec(model, variant)` 生成，不会出现重复 `#`。本地验证命令超时通过顶层 `verify.timeout_sec`（默认 300s / 5min）与 L2 解耦。
+
+**自动降级与超时策略**：限流/额度（429、rate limit、quota、usage limit、credit 等）、上下文超限（context length、token limit、prompt is too long、200k 等）、服务不可用（502/503/504、model not found、no-route、offline、deprecated、unavailable、connection refused、ECONNREFUSED、ETIMEDOUT 等）时，按当前角色与并发模式选定的链条顺序降级，并在结果里返回 `fallback_level` 与 `fallback_reasons`。对于 **L2 编码（含 Swarm `coder`）跑满超时**：不自动级联降级，而是向原会话发送一条 2min 只读进度询问并返回 `status: "timed_out"`、`session_id`、`progress_check` 与 `modified_files` 交回 L0 评估续跑或终止。调用某个 fallback 前会估算 prompt tokens（`Math.ceil(prompt.length / 3.5)`），若超过该层 `max_context_hint * 0.9` 则直接跳过并记录 `estimated context exceeds <max_context_hint>`。遇到 `Variant unavailable` 时先去掉 `#variant` 同模型重试一次，再决定是否降级。
 
 ## 目录结构
 
