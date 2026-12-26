@@ -211,6 +211,38 @@ test('enforce_routing_hook: PreToolUse denies direct workspace edits and allows 
     { mode: 'local', policy, env: {} },
   );
   assert.equal(cfgAllow.decision, 'allow');
+
+  // Allowed: any *.md file (case-insensitive) for direct edits
+  const mdEditAllow = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd: '/repo',
+      toolCall: { name: 'edit_file', args: { file_path: '/repo/Memory.md' } },
+    },
+    { mode: 'local', policy, env: {} },
+  );
+  assert.equal(mdEditAllow.decision, 'allow');
+
+  const upperMdEditAllow = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd: '/repo',
+      toolCall: { name: 'write_to_file', args: { TargetFile: '/repo/docs/NOTES.MD' } },
+    },
+    { mode: 'remote', policy, env: {} },
+  );
+  assert.equal(upperMdEditAllow.decision, 'allow');
+
+  // Denied: file with .md in the middle but non-.md extension
+  const nonMdDeny = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd: '/repo',
+      toolCall: { name: 'edit_file', args: { file_path: '/repo/Memory.md.bak' } },
+    },
+    { mode: 'local', policy, env: {} },
+  );
+  assert.equal(nonMdDeny.decision, 'deny');
 });
 
 test('enforce_routing_hook: PreToolUse blocks broad reads and searches, allows targeted <=120 line reads and log_dir', () => {
@@ -264,6 +296,17 @@ test('enforce_routing_hook: PreToolUse blocks broad reads and searches, allows t
     { mode: 'local', policy, env: {} },
   );
   assert.equal(logRead.decision, 'allow');
+
+  // Full file read on *.md -> always allow
+  const mdFullRead = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd: '/repo',
+      toolCall: { name: 'view_file', args: { AbsolutePath: '/repo/Memory.md' } },
+    },
+    { mode: 'local', policy, env: {} },
+  );
+  assert.equal(mdFullRead.decision, 'allow');
 
   // grep_search -> deny
   const searchDeny = evaluateHookPayload(

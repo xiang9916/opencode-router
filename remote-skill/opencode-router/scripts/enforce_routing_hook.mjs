@@ -44,10 +44,9 @@ const ALWAYS_ALLOWED_BASENAMES = new Set([
   'router-config.json',
   'plugin.json',
   'hooks.json',
-  'skill.md',
-  'agents.md',
-  'gemini.md',
 ]);
+
+const ALWAYS_ALLOWED_EXTENSIONS = new Set(['.md']);
 
 function expandHome(input) {
   const s = String(input ?? '');
@@ -152,6 +151,8 @@ function isAlwaysAllowedPath(targetPath, payload, policy, isEdit) {
   if (isSpecOrTempFile(targetPath)) return true;
 
   const base = path.basename(targetPath).toLowerCase();
+  const ext = path.extname(base);
+  if (ALWAYS_ALLOWED_EXTENSIONS.has(ext) || base.endsWith('.md')) return true;
   if (!isEdit && ALWAYS_ALLOWED_BASENAMES.has(base)) return true;
   if (isEdit && base === 'router-config.json') return true;
   return false;
@@ -231,7 +232,7 @@ export function evaluateHookPayload(payload = {}, options = {}) {
     const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object' ? payload.toolCall.args : {};
     const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') || process.cwd();
 
-    // 1. Direct file modifications are strictly blocked in L0 (except artifacts, logs, specs, router-config.json)
+    // 1. Direct file modifications are strictly blocked in L0 (except artifacts, logs, *.md, router-config.json)
     if (EDIT_TOOLS.has(toolName)) {
       const targetPath = extractTargetPath(args, cwd);
       if (isAlwaysAllowedPath(targetPath, payload, policy, true)) {

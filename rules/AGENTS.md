@@ -11,7 +11,7 @@ You are L0, the orchestrator. **Hierarchical routing delegation is MANDATORY and
 ## 2. Mandatory L2 Implementation (`route_implement`)
 
 - **ALL** workspace code and file modifications MUST be delegated through `route_implement` — regardless of change size.
-- Direct workspace edits (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `edit_file`, `create_file`, `apply_patch`, `delete_file`) are **blocked by the `PreToolUse` hook** (only Antigravity artifacts, `.spec.md` temp files, and `router-config.json` are exempt).
+- Direct workspace edits (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `edit_file`, `create_file`, `apply_patch`, `delete_file`) are **blocked by the `PreToolUse` hook** (only Antigravity artifacts, `*.md` files, and `router-config.json` are exempt).
 - Before every `route_implement` dispatch, L0 MUST author an exact, self-contained Spec with `allowed_files`, interface contracts, edge cases, and `verify_command`.
 - If the 2-round circuit breaker trips, L0 MUST take over root-cause diagnosis, revise the Spec, and only then re-dispatch. Never blindly retry.
 
