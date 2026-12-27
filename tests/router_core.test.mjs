@@ -407,6 +407,69 @@ test('parseOpenCodeJsonOutput plain-text fallback strips think blocks', () => {
   assert.doesNotMatch(parsed.text, /SECRET_PLAIN/);
 });
 
+test('parseOpenCodeJsonOutput extracts provider.go-active/free-limit details and max retryAfterMs', () => {
+  const goActiveEvent = {
+    type: 'error',
+    timestamp: 1,
+    sessionID: 'ses_go',
+    error: {
+      type: 'provider.go-active',
+      message: 'OpenCode Go is active. Switch to an OpenCode Go model to keep going.',
+      status: 429,
+      response: {
+        body: JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'FreeLimitGoActiveError',
+            message:
+              'Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model to keep going...',
+          },
+        }),
+      },
+      retryAfterMs: 4331000,
+    },
+  };
+  const goParsed = parseOpenCodeJsonOutput(ndjson([goActiveEvent]));
+  assert.equal(goParsed.errors.length, 1);
+  assert.match(goParsed.errors[0], /provider\.go-active/);
+  assert.match(goParsed.errors[0], /status=429/);
+  assert.match(goParsed.errors[0], /FreeLimitGoActiveError/);
+  assert.match(goParsed.errors[0], /OpenCode Go is active/);
+  assert.equal(goParsed.retryAfterMs, 4331000);
+  assert.equal(goParsed.error, goParsed.errors[0]);
+
+  const freeLimitEvent = {
+    type: 'error',
+    timestamp: 1,
+    sessionID: 'ses_free',
+    error: {
+      type: 'provider.free-limit',
+      message:
+        'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.',
+      status: 429,
+      response: {
+        body: JSON.stringify({
+          type: 'error',
+          error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached...' },
+        }),
+      },
+      retryAfterMs: 3936000,
+    },
+  };
+  const freeParsed = parseOpenCodeJsonOutput(ndjson([freeLimitEvent]));
+  assert.equal(freeParsed.errors.length, 1);
+  assert.match(freeParsed.errors[0], /provider\.free-limit/);
+  assert.match(freeParsed.errors[0], /status=429/);
+  assert.match(freeParsed.errors[0], /FreeUsageLimitError/);
+  assert.equal(freeParsed.retryAfterMs, 3936000);
+
+  const combined = parseOpenCodeJsonOutput(ndjson([freeLimitEvent, goActiveEvent]));
+  assert.equal(combined.retryAfterMs, 4331000);
+
+  const noRetry = parseOpenCodeJsonOutput(ndjson([errorEvent('429 Too Many Requests')]));
+  assert.equal(noRetry.retryAfterMs, null);
+});
+
 test('routeExplore strips reasoning from the summary but keeps full raw output in log_path', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir);
@@ -599,6 +662,22 @@ test('classifyError categorizes fallback-worthy failures and leaves others alone
   assert.ok(unknown.reason.length > 0);
 });
 
+test('classifyError treats OpenCode Go active and free-limit errors as rate_limit_or_quota', () => {
+  const samples = [
+    'OpenCode Go is active. Switch to an OpenCode Go model to keep going.',
+    'provider.go-active',
+    'provider.free-limit',
+    'FreeLimitGoActiveError',
+    'FreeUsageLimitError',
+  ];
+  for (const sample of samples) {
+    const r = classifyError(1, sample, '', '');
+    assert.equal(r.shouldFallback, true, `input: ${sample}`);
+    assert.equal(r.category, 'rate_limit_or_quota', `input: ${sample}`);
+    assert.ok(r.reason.length > 0);
+  }
+});
+
 test('detectHotServer picks custom-server, then background-service, then standalone', async () => {
   const cfg = { opencode_server_url: 'http://127.0.0.1:4096' };
   const noopExec = async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 1 });
@@ -656,6 +735,126 @@ test('routeExplore falls back to fallback_chain on 429', async () => {
   assert.equal(res.model_used, 'opencode/deepseek-v4.1-flash-free#high');
   assert.ok(res.fallback_reasons.some((r) => r.includes('rate_limit_or_quota')));
   assert.equal(fakeSpawn.calls.length, 2);
+});
+
+test('routeExplore free-tier limit arms global cooldown, skips free tiers, and recovers after expiry', async () => {
+  const dir = makeTmpDir();
+  const exploreChain = [
+    {
+      name: 'explore_single_1_hy4_free',
+      model: 'opencode/hy4-flash-free',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: true,
+    },
+    {
+      name: 'explore_single_2_ds_free',
+      model: 'opencode/deepseek-v4.1-flash-free',
+      variant: 'low',
+      reasoning_effort: 'low',
+      timeout_sec: 300,
+      max_context_hint: 200000,
+      free: true,
+    },
+    {
+      name: 'explore_single_3_hy4_paid',
+      model: 'opencode-go/hy4-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: false,
+    },
+  ];
+  const { configPath } = writeConfig(dir, {
+    explore: {
+      model: 'opencode/hy4-flash-free',
+      variant: 'high',
+      single_chain: exploreChain,
+    },
+  });
+  const rawGoActive = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_go',
+      error: {
+        type: 'provider.go-active',
+        message: 'OpenCode Go is active. Switch to an OpenCode Go model to keep going.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'FreeLimitGoActiveError',
+              message:
+                'Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model to keep going...',
+            },
+          }),
+        },
+        retryAfterMs: 4331000,
+      },
+    },
+  ]);
+  const rawFreeOk = ndjson([textEvent('FREE_OK'), stepFinishEvent()]);
+  const rawPaidOk = ndjson([textEvent('PAID_OK'), stepFinishEvent()]);
+  const calls = [];
+  let freeLimited = true;
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    calls.push(spec);
+    if (spec.startsWith('opencode/')) {
+      if (freeLimited) return { stdout: rawGoActive, exitCode: 1 };
+      return { stdout: rawFreeOk, exitCode: 0 };
+    }
+    return { stdout: rawPaidOk, exitCode: 0 };
+  });
+  let clock = 1767225600000;
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+    now: () => clock,
+  });
+
+  const first = await router.routeExplore({ workspace_dir: dir, question: 'first' });
+  assert.equal(first.status, 'ok');
+  assert.equal(first.model_used, 'opencode-go/hy4-flash#high');
+  assert.equal(first.fallback_level, 2);
+  assert.match(first.summary, /PAID_OK/);
+  assert.deepEqual(calls, ['opencode/hy4-flash-free#high', 'opencode-go/hy4-flash#high']);
+  assert.ok(
+    first.fallback_reasons.some(
+      (r) => r.includes('explore_single_2_ds_free') && /cooldown/i.test(r),
+    ),
+    `reasons: ${JSON.stringify(first.fallback_reasons)}`,
+  );
+  const cooldownPath = path.join(dir, 'logs', '.free-tier-cooldown.json');
+  assert.ok(fs.existsSync(cooldownPath));
+  const cooldownData = JSON.parse(fs.readFileSync(cooldownPath, 'utf8'));
+  assert.equal(cooldownData.until, clock + 4331000);
+
+  calls.length = 0;
+  const second = await router.routeExplore({ workspace_dir: dir, question: 'second' });
+  assert.equal(second.status, 'ok');
+  assert.equal(second.model_used, 'opencode-go/hy4-flash#high');
+  assert.equal(second.fallback_level, 2);
+  assert.deepEqual(calls, ['opencode-go/hy4-flash#high']);
+  assert.ok(calls.every((s) => !s.startsWith('opencode/')));
+  assert.ok(second.fallback_reasons.filter((r) => /cooldown/i.test(r)).length >= 2);
+
+  clock = cooldownData.until + 1000;
+  freeLimited = false;
+  calls.length = 0;
+  const third = await router.routeExplore({ workspace_dir: dir, question: 'third' });
+  assert.equal(third.status, 'ok');
+  assert.equal(third.model_used, 'opencode/hy4-flash-free#high');
+  assert.equal(third.fallback_level, 0);
+  assert.match(third.summary, /FREE_OK/);
+  assert.deepEqual(calls, ['opencode/hy4-flash-free#high']);
 });
 
 test('variant_unavailable retries the same model once without #variant before falling back', async () => {

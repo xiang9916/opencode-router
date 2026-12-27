@@ -637,36 +637,105 @@ export function stripThinkingTags(input) {
     .replace(/<(think|thinking|reasoning)>[\s\S]*$/i, '');
 }
 
+function parseErrorResponseBody(response) {
+  if (!response || typeof response.body !== 'string') return null;
+  const body = response.body.trim();
+  if (!body) return null;
+  let type = '';
+  let message = '';
+  let summary = '';
+  try {
+    const parsed = JSON.parse(body);
+    const inner =
+      parsed && typeof parsed === 'object'
+        ? parsed.error && typeof parsed.error === 'object'
+          ? parsed.error
+          : parsed
+        : null;
+    if (inner && typeof inner === 'object') {
+      if (typeof inner.type === 'string' && inner.type.trim()) type = inner.type.trim();
+      if (typeof inner.message === 'string' && inner.message.trim()) {
+        message = inner.message.trim();
+      } else if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+        message = parsed.message.trim();
+      }
+    }
+    summary = [type, message].filter(Boolean).join(': ');
+    if (!summary) summary = body.replace(/\s+/g, ' ').trim().slice(0, 180);
+  } catch {
+    summary = body.replace(/\s+/g, ' ').trim().slice(0, 180);
+  }
+  if (summary.length > 220) summary = `${summary.slice(0, 217)}...`;
+  if (!summary) return null;
+  return { type, message, summary };
+}
+
+function enrichErrorMessage(err, base) {
+  if (!err || typeof err !== 'object') return base;
+  const type = typeof err.type === 'string' && err.type.trim() ? err.type.trim() : '';
+  const rawStatus = err.status ?? err.statusCode;
+  let statusValue = null;
+  if (typeof rawStatus === 'number' && Number.isFinite(rawStatus)) {
+    statusValue = rawStatus;
+  } else if (typeof rawStatus === 'string' && /^\d+$/.test(rawStatus.trim())) {
+    statusValue = Number(rawStatus.trim());
+  }
+  let code = '';
+  if (typeof err.code === 'string' && err.code.trim()) code = err.code.trim();
+  else if (typeof err.code === 'number' && Number.isFinite(err.code)) code = String(err.code);
+  const bodyInfo = parseErrorResponseBody(err.response);
+  if (!type && statusValue === null && !code && !bodyInfo) return base;
+
+  const tags = [];
+  if (type) tags.push(type);
+  if (statusValue !== null) tags.push(`status=${statusValue}`);
+  if (code && code !== type) tags.push(`code=${code}`);
+  const parts = [];
+  if (tags.length > 0) parts.push(`[${tags.join(' ')}]`);
+  const baseStr = typeof base === 'string' ? base.trim() : '';
+  if (baseStr) parts.push(baseStr);
+  if (bodyInfo) {
+    const alreadyInBase =
+      (!bodyInfo.type || baseStr.includes(bodyInfo.type)) &&
+      (!bodyInfo.message || baseStr.includes(bodyInfo.message));
+    if (!alreadyInBase) parts.push(`body: ${bodyInfo.summary}`);
+  }
+  return parts.join(' ').trim() || base;
+}
+
 function extractErrorMessage(err) {
   if (err === null || err === undefined) return '';
   if (typeof err === 'string') return err.trim();
   if (typeof err === 'number' || typeof err === 'boolean') return String(err);
-  if (err instanceof Error) return err.message || String(err);
+  if (err instanceof Error) return enrichErrorMessage(err, err.message || String(err));
   if (typeof err === 'object') {
     if (typeof err.message === 'string' && err.message.trim()) {
       const name = typeof err.name === 'string' ? err.name.trim() : '';
-      if (name && !err.message.includes(name)) return `${name}: ${err.message.trim()}`;
-      return err.message.trim();
+      const base =
+        name && !err.message.includes(name) ? `${name}: ${err.message.trim()}` : err.message.trim();
+      return enrichErrorMessage(err, base);
     }
-    if (typeof err.data === 'string' && err.data.trim()) return err.data.trim();
+    if (typeof err.data === 'string' && err.data.trim()) return enrichErrorMessage(err, err.data.trim());
     if (err.data && typeof err.data === 'object') {
       const nested = extractErrorMessage(err.data);
-      if (nested) return nested;
+      if (nested) return enrichErrorMessage(err, nested);
     }
-    if (typeof err.error === 'string' && err.error.trim()) return err.error.trim();
+    if (typeof err.error === 'string' && err.error.trim()) return enrichErrorMessage(err, err.error.trim());
     if (err.error && typeof err.error === 'object') {
       const nested = extractErrorMessage(err.error);
-      if (nested) return nested;
+      if (nested) return enrichErrorMessage(err, nested);
     }
-    if (typeof err.detail === 'string' && err.detail.trim()) return err.detail.trim();
-    if (typeof err.reason === 'string' && err.reason.trim()) return err.reason.trim();
-    if (typeof err.text === 'string' && err.text.trim()) return err.text.trim();
-    if (typeof err.name === 'string' && err.name.trim()) return err.name.trim();
+    if (typeof err.detail === 'string' && err.detail.trim()) return enrichErrorMessage(err, err.detail.trim());
+    if (typeof err.reason === 'string' && err.reason.trim()) return enrichErrorMessage(err, err.reason.trim());
+    if (typeof err.text === 'string' && err.text.trim()) return enrichErrorMessage(err, err.text.trim());
+    if (typeof err.name === 'string' && err.name.trim()) return enrichErrorMessage(err, err.name.trim());
+    let fallback;
     try {
-      return JSON.stringify(err);
+      fallback = JSON.stringify(err);
     } catch {
-      return String(err);
+      fallback = String(err);
     }
+    return enrichErrorMessage(err, fallback);
   }
   return String(err);
 }
@@ -734,6 +803,7 @@ export function parseOpenCodeJsonOutput(rawStdout) {
       errors: [],
       error: null,
       errorText: '',
+      retryAfterMs: null,
       steps: 0,
       reasoningCharsStripped: 0,
     };
@@ -745,6 +815,7 @@ export function parseOpenCodeJsonOutput(rawStdout) {
   let cost = 0;
   let steps = 0;
   let reasoningChars = 0;
+  let retryAfterMs = null;
 
   for (const ev of events) {
     const part = ev.part && typeof ev.part === 'object' ? ev.part : null;
@@ -773,6 +844,14 @@ export function parseOpenCodeJsonOutput(rawStdout) {
       const rawErr = ev.error ?? ev.message ?? (part?.type === 'text' ? part.text : null) ?? part ?? ev;
       const msg = extractErrorMessage(rawErr) || 'Unknown OpenCode error';
       errors.push(msg);
+      const rawRetry =
+        ev.error && typeof ev.error === 'object' ? ev.error.retryAfterMs : undefined;
+      const retryCandidate = rawRetry ?? ev.retryAfterMs;
+      const retryNum = Number(retryCandidate);
+      if (Number.isFinite(retryNum) && retryNum > 0) {
+        const retryInt = Math.floor(retryNum);
+        if (retryAfterMs === null || retryInt > retryAfterMs) retryAfterMs = retryInt;
+      }
       continue;
     }
 
@@ -855,6 +934,7 @@ export function parseOpenCodeJsonOutput(rawStdout) {
     errors,
     error: errors.length > 0 ? errors.join('\n') : null,
     errorText: errors.join(' | '),
+    retryAfterMs,
     steps,
     reasoningCharsStripped: reasoningChars,
   };
@@ -873,7 +953,7 @@ const ERROR_RULES = [
   },
   {
     category: 'rate_limit_or_quota',
-    re: /\b429\b|rate[ _-]?limit|quota exceeded|quota exhausted|insufficient quota|usage limit|too many requests|insufficient credit|out of credits?|\bcredits?\b|limit exceeded/i,
+    re: /\b429\b|rate[ _-]?limit|quota exceeded|quota exhausted|insufficient quota|usage limit|too many requests|insufficient credit|out of credits?|\bcredits?\b|limit exceeded|provider\.go-active|provider\.free-limit|FreeLimitGoActiveError|FreeUsageLimitError|OpenCode Go is active|Switch to an OpenCode Go model/i,
   },
   {
     category: 'variant_unavailable',
@@ -884,6 +964,81 @@ const ERROR_RULES = [
     re: /\b50[234]\b|service unavailable|model not found|no[-_ ]route|offline|deprecated|unavailable|connection refused|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|fetch failed|socket hang up|network error|timed out/i,
   },
 ];
+
+export const FREE_TIER_COOLDOWN_FILENAME = '.free-tier-cooldown.json';
+export const DEFAULT_FREE_TIER_COOLDOWN_MS = 30 * 60 * 1000;
+export const MIN_FREE_TIER_COOLDOWN_MS = 60_000;
+export const MAX_FREE_TIER_COOLDOWN_MS = 6 * 3600_000;
+
+export function isFreeTier(tier) {
+  if (!tier || typeof tier !== 'object') return false;
+  if (tier.free === true) return true;
+  return /^opencode\/.*-free(?:#|$)/i.test(String(tier.model || ''));
+}
+
+export function isFreeTierLimitError(text) {
+  return /provider\.go-active|provider\.free-limit|FreeLimitGoActiveError|FreeUsageLimitError|OpenCode Go is active|Switch to an OpenCode Go model|free usage limit reached/i.test(
+    String(text || ''),
+  );
+}
+
+function freeTierCooldownDisabled() {
+  const v = process.env.OPENCODE_ROUTER_DISABLE_FREE_COOLDOWN;
+  return v === '1' || v === 'true';
+}
+
+function freeTierCooldownPath(logDir) {
+  if (typeof logDir !== 'string' || !logDir.trim()) return null;
+  return path.join(logDir, FREE_TIER_COOLDOWN_FILENAME);
+}
+
+export function readFreeTierCooldown(logDir) {
+  if (freeTierCooldownDisabled()) return null;
+  const filePath = freeTierCooldownPath(logDir);
+  if (!filePath) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const until = Number(parsed?.until);
+    if (!Number.isFinite(until) || until <= 0) return null;
+    return {
+      until,
+      reason: typeof parsed?.reason === 'string' ? parsed.reason : '',
+      duration_ms: Number(parsed?.duration_ms) || 0,
+      retry_after_ms: parsed?.retry_after_ms ?? null,
+      written_at: typeof parsed?.written_at === 'string' ? parsed.written_at : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeFreeTierCooldown(logDir, { now, retryAfterMs = null, reason = '' } = {}) {
+  if (freeTierCooldownDisabled()) return null;
+  const filePath = freeTierCooldownPath(logDir);
+  if (!filePath) return null;
+  const retryNum = Number(retryAfterMs);
+  const hasRetry = Number.isFinite(retryNum) && retryNum > 0;
+  const durationMs = hasRetry
+    ? Math.min(MAX_FREE_TIER_COOLDOWN_MS, Math.max(MIN_FREE_TIER_COOLDOWN_MS, Math.floor(retryNum)))
+    : DEFAULT_FREE_TIER_COOLDOWN_MS;
+  const nowNum = Number(now);
+  const nowMs = Number.isFinite(nowNum) ? nowNum : Date.now();
+  const payload = {
+    until: nowMs + durationMs,
+    reason: typeof reason === 'string' ? reason.slice(0, 240) : '',
+    duration_ms: durationMs,
+    retry_after_ms: hasRetry ? Math.floor(retryNum) : null,
+    written_at: new Date(nowMs).toISOString(),
+  };
+  try {
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 function buildReason(category, match, haystack, errText, stderr, stdout, exitCode) {
   let snippet = '';
@@ -2238,6 +2393,8 @@ export function createRouter(deps = {}) {
     mode,
     workspaceDir,
     server,
+    cfg = null,
+    logDir = null,
     taskId = null,
     sessionId = null,
     progressCheckOnTimeout = false,
@@ -2246,12 +2403,48 @@ export function createRouter(deps = {}) {
     const attempts = [];
     const fallbackReasons = [];
     const estimatedTokens = estimatePromptTokens(prompt);
+    const cooldownLogDir = cfg?.log_dir || logDir || null;
     let lastFailure = null;
 
     for (let level = 0; level < tiers.length; level++) {
       const tier = tiers[level];
       const label = tier.name || `level_${level}`;
       const tierId = resolveTierNodeId(mode, level);
+
+      // Free-tier global cooldown: skip free tiers when the workspace recently hit
+      // a free-usage limit and a non-free fallback tier is still available.
+      const cooldown = readFreeTierCooldown(cooldownLogDir);
+      if (
+        isFreeTier(tier) &&
+        cooldown &&
+        nowFn() < cooldown.until &&
+        tiers.slice(level + 1).some((t) => !isFreeTier(t))
+      ) {
+        const cooldownReason = `free tier cooldown active until ${new Date(cooldown.until).toISOString()}${cooldown.reason ? ` (${cooldown.reason})` : ''}`;
+        const spec = formatModelSpec(tier.model, tier.variant);
+        fallbackReasons.push(`skipped ${label}: ${cooldownReason}`);
+        attempts.push({
+          level,
+          name: label,
+          model: spec,
+          skipped: true,
+          reason: cooldownReason,
+        });
+        if (taskId) {
+          stateStore.markAttemptEnd(taskId, {
+            tier_id: tierId,
+            level,
+            name: label,
+            phase: mode,
+            model: spec,
+            ok: false,
+            skipped: true,
+            reason: cooldownReason,
+            fallback_reasons: fallbackReasons,
+          });
+        }
+        continue;
+      }
 
       // Context-budget pre-check for fallback entries (never for the primary tier).
       if (level > 0 && tier.max_context_hint && estimatedTokens > Number(tier.max_context_hint) * 0.9) {
@@ -2363,6 +2556,19 @@ export function createRouter(deps = {}) {
             fallbackReasons,
             estimatedTokens,
           };
+        }
+
+        if (
+          isFreeTier(tier) &&
+          isFreeTierLimitError(
+            [parsedError, parsed.errorText || '', safeStderr, safeStdout].join('\n'),
+          )
+        ) {
+          writeFreeTierCooldown(cooldownLogDir, {
+            now: nowFn(),
+            retryAfterMs: parsed.retryAfterMs,
+            reason: parsedError || `free tier limit error on ${spec}`,
+          });
         }
 
         lastFailure = {
@@ -2548,6 +2754,7 @@ export function createRouter(deps = {}) {
       mode: 'explore',
       workspaceDir,
       server,
+      cfg,
       taskId: task.id,
     });
     const durationMs = Math.max(0, nowFn() - startedAt);
@@ -2712,6 +2919,7 @@ export function createRouter(deps = {}) {
         mode: 'implement',
         workspaceDir,
         server,
+        cfg,
         taskId: task.id,
         sessionId,
         progressCheckOnTimeout: true,
@@ -3040,6 +3248,7 @@ export function createRouter(deps = {}) {
       mode: 'explore',
       workspaceDir,
       server,
+      cfg,
       taskId: task.id,
     });
 
@@ -3080,6 +3289,7 @@ export function createRouter(deps = {}) {
         mode: 'implement',
         workspaceDir,
         server,
+        cfg,
         taskId: task.id,
       });
       combinedAttempts.push(...coderSeq.attempts);
@@ -3309,6 +3519,7 @@ export function createRouter(deps = {}) {
         mode: 'review_scout',
         workspaceDir,
         server,
+        cfg,
         taskId: task.id,
       });
       scoutAttempts.push(...scoutSeq.attempts);
@@ -3346,6 +3557,7 @@ export function createRouter(deps = {}) {
       mode: 'review',
       workspaceDir,
       server,
+      cfg,
       taskId: task.id,
     });
 
@@ -3677,6 +3889,7 @@ export function createRouter(deps = {}) {
           mode: runMode,
           workspaceDir: execDir,
           server,
+          cfg,
           taskId: shardTask.id,
           progressCheckOnTimeout: enableCoderProgressCheck,
           progressCheckTimeoutSec,
