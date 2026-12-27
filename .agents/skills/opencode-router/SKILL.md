@@ -83,7 +83,6 @@ opencode-router implement \
 
 - 只审查最终 `git status`、`git diff --stat`、关键 diff hunk 和验证输出，不整文件重读。
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
-- 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`log_path` 与验证证据。
 - NEVER let a subagent run `git commit` or `git push`; NEVER print or leak `OPENCODE_API_KEY` or any other secret.
 
 ## 辅助与进阶命令（v1.3 Swarm 并行分片 + L3 Critic 对抗评审）

@@ -49,7 +49,6 @@ L0 基于摸底摘要产出可验收的 Spec，必须包含：
 
 - 只审查最终 `git diff --stat`、关键 diff hunk、评审结论与验证输出，不整文件重读。
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
-- 交付时汇报 `model_used`、`fallback_level`、`modified_files`、`verdict`（如有）、`log_path` 与验证证据。
 
 ## 辅助工具与本地可视化看板
 
