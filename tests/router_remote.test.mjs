@@ -38,6 +38,10 @@ function createFakeRouter(handlers = {}) {
     explore: [],
     implement: [],
     verify: [],
+    wait: [],
+    cancel: [],
+    task: [],
+    recentTasks: [],
     status: 0,
   };
   const router = {
@@ -55,6 +59,26 @@ function createFakeRouter(handlers = {}) {
       calls.verify.push(input);
       if (handlers.routeVerify) return handlers.routeVerify(input);
       return { status: 'ok', tool: 'route_verify', input };
+    },
+    async routeWait(input) {
+      calls.wait.push(input);
+      if (handlers.routeWait) return handlers.routeWait(input);
+      return { status: 'running', task_id: input.task_id };
+    },
+    async routeCancel(input) {
+      calls.cancel.push(input);
+      if (handlers.routeCancel) return handlers.routeCancel(input);
+      return { status: 'cancelled', task_id: input.task_id };
+    },
+    async routerTask(input) {
+      calls.task.push(input);
+      if (handlers.routerTask) return handlers.routerTask(input);
+      return { task_id: input.task_id, status: 'ok' };
+    },
+    async routerRecentTasks(input) {
+      calls.recentTasks.push(input);
+      if (handlers.routerRecentTasks) return handlers.routerRecentTasks(input);
+      return [{ task_id: 'recent-1' }];
     },
     async routerStatus() {
       calls.status += 1;
@@ -953,3 +977,180 @@ test('router_cli parses implement --session-id/--timeout-sec without --spec and 
 });
 
 
+
+test('router_cli parses and dispatches wait, cancel, task, and recent-tasks with aliases and options', async () => {
+  const waitParsed = parseCliArgs(['wait', '--task-id', 'impl-1', '--wait-sec', '2.5']);
+  assert.equal(waitParsed.command, 'wait');
+  assert.equal(waitParsed.tool, 'route_wait');
+  assert.deepEqual(waitParsed.input, { task_id: 'impl-1', wait_sec: 2.5 });
+
+  const cancelParsed = parseCliArgs(['route_cancel', 'impl-1']);
+  assert.equal(cancelParsed.command, 'cancel');
+  assert.equal(cancelParsed.tool, 'route_cancel');
+  assert.equal(cancelParsed.input.task_id, 'impl-1');
+
+  const taskParsed = parseCliArgs(['router_task', '--task-id', 'exp-2']);
+  assert.equal(taskParsed.command, 'task');
+  assert.equal(taskParsed.tool, 'router_task');
+  assert.equal(taskParsed.input.task_id, 'exp-2');
+
+  for (const alias of ['recent-tasks', 'recent_tasks', 'router_recent_tasks']) {
+    const recentParsed = parseCliArgs([alias, '--limit', '5', '--status', 'ok', '--tool', 'route_explore']);
+    assert.equal(recentParsed.command, 'recent-tasks');
+    assert.equal(recentParsed.tool, 'router_recent_tasks');
+    assert.deepEqual(recentParsed.input, { limit: 5, status: 'ok', tool: 'route_explore' });
+  }
+
+  const { router, calls } = createFakeRouter({
+    routeWait: (input) => ({ status: 'ok', task_id: input.task_id, summary: 'done' }),
+    routeCancel: (input) => ({ status: 'cancelled', task_id: input.task_id }),
+    routerTask: (input) => ({ task_id: input.task_id, status: 'ok', session_id: 'ses_1' }),
+    routerRecentTasks: () => [{ task_id: 't1', status: 'ok' }, { task_id: 't2', status: 'ok' }],
+  });
+
+  const out1 = [];
+  const code1 = await runCli(['wait', '--task-id', 'impl-1', '--wait-sec', '1', '--compact'], { router, stdout: out1 });
+  assert.equal(code1, 0);
+  assert.equal(calls.wait.length, 1);
+  assert.deepEqual(calls.wait[0], { task_id: 'impl-1', wait_sec: 1 });
+  assert.equal(JSON.parse(out1.join('')).status, 'ok');
+
+  const out2 = [];
+  const code2 = await runCli(['cancel', '--task-id', 'impl-1', '--compact'], { router, stdout: out2 });
+  assert.equal(code2, 0);
+  assert.equal(calls.cancel.length, 1);
+  assert.deepEqual(calls.cancel[0], { task_id: 'impl-1' });
+  assert.equal(JSON.parse(out2.join('')).status, 'cancelled');
+
+  const out3 = [];
+  const code3 = await runCli(['task', 'exp-2', '--compact'], { router, stdout: out3 });
+  assert.equal(code3, 0);
+  assert.equal(calls.task.length, 1);
+  assert.deepEqual(calls.task[0], { task_id: 'exp-2' });
+  assert.equal(JSON.parse(out3.join('')).session_id, 'ses_1');
+
+  const out4 = [];
+  const code4 = await runCli(['recent-tasks', '--limit', '2', '--compact'], { router, stdout: out4 });
+  assert.equal(code4, 0);
+  assert.equal(calls.recentTasks.length, 1);
+  assert.deepEqual(calls.recentTasks[0], { limit: 2 });
+  assert.equal(JSON.parse(out4.join('')).length, 2);
+
+  const missing = await runCli(['wait'], captureDeps().deps);
+  assert.equal(missing, 2);
+});
+
+test('standalone CLI rejects --async with exit code 2 while injected router allows it', async () => {
+  const { deps, stdoutText, stderrText } = captureDeps({
+    createRouter: () => {
+      throw new Error('standalone --async must be rejected before creating a router');
+    },
+  });
+  const code = await runCli(
+    ['explore', '--question', 'async standalone', '--async', '--compact'],
+    deps,
+  );
+  assert.equal(code, 2);
+  assert.equal(stdoutText(), '');
+  assert.match(stderrText(), /long-lived MCP server/i);
+  assert.match(stderrText(), /background/i);
+  assert.match(stderrText(), /opencode-router task/);
+  assert.match(stderrText(), /recent-tasks/);
+
+  const proc = spawnSync(
+    process.execPath,
+    [CLI_PATH, 'explore', '--question', 'async standalone', '--async'],
+    { cwd: ROOT, encoding: 'utf8' },
+  );
+  assert.equal(proc.status, 2, `standalone CLI --async should exit 2, stderr: ${proc.stderr}`);
+  assert.match(proc.stderr, /long-lived MCP server/i);
+});
+
+test('router_cli parses --async, --prefer-paid, --profile coder_fast, --deadline-sec, and --idle-timeout-sec', async () => {
+  const implementParsed = parseCliArgs([
+    'implement',
+    '--spec', 'Fast async task',
+    '--workspace', '/ws',
+    '--allowed-file', 'src/a.mjs',
+    '--verify', 'npm test',
+    '--profile', 'coder_fast',
+    '--async',
+    '--prefer-paid',
+    '--deadline-sec', '30',
+    '--idle-timeout-sec', '5',
+    '--queue-timeout-sec', '2',
+  ]);
+  assert.equal(implementParsed.command, 'implement');
+  assert.equal(implementParsed.input.profile, 'coder_fast');
+  assert.equal(implementParsed.input.async, true);
+  assert.equal(implementParsed.input.prefer_paid, true);
+  assert.equal(implementParsed.input.deadline_sec, 30);
+  assert.equal(implementParsed.input.idle_timeout_sec, 5);
+  assert.equal(implementParsed.input.queue_timeout_sec, 2);
+
+  const exploreParsed = parseCliArgs([
+    'explore',
+    'Explore while async',
+    '--workspace', '/ws',
+    '--profile', 'coder_fast',
+    '--async',
+    '--prefer-paid',
+    '--deadline-sec', '12',
+    '--idle-timeout-sec', '3',
+  ]);
+  assert.equal(exploreParsed.command, 'explore');
+  assert.equal(exploreParsed.input.profile, 'coder_fast');
+  assert.equal(exploreParsed.input.async, true);
+  assert.equal(exploreParsed.input.prefer_paid, true);
+  assert.equal(exploreParsed.input.deadline_sec, 12);
+  assert.equal(exploreParsed.input.idle_timeout_sec, 3);
+
+  const swarmParsed = parseCliArgs([
+    'swarm',
+    '--mode', 'readonly',
+    '--shared-sop', 'Audit targets',
+    '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+    '--profile', 'coder_fast',
+    '--async',
+    '--prefer-paid',
+    '--deadline-sec', '20',
+    '--idle-timeout-sec', '4',
+    '--queue-timeout-sec', '1',
+  ]);
+  assert.equal(swarmParsed.command, 'swarm');
+  assert.equal(swarmParsed.input.profile, 'coder_fast');
+  assert.equal(swarmParsed.input.async, true);
+  assert.equal(swarmParsed.input.prefer_paid, true);
+  assert.equal(swarmParsed.input.deadline_sec, 20);
+  assert.equal(swarmParsed.input.idle_timeout_sec, 4);
+  assert.equal(swarmParsed.input.queue_timeout_sec, 1);
+
+  const { router, calls } = createFakeRouter({
+    routeImplement: (input) => ({ status: 'running', async: true, task_id: 'impl-async-1', input }),
+  });
+  const out = [];
+  const code = await runCli(
+    [
+      'implement',
+      '--spec', 'Run async fast',
+      '--workspace', '/ws',
+      '--profile', 'coder_fast',
+      '--async',
+      '--prefer-paid',
+      '--deadline-sec', '30',
+      '--idle-timeout-sec', '5',
+      '--queue-timeout-sec', '2',
+      '--compact',
+    ],
+    { router, stdout: out },
+  );
+  assert.equal(code, 0);
+  assert.equal(calls.implement.length, 1);
+  assert.equal(calls.implement[0].profile, 'coder_fast');
+  assert.equal(calls.implement[0].async, true);
+  assert.equal(calls.implement[0].prefer_paid, true);
+  assert.equal(calls.implement[0].deadline_sec, 30);
+  assert.equal(calls.implement[0].idle_timeout_sec, 5);
+  assert.equal(calls.implement[0].queue_timeout_sec, 2);
+  assert.equal(JSON.parse(out.join('')).task_id, 'impl-async-1');
+});

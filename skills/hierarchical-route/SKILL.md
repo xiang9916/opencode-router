@@ -5,7 +5,7 @@ description: 强制四档分层路由的 /hierarchical-route 标准作业流程�
 
 # /hierarchical-route — 强制四档分层路由 SOP（Local 插件版）
 
-L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并发数**动态选择免费优先或直走付费：L1 单并发优先 `opencode/hy4-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/hy4-flash#high`）；L2 单并发优先 `opencode/deepseek-v4.1-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/deepseek-v4.1-flash#high`）；Swarm 统一默认走付费 `opencode-go/deepseek-v4.1-flash#high`。
+L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并发数**动态选择免费优先或直走付费：L1 单并发优先 `opencode/hy4-flash-free#medium`（多并发 ≥ 2 直走 `opencode-go/hy4-flash#medium`）；L2 单并发优先 `opencode/deepseek-v4.1-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/deepseek-v4.1-flash#high`）；Swarm 统一默认走付费 `opencode-go/deepseek-v4.1-flash#high`。
 
 ## 强制委派策略（Hook 级硬约束）
 
@@ -13,8 +13,30 @@ L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并�
 
 - **强制 L1 探索**：禁止 L0 直接全文件读取（>120 行）或全局搜索工作区；所有扫仓与日志分析必须调用 `route_explore`。
 - **强制 L2 实现**：禁止 L0 直接修改工作区代码文件（不论改动行数）；所有代码修改必须先写 Spec，再调用 `route_implement`。
-- **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`route_explore` / `route_implement` / `route_swarm` / `route_review` / 委派型 `route_verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
+- **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`route_explore` / `route_implement` / `route_swarm` / `route_review` / 委派型 `route_verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
 - **仅纯概念问答 / 架构讨论 / Artifact 编写**留在 L0 直接完成。
+
+## 异步任务句柄与历史任务恢复（防 3 分钟 MCP 超时）
+
+- 长任务（多文件实现、Swarm、大范围探索/评审）传 `async: true`（CLI `--async`），立即返回 `status: "running"` 与 `task_id`，避免 MCP 客户端 ~3 分钟超时断开。
+- 用 `route_wait`（CLI `wait`，`task_id`、可选 `wait_sec`，默认 30s、上限 120s）等待完成或轮询进度；等待超时不会取消任务。
+- 用 `route_cancel`（CLI `cancel`，`task_id`）取消并在服务端回收 MCP 中止/取消信号与子进程组。
+- 断连或跨进程恢复：`router_task`（CLI `task`）按 `task_id` 查询状态/摘要/`session_id`/`log_path`/进度/修改文件；`router_recent_tasks`（CLI `recent-tasks`，支持 `limit` / `status` / `tool`）列出最近任务，从持久化状态找回结果。
+
+## L0 均衡路由策略（免费优先 + 动态付费）
+
+- 常规探索先走免费层；遇到免费额度限制（含 `FreeLimitGoActiveError`）会记录全局冷却（Go active 扩展冷却 2h），冷却期内自动跳过免费层。
+- L0 对**复杂、多文件或延迟敏感**任务动态传 `prefer_paid: true`（CLI `--prefer-paid`），跳过免费层直走付费高可靠链路。
+- 小型单文件编辑 / 轻量补丁在 `route_implement` 使用 `profile: "coder_fast"`（CLI `--profile coder_fast`）降低延迟；复杂改动使用 `coder`。
+
+## 可靠性与进度默认值
+
+- **同步预算**：单次同步调用默认 150s deadline（`sync_deadline_sec`），超时返回可恢复结果。
+- **空闲挂起超时**：60s 无输出空闲超时（`idle_timeout_sec`），避免子进程静默挂起。
+- **写锁排队快速失败**：写锁等待默认 15s（`write_queue_timeout_sec`），超时直接返回 `status: "busy"` 与 `busy_holders`。
+- **0-token 实时进度**：L2 超时进度默认从 NDJSON 事件流提取（`progress_check_mode: "ndjson"`），不额外消耗模型 token。
+- **常驻热服务**：自动复用/启动持久化 warm `opencode serve`（默认 `http://127.0.0.1:4099`），降低冷启动延迟。
+- **探索模型与大文件规则**：L1 explore 使用 `#medium` reasoning；>100KB 的大文件（日志、JSONL、JSON dump、DB、minified bundle）禁止分段顺序读取，必须用只读脚本/命令（`rg`、`head/tail`、`jq`、`python3 -c`、`node -e` 等）定向提取。
 
 ## 1. L1 摸底（强制）
 

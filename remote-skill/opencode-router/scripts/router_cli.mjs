@@ -11,16 +11,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './router_core.mjs';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 const USAGE = `Usage: opencode-router <command> [options]
 
 Commands:
-  explore | route_explore       Read-only exploration (--question, --workspace, --target-path, --target-paths, --max-chars, --profile)
-  implement | route_implement   Implementation task (--spec, --spec-file, --session-id, --timeout-sec, --workspace, --allowed-file, --allowed-files, --verify, --verify-command, --profile, --review-after-verify)
+  explore | route_explore       Read-only exploration (--question, --workspace, --target-path, --target-paths, --max-chars, --profile, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec)
+  implement | route_implement   Implementation task (--spec, --spec-file, --session-id, --timeout-sec, --workspace, --allowed-file, --allowed-files, --verify, --verify-command, --profile, --review-after-verify, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec, --queue-timeout-sec)
   verify | route_verify         Verify a command or goal (--command, --goal, --command-or-goal, --workspace)
-  swarm | route_swarm           Parallel sharded fan-out/fan-in (--mode, --shared-sop, --sop-file, --tasks, --tasks-file, --profile, --max-concurrency, --isolate-worktree, --fail-fast, --workspace)
-  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --use-scout, --no-scout, --workspace)
+  swarm | route_swarm           Parallel sharded fan-out/fan-in (--mode, --shared-sop, --sop-file, --tasks, --tasks-file, --profile, --max-concurrency, --isolate-worktree, --fail-fast, --workspace, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec, --queue-timeout-sec)
+  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --use-scout, --no-scout, --workspace, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec)
+  wait | route_wait             Wait for an async task (--task-id, --wait-sec)
+  cancel | route_cancel         Cancel a running async task (--task-id)
+  task | router_task            Look up a task by id (--task-id)
+  recent-tasks | recent_tasks | router_recent_tasks  List recent tasks (--limit, --status, --tool)
   status | router_status        Show router status
 
 Global options:
@@ -43,6 +47,15 @@ const SUBCOMMAND_ALIASES = {
   route_swarm: 'swarm',
   review: 'review',
   route_review: 'review',
+  wait: 'wait',
+  route_wait: 'wait',
+  cancel: 'cancel',
+  route_cancel: 'cancel',
+  task: 'task',
+  router_task: 'task',
+  'recent-tasks': 'recent-tasks',
+  recent_tasks: 'recent-tasks',
+  router_recent_tasks: 'recent-tasks',
   status: 'status',
   router_status: 'status',
 };
@@ -53,6 +66,10 @@ const TOOL_BY_COMMAND = {
   verify: 'route_verify',
   swarm: 'route_swarm',
   review: 'route_review',
+  wait: 'route_wait',
+  cancel: 'route_cancel',
+  task: 'router_task',
+  'recent-tasks': 'router_recent_tasks',
   status: 'router_status',
 };
 
@@ -103,6 +120,16 @@ const KNOWN_FLAGS = new Set([
   '--strictness',
   '--use-scout',
   '--no-scout',
+  '--async',
+  '--prefer-paid',
+  '--deadline-sec',
+  '--idle-timeout-sec',
+  '--queue-timeout-sec',
+  '--task-id',
+  '--wait-sec',
+  '--limit',
+  '--status',
+  '--tool',
 ]);
 
 class CliArgumentError extends Error {
@@ -199,6 +226,10 @@ function validateRequired(command, input) {
     if (typeof input.content !== 'string' || !input.content.trim()) {
       throw new CliArgumentError('review requires a non-empty --content or --content-file');
     }
+  } else if (command === 'wait' || command === 'cancel' || command === 'task') {
+    if (typeof input.task_id !== 'string' || !input.task_id.trim()) {
+      throw new CliArgumentError(`${command} requires a non-empty --task-id (or positional task_id)`);
+    }
   }
 }
 
@@ -289,6 +320,46 @@ export function parseCliArgs(argv = []) {
       if (name === '--workspace' || name === '--workspace-dir') {
         cliInput.workspace_dir = takeValue();
         continue;
+      }
+
+      if (command === 'explore' || command === 'implement' || command === 'swarm' || command === 'review') {
+        if (name === '--async') {
+          noValue();
+          cliInput.async = true;
+          continue;
+        }
+        if (name === '--prefer-paid') {
+          noValue();
+          cliInput.prefer_paid = true;
+          continue;
+        }
+        if (name === '--deadline-sec') {
+          const raw = takeValue();
+          const num = Number(raw.trim());
+          if (!Number.isFinite(num) || num <= 0) {
+            throw new CliArgumentError(`--deadline-sec must be a positive number: ${raw}`);
+          }
+          cliInput.deadline_sec = num;
+          continue;
+        }
+        if (name === '--idle-timeout-sec') {
+          const raw = takeValue();
+          const num = Number(raw.trim());
+          if (!Number.isFinite(num) || num < 0) {
+            throw new CliArgumentError(`--idle-timeout-sec must be a non-negative number: ${raw}`);
+          }
+          cliInput.idle_timeout_sec = num;
+          continue;
+        }
+        if ((command === 'implement' || command === 'swarm') && name === '--queue-timeout-sec') {
+          const raw = takeValue();
+          const num = Number(raw.trim());
+          if (!Number.isFinite(num) || num <= 0) {
+            throw new CliArgumentError(`--queue-timeout-sec must be a positive number: ${raw}`);
+          }
+          cliInput.queue_timeout_sec = num;
+          continue;
+        }
       }
 
       if (command === 'explore') {
@@ -457,6 +528,43 @@ export function parseCliArgs(argv = []) {
           cliInput.use_scout = false;
           continue;
         }
+      } else if (command === 'wait') {
+        if (name === '--task-id') {
+          cliInput.task_id = takeValue();
+          continue;
+        }
+        if (name === '--wait-sec') {
+          const raw = takeValue();
+          const num = Number(raw.trim());
+          if (!Number.isFinite(num) || num < 0) {
+            throw new CliArgumentError(`--wait-sec must be a non-negative number: ${raw}`);
+          }
+          cliInput.wait_sec = num;
+          continue;
+        }
+      } else if (command === 'cancel' || command === 'task') {
+        if (name === '--task-id') {
+          cliInput.task_id = takeValue();
+          continue;
+        }
+      } else if (command === 'recent-tasks') {
+        if (name === '--limit') {
+          const raw = takeValue();
+          const s = raw.trim();
+          if (!/^[+-]?\d+$/.test(s) || !Number.isSafeInteger(Number(s)) || Number(s) <= 0) {
+            throw new CliArgumentError(`--limit must be a positive integer: ${raw}`);
+          }
+          cliInput.limit = Number(s);
+          continue;
+        }
+        if (name === '--status') {
+          cliInput.status = takeValue();
+          continue;
+        }
+        if (name === '--tool') {
+          cliInput.tool = takeValue();
+          continue;
+        }
       }
 
       throw new CliArgumentError(`Unknown option for ${command}: ${name}`);
@@ -523,6 +631,20 @@ export function parseCliArgs(argv = []) {
         );
       }
       cliInput[field] = positionals[0];
+    }
+  } else if (command === 'wait' || command === 'cancel' || command === 'task') {
+    if (positionals.length > 0) {
+      if (Object.prototype.hasOwnProperty.call(cliInput, 'task_id')) {
+        throw new CliArgumentError(
+          `Unexpected positional argument: ${positionals[0]} (already provided via --task-id)`,
+        );
+      }
+      if (positionals.length > 1) {
+        throw new CliArgumentError(
+          `Unexpected extra positional arguments: ${positionals.slice(1).join(' ')}`,
+        );
+      }
+      cliInput.task_id = positionals[0];
     }
   } else if (positionals.length > 0) {
     throw new CliArgumentError(`Unexpected positional argument for ${command}: ${positionals[0]}`);
@@ -621,9 +743,16 @@ export async function runCli(argv = [], deps = {}) {
 
     validateRequired(parsed.command, input);
 
+    const hasInjectedRouter = Boolean(d.router && typeof d.router === 'object');
+    if (input.async === true && !hasInjectedRouter) {
+      throw new CliArgumentError(
+        "--async requires the long-lived MCP server; standalone CLI is one-shot. Run the command in the background in your shell and use 'opencode-router task <id>' or 'recent-tasks' to inspect persisted results.",
+      );
+    }
+
     const createRouterFn = typeof d.createRouter === 'function' ? d.createRouter : createRouter;
     let router;
-    if (d.router && typeof d.router === 'object') {
+    if (hasInjectedRouter) {
       router = d.router;
     } else {
       const routerOptions = {};
@@ -647,6 +776,18 @@ export async function runCli(argv = [], deps = {}) {
         break;
       case 'review':
         result = await router.routeReview(input);
+        break;
+      case 'wait':
+        result = await router.routeWait(input);
+        break;
+      case 'cancel':
+        result = await router.routeCancel(input);
+        break;
+      case 'task':
+        result = await router.routerTask(input);
+        break;
+      case 'recent-tasks':
+        result = await router.routerRecentTasks(input);
         break;
       case 'status':
         result = await router.routerStatus();

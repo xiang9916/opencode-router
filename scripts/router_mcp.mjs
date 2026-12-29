@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { createRouter } from './router_core.mjs';
 import { createDashboardServer, DASHBOARD_RESOURCE_URI } from './router_dashboard.mjs';
 
-const SERVER_INFO = { name: 'opencode-router', version: '1.3.0' };
+const SERVER_INFO = { name: 'opencode-router', version: '1.4.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const MCP_UI_EXTENSION = 'io.modelcontextprotocol/ui';
@@ -84,6 +84,24 @@ const TOOLS = [
           enum: ['worker_light', 'explore', 'coder'],
           description: '可选：临时覆盖默认模型档位（省略时使用 explore 默认档位）',
         },
+        async: {
+          type: 'boolean',
+          description: '可选：异步后台执行并立即返回 task_id（默认 false）',
+        },
+        prefer_paid: {
+          type: 'boolean',
+          description: '可选：优先使用付费高可靠模型链路（默认 false）',
+        },
+        deadline_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：本次任务总截止时间（秒）',
+        },
+        idle_timeout_sec: {
+          type: 'number',
+          minimum: 0,
+          description: '可选：无输出空闲超时（秒）',
+        },
       },
       required: ['question'],
       additionalProperties: false,
@@ -124,12 +142,35 @@ const TOOLS = [
         },
         profile: {
           type: 'string',
-          enum: ['worker_light', 'explore', 'coder'],
-          description: '可选：临时覆盖默认模型档位（省略时使用 coder 默认档位）',
+          enum: ['worker_light', 'explore', 'coder', 'coder_fast'],
+          description: '可选：临时覆盖默认模型档位（省略时使用 coder 默认档位；coder_fast 为更快档位）',
         },
         review_after_verify: {
           type: 'boolean',
           description: '可选：当 verify_command 通过后自动触发一次 L3 Critic diff_review 并附带评审结果（默认 false）',
+        },
+        async: {
+          type: 'boolean',
+          description: '可选：异步后台执行并立即返回 task_id（默认 false）',
+        },
+        prefer_paid: {
+          type: 'boolean',
+          description: '可选：优先使用付费高可靠模型链路（默认 false）',
+        },
+        deadline_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：本次任务总截止时间（秒）',
+        },
+        idle_timeout_sec: {
+          type: 'number',
+          minimum: 0,
+          description: '可选：无输出空闲超时（秒）',
+        },
+        queue_timeout_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：等待并发/队列槽位的最大时间（秒）',
         },
       },
       additionalProperties: false,
@@ -194,8 +235,8 @@ const TOOLS = [
         },
         profile: {
           type: 'string',
-          enum: ['worker_light', 'explore', 'coder'],
-          description: '可选：模型档位（默认 swarm.default_profile，即 coder；legacy worker_light 映射到 coder）',
+          enum: ['worker_light', 'explore', 'coder', 'coder_fast'],
+          description: '可选：模型档位（默认 swarm.default_profile，即 coder；legacy worker_light 映射到 coder；coder_fast 为更快档位）',
         },
         max_concurrency: {
           type: 'integer',
@@ -213,6 +254,29 @@ const TOOLS = [
         fail_fast: {
           type: 'boolean',
           description: '可选：任意分片失败时是否跳过未开始的分片（默认 false）',
+        },
+        async: {
+          type: 'boolean',
+          description: '可选：异步后台执行并立即返回 task_id（默认 false）',
+        },
+        prefer_paid: {
+          type: 'boolean',
+          description: '可选：优先使用付费高可靠模型链路（默认 false）',
+        },
+        deadline_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：本次任务总截止时间（秒）',
+        },
+        idle_timeout_sec: {
+          type: 'number',
+          minimum: 0,
+          description: '可选：无输出空闲超时（秒）',
+        },
+        queue_timeout_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：等待并发/队列槽位的最大时间（秒）',
         },
       },
       required: ['mode', 'shared_sop', 'tasks'],
@@ -262,8 +326,102 @@ const TOOLS = [
           type: 'boolean',
           description: '可选：强制开启（true）或跳过（false）L4 Muse Ember 预审取证；省略时按 Diff/文件规模自动触发',
         },
+        async: {
+          type: 'boolean',
+          description: '可选：异步后台执行并立即返回 task_id（默认 false）',
+        },
+        prefer_paid: {
+          type: 'boolean',
+          description: '可选：优先使用付费高可靠模型链路（默认 false）',
+        },
+        deadline_sec: {
+          type: 'number',
+          minimum: 1,
+          description: '可选：本次任务总截止时间（秒）',
+        },
+        idle_timeout_sec: {
+          type: 'number',
+          minimum: 0,
+          description: '可选：无输出空闲超时（秒）',
+        },
       },
       required: ['mode', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'route_wait',
+    description:
+      '等待后台异步任务完成或返回当前进度（最多等待 wait_sec，默认 30 秒、上限 120 秒）。等待超时不会取消任务。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: '异步任务的 task_id',
+        },
+        wait_sec: {
+          type: 'number',
+          minimum: 0,
+          maximum: 120,
+          description: '可选：最长等待秒数（默认 30，上限 120）',
+        },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'route_cancel',
+    description: '取消正在运行的后台异步任务并终止其子进程组。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: '要取消的异步任务 task_id',
+        },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'router_task',
+    description:
+      '只读查询单个任务（按 task_id），返回状态、摘要、session_id、log_path、进度、修改文件等信息。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: '任务 task_id',
+        },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'router_recent_tasks',
+    description: '只读列出最近任务，可按状态和工具过滤。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: '可选：返回任务数量上限（默认 10）',
+        },
+        status: {
+          type: 'string',
+          description: '可选：按任务状态过滤',
+        },
+        tool: {
+          type: 'string',
+          description: '可选：按工具名称过滤',
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -389,18 +547,26 @@ function toolResult(id, result, isError = false, structuredContent = undefined) 
   };
 }
 
-async function dispatchTool(name, args) {
+async function dispatchTool(name, args, callOptions = {}) {
   switch (name) {
     case 'route_explore':
-      return { text: await router.routeExplore(args) };
+      return { text: await router.routeExplore(args, callOptions) };
     case 'route_implement':
-      return { text: await router.routeImplement(args) };
+      return { text: await router.routeImplement(args, callOptions) };
     case 'route_verify':
-      return { text: await router.routeVerify(args) };
+      return { text: await router.routeVerify(args, callOptions) };
     case 'route_swarm':
-      return { text: await router.routeSwarm(args) };
+      return { text: await router.routeSwarm(args, callOptions) };
     case 'route_review':
-      return { text: await router.routeReview(args) };
+      return { text: await router.routeReview(args, callOptions) };
+    case 'route_wait':
+      return { text: await router.routeWait(args, callOptions) };
+    case 'route_cancel':
+      return { text: await router.routeCancel(args) };
+    case 'router_task':
+      return { text: await router.routerTask(args) };
+    case 'router_recent_tasks':
+      return { text: await router.routerRecentTasks(args) };
     case 'router_status': {
       if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
       const status = await router.routerStatus(args);
@@ -462,6 +628,21 @@ async function dispatchTool(name, args) {
   }
 }
 
+const activeRequests = new Map();
+
+function activeRequestKey(id) {
+  if (typeof id === 'number') return `number:${id}`;
+  if (typeof id === 'string') return `string:${id}`;
+  if (id !== null && typeof id === 'object') {
+    try {
+      return `object:${JSON.stringify(id)}`;
+    } catch {
+      return `object:${String(id)}`;
+    }
+  }
+  return `${typeof id}:${String(id)}`;
+}
+
 async function handleMessage(msg) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return jsonRpcError(null, -32600, 'Invalid Request');
@@ -476,6 +657,21 @@ async function handleMessage(msg) {
   // Notifications (no id) never receive a response, e.g. notifications/initialized.
   if (!hasId) {
     debugLog('notification', msg.method);
+    if (msg.method === 'notifications/cancelled') {
+      const requestId = msg.params?.requestId;
+      if (requestId !== undefined && requestId !== null) {
+        const key = activeRequestKey(requestId);
+        const entry = activeRequests.get(key);
+        if (entry) {
+          try {
+            entry.controller.abort(new Error(msg.params?.reason || 'MCP request cancelled'));
+          } catch {
+            /* ignore */
+          }
+          activeRequests.delete(key);
+        }
+      }
+    }
     return null;
   }
 
@@ -557,15 +753,23 @@ async function handleMessage(msg) {
       if (typeof name !== 'string' || !name) {
         return toolResult(id, 'Invalid params: tools/call requires a string "name"', true);
       }
+      const controller = new AbortController();
+      const key = activeRequestKey(id);
+      activeRequests.set(key, { id, controller, tool: name });
+      const callOptions = { signal: controller.signal, enforceSyncDeadline: !args.async };
       try {
-        const dispatched = await dispatchTool(name, args);
+        const dispatched = await dispatchTool(name, args, callOptions);
+        if (controller.signal.aborted) return null;
         return toolResult(id, dispatched.text, false, dispatched.structuredContent);
       } catch (err) {
+        if (controller.signal.aborted) return null;
         debugLog('tools/call failed', name, err?.stack || String(err));
         if (err && err.code === 'UNKNOWN_TOOL') {
           return toolResult(id, err.message, true);
         }
         return toolResult(id, `Error: ${err?.message || String(err)}`, true);
+      } finally {
+        activeRequests.delete(key);
       }
     }
     default:
@@ -650,12 +854,25 @@ rl.on('line', (line) => {
 });
 
 rl.on('close', () => {
+  for (const entry of activeRequests.values()) {
+    try {
+      entry.controller.abort(new Error('MCP connection closed'));
+    } catch {
+      /* ignore */
+    }
+  }
+  activeRequests.clear();
   Promise.allSettled([lifecycleQueue, ...inFlight]).finally(async () => {
     try {
       if (dashboardAutoStartPromise) await dashboardAutoStartPromise;
       await dashboard.stop();
     } catch {
       /* ignore */
+    }
+    try {
+      await router.shutdown?.();
+    } catch (err) {
+      debugLog('router shutdown failed', err?.message || String(err));
     }
     debugLog('stdin closed; shutting down');
     process.exitCode = 0;

@@ -5,7 +5,7 @@ description: 面向 Remote Agents 的 /opencode-router 强制四档分层路由 
 
 # /opencode-router — 强制四档分层路由（Remote Agents CLI）
 
-L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并发数**动态选择免费优先或直走付费：L1 单并发优先 `opencode/hy4-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/hy4-flash#high`）；L2 单并发优先 `opencode/deepseek-v4.1-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/deepseek-v4.1-flash#high`）；L4 取证单并发优先 `opencode/muse-ember-1.1-free`（多并发 ≥ 2 直走 `opencode-go/muse-ember-1.1`）；Swarm 统一默认走付费 `opencode-go/deepseek-v4.1-flash#high`。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
+L0（主控）负责规划、精确 Spec 与终审；路由按**全局活跃并发数**动态选择免费优先或直走付费：L1 单并发优先 `opencode/hy4-flash-free#medium`（多并发 ≥ 2 直走 `opencode-go/hy4-flash#medium`）；L2 单并发优先 `opencode/deepseek-v4.1-flash-free#high`（多并发 ≥ 2 直走 `opencode-go/deepseek-v4.1-flash#high`）；L4 取证单并发优先 `opencode/muse-ember-1.1-free`（多并发 ≥ 2 直走 `opencode-go/muse-ember-1.1`）；Swarm 统一默认走付费 `opencode-go/deepseek-v4.1-flash#high`。目标是让 L0 只保留结构化摘要、关键 diff 与验证证据。
 
 ## 调用方式与依赖准备
 
@@ -32,8 +32,29 @@ Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents
 - **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`，L0 直接宽泛读/搜会被 Hook 拦截。
 - **强制 L2 实现**：所有工作区代码改动（不论改动行数）必须先写 Spec，再调用 `opencode-router implement`，L0 直接编辑工作区文件会被 Hook 拦截。
 - **强制验证**：测试/构建核验走 `opencode-router verify` 或 `implement --verify`。
-- **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`explore` / `implement` / `swarm` / `review` / 委派型 `verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high，多并发直走 opencode-go/hy4-flash#high）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
+- **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`explore` / `implement` / `swarm` / `review` / 委派型 `verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
 - 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理。
+
+## 异步任务句柄与历史任务恢复（防 3 分钟 MCP 超时）
+
+- 长任务（多文件实现、Swarm、大范围探索/评审）传 `--async`，立即返回 `status: "running"` 与 `task_id`，避免 MCP 客户端约 3 分钟超时断开。
+- `opencode-router wait --task-id <id> [--wait-sec 30]` 等待完成或返回进度（默认 30s、上限 120s，等待超时不会取消任务）；`opencode-router cancel --task-id <id>` 取消并回收服务端 MCP 中止信号与子进程组。
+- 断连或跨进程恢复：`opencode-router task --task-id <id>` 查询状态/摘要/`session_id`/`log_path`/进度/修改文件；`opencode-router recent-tasks [--limit 10] [--status ...] [--tool ...]` 列出最近任务，从持久化状态恢复结果。
+
+## L0 均衡路由策略（免费优先 + 动态付费）
+
+- 常规探索先走免费层；遇到免费额度限制（含 `FreeLimitGoActiveError`）会记录全局冷却（Go active 扩展冷却 2h），冷却期内自动跳过免费层。
+- L0 对**复杂、多文件或延迟敏感**任务动态传 `--prefer-paid`（`prefer_paid: true`），跳过免费层直走付费高可靠链路。
+- 小型单文件编辑 / 轻量补丁在 `implement` 使用 `--profile coder_fast`（`profile: "coder_fast"`）降低延迟；复杂改动使用 `coder`。
+
+## 可靠性与进度默认值
+
+- **同步预算**：同步调用默认 150s deadline（`--deadline-sec` / `sync_deadline_sec`），超时返回可恢复结果。
+- **空闲挂起超时**：60s 无输出空闲超时（`--idle-timeout-sec` / `idle_timeout_sec`），避免子进程静默挂起。
+- **写锁排队快速失败**：写锁等待默认 15s（`--queue-timeout-sec` / `write_queue_timeout_sec`），超时直接返回 `status: "busy"` 与 `busy_holders`。
+- **0-token 实时进度**：L2 超时进度默认从 NDJSON 事件流提取（`progress_check_mode: "ndjson"`），不额外消耗模型 token。
+- **常驻热服务**：自动复用/启动持久化 warm `opencode serve`（默认 `http://127.0.0.1:4099`），降低冷启动延迟。
+- **探索模型与大文件规则**：L1 explore 使用 `#medium` reasoning；>100KB 的大文件（日志、JSONL、JSON dump、DB、minified bundle）禁止分段顺序读取，必须用只读脚本/命令（`rg`、`head/tail`、`jq`、`python3 -c`、`node -e` 等）定向提取。
 
 ## 四步 SOP
 
@@ -85,7 +106,7 @@ opencode-router implement \
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
 - NEVER let a subagent run `git commit` or `git push`; NEVER print or leak `OPENCODE_API_KEY` or any other secret.
 
-## 辅助与进阶命令（v1.3 Swarm 并行分片 + L3 Critic 对抗评审）
+## 辅助与进阶命令（v1.4 异步句柄 / 历史任务 / 均衡路由 / 可靠性）
 
 ```bash
 # 并行分片 Swarm（默认付费档位 coder: opencode-go/deepseek-v4.1-flash#high）
@@ -113,6 +134,19 @@ opencode-router implement --spec-file .spec.md --allowed-file src/a.mjs --verify
 # 命令直接执行；失败日志或描述性核验交给 L1 压缩，必要时升级 L2
 opencode-router verify --command "npm test" --workspace "$PWD"
 opencode-router verify --goal "确认未登录访问是否会跳转登录页" --workspace "$PWD"
+
+# 异步执行长任务并稍后等待/取消（防 3 分钟 MCP 超时）
+opencode-router implement --spec-file .spec.md --allowed-file src/a.mjs --verify "npm test" --async --workspace "$PWD"
+opencode-router wait --task-id <task_id> --wait-sec 60
+opencode-router cancel --task-id <task_id>
+
+# 断连后找回任务结果
+opencode-router task --task-id <task_id>
+opencode-router recent-tasks --limit 10 --status done
+
+# L0 均衡路由：延迟敏感动态跳免费层；小型单文件编辑用 coder_fast 低延迟
+opencode-router explore --question "..." --prefer-paid --workspace "$PWD"
+opencode-router implement --spec-file .spec.md --allowed-file src/a.mjs --profile coder_fast --verify "npm test" --workspace "$PWD"
 
 # 查看 OpenCode 版本、热服务状态、并发上限、L3 Critic、Swarm 档位、强制路由策略与 last_call
 opencode-router status

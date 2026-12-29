@@ -1,23 +1,23 @@
 {
   "explore": {
-    "model": "opencode/hy4-flash-free",
-    "variant": "high",
-    "reasoning_effort": "high",
+    "model": "opencode/hy4-flash-free#medium",
+    "variant": "medium",
+    "reasoning_effort": "medium",
     "timeout_sec": 300,
     "max_context_hint": 983040,
     "single_chain": [
       {
         "name": "explore_single_1_hy4_free",
-        "model": "opencode/hy4-flash-free",
-        "variant": "high",
-        "reasoning_effort": "high",
+        "model": "opencode/hy4-flash-free#medium",
+        "variant": "medium",
+        "reasoning_effort": "medium",
         "timeout_sec": 300,
         "max_context_hint": 983040,
         "free": true
       },
       {
         "name": "explore_single_2_ds_free",
-        "model": "opencode/deepseek-v4.1-flash-free",
+        "model": "opencode/deepseek-v4.1-flash-free#low",
         "variant": "low",
         "reasoning_effort": "low",
         "timeout_sec": 300,
@@ -26,16 +26,16 @@
       },
       {
         "name": "explore_single_3_hy4_paid",
-        "model": "opencode-go/hy4-flash",
-        "variant": "high",
-        "reasoning_effort": "high",
+        "model": "opencode-go/hy4-flash#medium",
+        "variant": "medium",
+        "reasoning_effort": "medium",
         "timeout_sec": 300,
         "max_context_hint": 983040,
         "free": false
       },
       {
         "name": "explore_single_4_ds_paid",
-        "model": "opencode-go/deepseek-v4.1-flash",
+        "model": "opencode-go/deepseek-v4.1-flash#low",
         "variant": "low",
         "reasoning_effort": "low",
         "timeout_sec": 300,
@@ -46,16 +46,16 @@
     "multi_chain": [
       {
         "name": "explore_multi_1_hy4_paid",
-        "model": "opencode-go/hy4-flash",
-        "variant": "high",
-        "reasoning_effort": "high",
+        "model": "opencode-go/hy4-flash#medium",
+        "variant": "medium",
+        "reasoning_effort": "medium",
         "timeout_sec": 300,
         "max_context_hint": 983040,
         "free": false
       },
       {
         "name": "explore_multi_2_ds_paid",
-        "model": "opencode-go/deepseek-v4.1-flash",
+        "model": "opencode-go/deepseek-v4.1-flash#low",
         "variant": "low",
         "reasoning_effort": "low",
         "timeout_sec": 300,
@@ -69,7 +69,9 @@
     "variant": "high",
     "reasoning_effort": "high",
     "timeout_sec": 600,
-    "progress_check_timeout_sec": 120,
+    "progress_check_mode": "ndjson",
+    "progress_check_model": "opencode-go/hy4-flash#low",
+    "progress_check_timeout_sec": 30,
     "max_context_hint": 200000,
     "max_fix_rounds": 2,
     "single_chain": [
@@ -113,6 +115,35 @@
       }
     ]
   },
+  "coder_fast": {
+    "model": "opencode/deepseek-v4.1-flash-free#low",
+    "timeout_sec": 180,
+    "max_fix_rounds": 2,
+    "single_chain": [
+      {
+        "name": "coder_fast_single_1_ds_free",
+        "model": "opencode/deepseek-v4.1-flash-free#low",
+        "timeout_sec": 180
+      },
+      {
+        "name": "coder_fast_single_2_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash#low",
+        "timeout_sec": 180
+      }
+    ],
+    "multi_chain": [
+      {
+        "name": "coder_fast_multi_1_ds_paid",
+        "model": "opencode-go/deepseek-v4.1-flash#low",
+        "timeout_sec": 180
+      },
+      {
+        "name": "coder_fast_multi_2_glm_paid",
+        "model": "opencode-go/glm-5.1#low",
+        "timeout_sec": 180
+      }
+    ]
+  },
   "verify": {
     "timeout_sec": 300
   },
@@ -137,13 +168,19 @@
   "max_output_chars": 1800,
   "opencode_server_url": "http://127.0.0.1:4096",
   "log_dir": "/tmp/opencode-router-logs",
+  "sync_deadline_sec": 150,
+  "idle_timeout_sec": 60,
+  "prefer_paid": false,
+  "free_tier_cooldown_sec": 1800,
+  "free_tier_go_active_cooldown_sec": 7200,
   "routing_policy": {
     "mandatory_delegation": true,
     "max_direct_read_lines": 120
   },
   "concurrency": {
     "max_parallel_tasks": 4,
-    "max_parallel_writes": 2
+    "max_parallel_writes": 2,
+    "write_queue_timeout_sec": 15
   },
   "swarm": {
     "default_profile": "coder",
@@ -233,6 +270,13 @@
         "max_context_hint": 1048576
       }
     ]
+  },
+  "warm_server": {
+    "enabled": true,
+    "auto_start": true,
+    "host": "127.0.0.1",
+    "port": 4099,
+    "startup_timeout_ms": 4000
   },
   "dashboard": {
     "enabled": true,

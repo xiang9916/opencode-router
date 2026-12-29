@@ -132,8 +132,8 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(localMsg, /Pre-dispatch brief required/);
   assert.match(localMsg, /EVERY TIME/);
   assert.match(localMsg, /even in long conversations/);
-  assert.match(localMsg, /opencode\/hy4-flash-free#high/);
-  assert.match(localMsg, /opencode-go\/hy4-flash#high/);
+  assert.match(localMsg, /opencode\/hy4-flash-free#medium/);
+  assert.match(localMsg, /opencode-go\/hy4-flash#medium/);
   assert.match(localMsg, /opencode\/deepseek-v4\.1-flash-free#high/);
   assert.match(localMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
 
@@ -149,8 +149,8 @@ test('enforce_routing_hook: SessionStart injects mandatory policy for local and 
   assert.match(remoteMsg, /Pre-dispatch brief required/);
   assert.match(remoteMsg, /EVERY TIME/);
   assert.match(remoteMsg, /even in long conversations/);
-  assert.match(remoteMsg, /opencode\/hy4-flash-free#high/);
-  assert.match(remoteMsg, /opencode-go\/hy4-flash#high/);
+  assert.match(remoteMsg, /opencode\/hy4-flash-free#medium/);
+  assert.match(remoteMsg, /opencode-go\/hy4-flash#medium/);
   assert.match(remoteMsg, /opencode\/deepseek-v4\.1-flash-free#high/);
   assert.match(remoteMsg, /opencode-go\/deepseek-v4\.1-flash#high/);
 });
@@ -166,7 +166,7 @@ test('enforce_routing_hook: SessionStart reinforces mandatory pre-dispatch brief
   assert.match(msg, /EVERY TIME/);
   assert.match(msg, /even in long conversations/);
   assert.match(msg, /subagent count and expected model\/tier/);
-  assert.match(msg, /L1 single=opencode\/hy4-flash-free#high \/ multi=opencode-go\/hy4-flash#high/);
+  assert.match(msg, /L1 single=opencode\/hy4-flash-free#medium \/ multi=opencode-go\/hy4-flash#medium/);
   assert.match(msg, /L2 single=opencode\/deepseek-v4\.1-flash-free#high \/ multi=opencode-go\/deepseek-v4\.1-flash#high/);
   assert.match(msg, /Swarm=opencode-go\/deepseek-v4\.1-flash#high/);
 });
@@ -546,7 +546,7 @@ test('router_dashboard: serves HTML UI, /api/state, SSE /api/events, /api/logs/:
 
 test('router_mcp: exposes router_dashboard tool and returns dashboard URL in router_status', async () => {
   const tmpDir = makeTempDir();
-  const { cfgPath } = writeTestConfig(tmpDir);
+  const { cfgPath } = writeTestConfig(tmpDir, { warm_server: { enabled: false } });
   const mcpScript = path.join(REPO_ROOT, 'scripts', 'router_mcp.mjs');
 
   const requests = [
@@ -556,16 +556,32 @@ test('router_mcp: exposes router_dashboard tool and returns dashboard URL in rou
 
   const out = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [mcpScript], {
-      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath },
+      env: { ...process.env, OPENCODE_ROUTER_CONFIG: cfgPath, OPENCODE_ROUTER_DISABLE_WARM_SERVER: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
+    let resolveResponses;
+    const allResponses = new Promise((r) => { resolveResponses = r; });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`MCP server timed out. stdout=${stdout}`));
+    }, 20000);
     child.stdout.on('data', (d) => {
       stdout += d.toString();
+      if (stdout.trim().split('\n').filter(Boolean).length >= 2) resolveResponses();
     });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout }));
-    child.stdin.end(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.stdin.write(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    allResponses.then(() => {
+      child.stdin.end();
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout });
+    });
   });
 
   assert.equal(out.code, 0);

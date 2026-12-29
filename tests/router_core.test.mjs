@@ -20,10 +20,13 @@ import {
   looksLikeShellCommand,
   parseOpenCodeJsonOutput,
   parseReviewJson,
+  createNdjsonProgressTracker,
+  extractNdjsonProgress,
   runOpenCodeProcess,
   runProcess,
   truncateOutput,
   validateDisjointAllowedFiles,
+  writeFreeTierCooldown,
   writeFullLog,
 } from '../scripts/router_core.mjs';
 import { buildSessionTopology, buildTopology } from '../scripts/router_state.mjs';
@@ -212,29 +215,30 @@ function modelFromArgs(args) {
 
 test('shipped router-config.json matches the verified model configuration', () => {
   const cfg = loadConfig(path.join(ROOT, 'router-config.json'));
-  assert.equal(cfg.explore.model, 'opencode/hy4-flash-free');
-  assert.equal(cfg.explore.variant, 'high');
-  assert.equal(cfg.explore.reasoning_effort, 'high');
+  assert.equal(cfg.explore.model, 'opencode/hy4-flash-free#medium');
+  assert.equal(cfg.explore.variant, 'medium');
+  assert.equal(cfg.explore.reasoning_effort, 'medium');
   assert.equal(cfg.explore.timeout_sec, 300);
   assert.equal(cfg.explore.max_context_hint, 983040);
   assert.deepEqual(
     cfg.explore.single_chain.map((e) => formatModelSpec(e.model, e.variant)),
     [
-      'opencode/hy4-flash-free#high',
+      'opencode/hy4-flash-free#medium',
       'opencode/deepseek-v4.1-flash-free#low',
-      'opencode-go/hy4-flash#high',
+      'opencode-go/hy4-flash#medium',
       'opencode-go/deepseek-v4.1-flash#low',
     ],
   );
   assert.deepEqual(
     cfg.explore.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
-    ['opencode-go/hy4-flash#high', 'opencode-go/deepseek-v4.1-flash#low'],
+    ['opencode-go/hy4-flash#medium', 'opencode-go/deepseek-v4.1-flash#low'],
   );
   assert.equal(cfg.coder.model, 'opencode/deepseek-v4.1-flash-free');
   assert.equal(cfg.coder.variant, 'high');
   assert.equal(cfg.coder.reasoning_effort, 'high');
   assert.equal(cfg.coder.timeout_sec, 600);
-  assert.equal(cfg.coder.progress_check_timeout_sec, 120);
+  assert.equal(cfg.coder.progress_check_mode, 'ndjson');
+  assert.equal(cfg.coder.progress_check_timeout_sec, 30);
   assert.equal(cfg.coder.max_context_hint, 200000);
   assert.equal(cfg.coder.max_fix_rounds, 2);
   assert.deepEqual(
@@ -245,6 +249,24 @@ test('shipped router-config.json matches the verified model configuration', () =
     cfg.coder.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
     ['opencode-go/deepseek-v4.1-flash#high', 'opencode-go/glm-5.3-flash#high'],
   );
+  assert.equal(cfg.coder_fast.model, 'opencode/deepseek-v4.1-flash-free#low');
+  assert.equal(cfg.coder_fast.timeout_sec, 180);
+  assert.equal(cfg.coder_fast.max_fix_rounds, 2);
+  assert.deepEqual(
+    cfg.coder_fast.single_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    ['opencode/deepseek-v4.1-flash-free#low', 'opencode-go/deepseek-v4.1-flash#low'],
+  );
+  assert.deepEqual(
+    cfg.coder_fast.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
+    ['opencode-go/deepseek-v4.1-flash#low', 'opencode-go/glm-5.1#low'],
+  );
+  assert.equal(cfg.sync_deadline_sec, 150);
+  assert.equal(cfg.idle_timeout_sec, 60);
+  assert.equal(cfg.concurrency.write_queue_timeout_sec, 15);
+  assert.equal(cfg.prefer_paid, false);
+  assert.equal(cfg.free_tier_go_active_cooldown_sec, 7200);
+  assert.equal(cfg.warm_server.enabled, true);
+  assert.equal(cfg.warm_server.auto_start, true);
   assert.deepEqual(cfg.verify, { timeout_sec: 300 });
   assert.equal(cfg.coder.model.includes('-fast'), false);
   assert.equal(cfg.fallback_chain.length, 2);
@@ -835,7 +857,10 @@ test('routeExplore free-tier limit arms global cooldown, skips free tiers, and r
   const cooldownPath = path.join(dir, 'logs', '.free-tier-cooldown.json');
   assert.ok(fs.existsSync(cooldownPath));
   const cooldownData = JSON.parse(fs.readFileSync(cooldownPath, 'utf8'));
-  assert.equal(cooldownData.until, clock + 4331000);
+  // FreeLimitGoActiveError uses the extended 7200s go-active cooldown, overriding retryAfter.
+  assert.equal(cooldownData.duration_ms, 7200 * 1000);
+  assert.equal(cooldownData.until, clock + 7200 * 1000);
+  assert.equal(cooldownData.retry_after_ms, 4331000);
 
   calls.length = 0;
   const second = await router.routeExplore({ workspace_dir: dir, question: 'second' });
@@ -932,8 +957,8 @@ test('routeImplement: coder 429 -> fallback 1 succeeds with full structured resu
   assert.ok(fs.existsSync(res.log_path));
   assert.equal(typeof res.duration_ms, 'number');
 
-  // Exactly the documented fields, nothing else.
-  assert.deepEqual(Object.keys(res).sort(), [
+  // Documented fields plus v1.4 structured progress/session fields (task_id may be included).
+  const allowedResultKeys = [
     'duration_ms',
     'fallback_level',
     'fallback_reasons',
@@ -941,11 +966,19 @@ test('routeImplement: coder 429 -> fallback 1 succeeds with full structured resu
     'log_path',
     'model_used',
     'modified_files',
+    'progress',
+    'session_id',
     'status',
     'summary',
     'verify_errors',
     'verify_exit_code',
-  ]);
+  ];
+  assert.deepEqual(
+    Object.keys(res).sort().filter((k) => k !== 'task_id'),
+    allowedResultKeys,
+  );
+  assert.equal(res.session_id, 'ses_test');
+  assert.ok(res.progress && typeof res.progress === 'object');
 
   assert.deepEqual(
     fakeSpawn.calls.map((c) => modelFromArgs(c.args)),
@@ -1500,13 +1533,25 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir);
   const child = spawn(process.execPath, [MCP_PATH], {
-    env: { ...process.env, OPENCODE_ROUTER_CONFIG: configPath, OPENCODE_ROUTER_DEBUG: '' },
+    env: {
+      ...process.env,
+      OPENCODE_ROUTER_CONFIG: configPath,
+      OPENCODE_ROUTER_DEBUG: '',
+      OPENCODE_ROUTER_NO_DASHBOARD: '1',
+      OPENCODE_ROUTER_DISABLE_WARM_SERVER: '1',
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stdout = '';
   let stderr = '';
+  let resolveResponses;
+  const allResponses = new Promise((resolve) => {
+    resolveResponses = resolve;
+  });
   child.stdout.on('data', (chunk) => {
     stdout += chunk.toString();
+    const lineCount = stdout.trim().split('\n').filter(Boolean).length;
+    if (lineCount >= 4) resolveResponses();
   });
   child.stderr.on('data', (chunk) => {
     stderr += chunk.toString();
@@ -1529,9 +1574,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
     { jsonrpc: '2.0', id: 4, method: 'ping', params: {} },
   ];
   child.stdin.write(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
-  child.stdin.end();
-
-  const exitCode = await new Promise((resolve, reject) => {
+  const closePromise = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`MCP server timed out. stdout=${stdout} stderr=${stderr}`));
@@ -1545,6 +1588,9 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       reject(err);
     });
   });
+  await allResponses;
+  child.stdin.end();
+  const exitCode = await closePromise;
 
   assert.equal(exitCode, 0, `MCP server stderr: ${stderr}`);
   const lines = stdout.trim().split('\n').filter(Boolean);
@@ -1560,7 +1606,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const init = byId.get(1).result;
   assert.equal(init.protocolVersion, '2025-03-26');
   assert.deepEqual(init.capabilities, { tools: {}, resources: {} });
-  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.3.0' });
+  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.4.0' });
 
   const tools = byId.get(2).result.tools;
   assert.deepEqual(
@@ -1571,6 +1617,10 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       'route_verify',
       'route_swarm',
       'route_review',
+      'route_wait',
+      'route_cancel',
+      'router_task',
+      'router_recent_tasks',
       'router_status',
       'router_dashboard',
       'router_dashboard_state',
@@ -1578,6 +1628,14 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       'router_dashboard_clear',
     ],
   );
+  const waitTool = tools.find((t) => t.name === 'route_wait');
+  assert.deepEqual(waitTool.inputSchema.required, ['task_id']);
+  const cancelTool = tools.find((t) => t.name === 'route_cancel');
+  assert.deepEqual(cancelTool.inputSchema.required, ['task_id']);
+  const taskTool = tools.find((t) => t.name === 'router_task');
+  assert.deepEqual(taskTool.inputSchema.required, ['task_id']);
+  const recentTool = tools.find((t) => t.name === 'router_recent_tasks');
+  assert.ok(recentTool.inputSchema.properties.limit);
   for (const tool of tools) {
     assert.equal(typeof tool.description, 'string');
     assert.ok(tool.description.length > 10);
@@ -1606,7 +1664,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   assert.equal(status.fallback_chain[1].model_spec, 'opencode/hy4-flash-free#high');
   assert.ok('last_call' in status);
   assert.equal(status.last_call, null);
-  assert.ok(['custom-server', 'background-service', 'standalone'].includes(status.server.mode));
+  assert.ok(['custom-server', 'background-service', 'warm-server', 'standalone'].includes(status.server.mode));
   assert.ok(typeof status.opencode_version === 'string' && status.opencode_version.length > 0);
 
   assert.deepEqual(byId.get(4).result, {});
@@ -1721,7 +1779,7 @@ test('estimatePromptTokens and parseOpenCodeJsonOutput aliases match the contrac
 
 test('createRouter honors injected runProcess, runShell, detectServer, getVersion and now', async () => {
   const dir = makeTmpDir();
-  const { configPath } = writeConfig(dir);
+  const { configPath } = writeConfig(dir, { sync_deadline_sec: 0 });
   const raw429 = ndjson([errorEvent('429 rate limit exceeded')]);
   const rawOk = ndjson([
     textEvent('DONE: injected fallback result'),
@@ -1918,7 +1976,12 @@ test('MCP stdio server dispatches 3 concurrent tools/call requests in parallel',
   });
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', (c) => { stdout += c.toString(); });
+  let resolveResponses;
+  const allResponses = new Promise((resolve) => { resolveResponses = resolve; });
+  child.stdout.on('data', (c) => {
+    stdout += c.toString();
+    if (stdout.trim().split('\n').filter(Boolean).length >= 4) resolveResponses();
+  });
   child.stderr.on('data', (c) => { stderr += c.toString(); });
 
   const startedAt = Date.now();
@@ -1928,13 +1991,15 @@ test('MCP stdio server dispatches 3 concurrent tools/call requests in parallel',
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'node -e "setTimeout(() => console.log(2), 220)"', workspace_dir: dir } } },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'route_verify', arguments: { command_or_goal: 'node -e "setTimeout(() => console.log(3), 220)"', workspace_dir: dir } } },
   ];
-  child.stdin.end(`${reqs.map((r) => JSON.stringify(r)).join('\n')}\n`);
-
-  const exitCode = await new Promise((resolve, reject) => {
+  const closePromise = new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('close', resolve);
   });
+  child.stdin.write(`${reqs.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  await allResponses;
   const elapsed = Date.now() - startedAt;
+  child.stdin.end();
+  const exitCode = await closePromise;
 
   assert.equal(exitCode, 0, `MCP stderr: ${stderr}`);
   const lines = stdout.trim().split('\n').filter(Boolean);
@@ -2332,6 +2397,7 @@ test('fallback_chain inherits task-role timeout (L1 5min vs L2 10min) and verify
     explore: { model: 'opencode-go/hy4-flash', variant: 'none', reasoning_effort: 'none', timeout_sec: 300, max_context_hint: 983040 },
     coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
     verify: { timeout_sec: 240 },
+    sync_deadline_sec: 0,
     fallback_chain: [
       { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
     ],
@@ -2377,7 +2443,8 @@ test('fallback_chain inherits task-role timeout (L1 5min vs L2 10min) and verify
 test('routeImplement: L2 timeout runs 2-min read-only progress check without fallback cascade, and L0 can resume session_id with custom timeout_sec', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
-    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_mode: 'llm', progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    sync_deadline_sec: 0,
     fallback_chain: [
       { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
     ],
@@ -2461,7 +2528,8 @@ test('routeImplement: L2 timeout runs 2-min read-only progress check without fal
   assert.equal(calls[1].timeoutSec, 120);
   assert.equal(calls[1].args[calls[1].args.indexOf('--session') + 1], 'ses_l2_timeout_1');
   assert.equal(calls[1].args[calls[1].args.indexOf('--agent') + 1], 'plan');
-  assert.equal(modelFromArgs(calls[1].args), 'opencode-go/deepseek-v4.1-flash#high');
+  assert.equal(modelFromArgs(calls[1].args), 'opencode-go/hy4-flash#low');
+  assert.equal(timedOutRes.progress_check.model_used, 'opencode-go/hy4-flash#low');
 
   // L0 decides to continue the session with custom timeout_sec=900
   const resumedRes = await router.routeImplement({
@@ -2482,7 +2550,8 @@ test('routeImplement: L2 timeout runs 2-min read-only progress check without fal
 test('routeImplement: when 2-min progress check also times out, hands back directly to L0 without fallback', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
-    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    coder: { model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, progress_check_mode: 'llm', progress_check_timeout_sec: 120, max_context_hint: 1000000, max_fix_rounds: 2 },
+    sync_deadline_sec: 0,
     fallback_chain: [
       { name: 'fallback_1_deepseek_free', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
     ],
@@ -2526,6 +2595,7 @@ test('routeImplement: when 2-min progress check also times out, hands back direc
 test('routeReview: L4 Muse Ember auto-triggers on multi-file review, feeds evidence to L3, and gracefully falls back to L3 on L4 timeout', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
     critic: {
       model: 'opencode-go/kimi-k3.1-pro',
       variant: 'high',
@@ -3036,3 +3106,948 @@ test('L3 critic remains kimi-k3.1-pro#high -> kimi-k3.1-pro-fast#high', async ()
 });
 
 
+
+// ---------------------------------------------------------------------------
+// v1.4.0 feature coverage
+// ---------------------------------------------------------------------------
+
+test('async routeImplement/routeExplore return running task_id, routeWait returns progress then result, and routeCancel kills a real child', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { sync_deadline_sec: 0 });
+  let releaseImpl;
+  const implGate = new Promise((resolve) => { releaseImpl = resolve; });
+  let markImplStarted;
+  const implStarted = new Promise((resolve) => { markImplStarted = resolve; });
+  let releaseExplore;
+  const exploreGate = new Promise((resolve) => { releaseExplore = resolve; });
+  let markExploreStarted;
+  const exploreStarted = new Promise((resolve) => { markExploreStarted = resolve; });
+
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: ' M src/async.js\n' },
+      'git diff --stat': { stdout: ' src/async.js | 2 +-\n' },
+    }),
+    runProcess: async (_cmd, args) => {
+      if (args.includes('--auto')) {
+        markImplStarted();
+        await implGate;
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('ASYNC_IMPL_DONE', 'ses_async_impl'),
+            stepFinishEvent(
+              { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+              'ses_async_impl',
+            ),
+          ]),
+          stderr: '',
+          timedOut: false,
+          durationMs: 5,
+        };
+      }
+      markExploreStarted();
+      await exploreGate;
+      return {
+        exitCode: 0,
+        stdout: ndjson([
+          textEvent('ASYNC_EXPLORE_DONE', 'ses_async_explore'),
+          stepFinishEvent(
+            { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+            'ses_async_explore',
+          ),
+        ]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 5,
+      };
+    },
+  });
+
+  const implStart = await router.routeImplement({
+    spec: 'Implement async handle',
+    workspace_dir: dir,
+    allowed_files: ['src/async.js'],
+    async: true,
+  });
+  assert.equal(implStart.status, 'running');
+  assert.equal(implStart.async, true);
+  assert.equal(typeof implStart.task_id, 'string');
+  assert.ok(implStart.task_id.length > 0);
+  await implStarted;
+
+  const shortWait = await router.routeWait({ task_id: implStart.task_id, wait_sec: 0.05 });
+  assert.equal(shortWait.status, 'running');
+  assert.equal(shortWait.task_id, implStart.task_id);
+  assert.ok(shortWait.progress && typeof shortWait.progress === 'object');
+
+  releaseImpl();
+  const implDone = await router.routeWait({ task_id: implStart.task_id, wait_sec: 5 });
+  assert.equal(implDone.status, 'ok');
+  assert.match(implDone.summary, /ASYNC_IMPL_DONE/);
+  assert.equal(implDone.session_id, 'ses_async_impl');
+
+  const exploreStart = await router.routeExplore({
+    question: 'Async explore',
+    workspace_dir: dir,
+    async: true,
+  });
+  assert.equal(exploreStart.status, 'running');
+  assert.equal(exploreStart.async, true);
+  assert.equal(typeof exploreStart.task_id, 'string');
+  await exploreStarted;
+
+  const exploreShort = await router.routeWait({ task_id: exploreStart.task_id, wait_sec: 0.02 });
+  assert.equal(exploreShort.status, 'running');
+  releaseExplore();
+  const exploreDone = await router.routeWait({ task_id: exploreStart.task_id, wait_sec: 5 });
+  assert.equal(exploreDone.status, 'ok');
+  assert.match(exploreDone.summary, /ASYNC_EXPLORE_DONE/);
+  assert.equal(exploreDone.session_id, 'ses_async_explore');
+
+  // routeCancel terminates a real background child process group.
+  const cancelDir = makeTmpDir();
+  const { configPath: cancelConfigPath } = writeConfig(cancelDir, { sync_deadline_sec: 0 });
+  const binDir = path.join(cancelDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const pidFile = path.join(cancelDir, 'opencode.pid');
+  const fakeOpenCode = path.join(binDir, 'opencode');
+  fs.writeFileSync(
+    fakeOpenCode,
+    `#!${process.execPath}\nconst fs = require('node:fs');\nif (process.argv.includes('run')) { fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); } else { process.exit(0); }\n`,
+    'utf8',
+  );
+  fs.chmodSync(fakeOpenCode, 0o755);
+  const oldPath = process.env.PATH;
+  let cancelPid = null;
+  try {
+    process.env.PATH = `${binDir}${path.delimiter}${oldPath || ''}`;
+    const cancelRouter = createRouter({
+      configPath: cancelConfigPath,
+      detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+      execCommand: makeFakeExec(),
+    });
+    const running = await cancelRouter.routeExplore({
+      question: 'Long running exploration',
+      workspace_dir: cancelDir,
+      async: true,
+    });
+    assert.equal(running.status, 'running');
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+      await sleep(20);
+    }
+    assert.ok(fs.existsSync(pidFile), 'fake opencode child should start');
+    cancelPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    const cancelled = await cancelRouter.routeCancel({ task_id: running.task_id });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.task_id, running.task_id);
+    const isAlive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return err.code !== 'ESRCH';
+      }
+    };
+    const waitDeadline = Date.now() + 3000;
+    while (isAlive(cancelPid) && Date.now() < waitDeadline) {
+      await sleep(25);
+    }
+    assert.equal(isAlive(cancelPid), false, `cancelled child pid ${cancelPid} should be dead`);
+    const afterCancel = await cancelRouter.routeWait({ task_id: running.task_id, wait_sec: 1 });
+    assert.equal(afterCancel.status, 'cancelled');
+  } finally {
+    process.env.PATH = oldPath;
+    try {
+      if (cancelPid && cancelPid > 0) process.kill(cancelPid, 'SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test('MCP notifications/cancelled aborts in-flight tools/call, kills child process, and suppresses response', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    warm_server: { enabled: false, auto_start: false },
+  });
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const pidFile = path.join(dir, 'mcp-opencode.pid');
+  const fakeOpenCode = path.join(binDir, 'opencode');
+  fs.writeFileSync(
+    fakeOpenCode,
+    `#!${process.execPath}\nconst fs = require('node:fs');\nif (process.argv.includes('run')) { fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); } else { process.exit(0); }\n`,
+    'utf8',
+  );
+  fs.chmodSync(fakeOpenCode, 0o755);
+
+  const child = spawn(process.execPath, [MCP_PATH], {
+    env: {
+      ...process.env,
+      OPENCODE_ROUTER_CONFIG: configPath,
+      OPENCODE_ROUTER_DEBUG: '',
+      OPENCODE_ROUTER_NO_DASHBOARD: '1',
+      OPENCODE_ROUTER_DISABLE_WARM_SERVER: '1',
+      PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+  const closePromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`MCP cancel test timed out. stdout=${stdout} stderr=${stderr}`));
+    }, 15000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: '2.0',
+    id: 42,
+    method: 'tools/call',
+    params: {
+      name: 'route_explore',
+      arguments: { question: 'Wait forever', workspace_dir: dir },
+    },
+  })}\n`);
+
+  const startDeadline = Date.now() + 4000;
+  while (!fs.existsSync(pidFile) && Date.now() < startDeadline) {
+    await sleep(25);
+  }
+  assert.ok(fs.existsSync(pidFile), `child did not start; stderr=${stderr}`);
+  const childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.ok(childPid > 0);
+
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'notifications/cancelled',
+    params: { requestId: 42, reason: 'test cancellation' },
+  })}\n`);
+
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err.code !== 'ESRCH';
+    }
+  };
+  const deadDeadline = Date.now() + 3000;
+  while (isAlive(childPid) && Date.now() < deadDeadline) {
+    await sleep(25);
+  }
+  assert.equal(isAlive(childPid), false, `MCP-cancelled child pid ${childPid} should be dead`);
+  await sleep(150);
+  assert.equal(stdout.trim(), '', `cancelled request should not emit a response: ${stdout}`);
+
+  child.stdin.end();
+  const exitCode = await closePromise;
+  assert.equal(exitCode, 0, `MCP stderr: ${stderr}`);
+});
+
+test('routeImplement write lock fast-fails with busy and busy_holders when writeSemaphore is saturated', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    concurrency: { max_parallel_tasks: 4, max_parallel_writes: 1, write_queue_timeout_sec: 15 },
+  });
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => { markFirstStarted = resolve; });
+
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      if (args.includes('--auto')) {
+        markFirstStarted();
+        await firstGate;
+        return okText('first write complete');
+      }
+      return okText('should not run');
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: ' M src/lock.js\n' },
+      'git diff --stat': { stdout: ' src/lock.js | 2 +-\n' },
+    }),
+  });
+
+  const first = await router.routeImplement({
+    spec: 'Hold the write lock',
+    workspace_dir: dir,
+    allowed_files: ['src/lock.js'],
+    async: true,
+  });
+  assert.equal(first.status, 'running');
+  await firstStarted;
+
+  const second = await router.routeImplement({
+    spec: 'Should fast fail',
+    workspace_dir: dir,
+    allowed_files: ['src/other.js'],
+    queue_timeout_sec: 0.05,
+  });
+  assert.equal(second.status, 'busy');
+  assert.equal(second.active_writes, 1);
+  assert.equal(second.max_parallel_writes, 1);
+  assert.ok(Array.isArray(second.busy_holders));
+  assert.ok(second.busy_holders.includes(first.task_id), `busy_holders=${JSON.stringify(second.busy_holders)}`);
+
+  releaseFirst();
+  const finished = await router.routeWait({ task_id: first.task_id, wait_sec: 5 });
+  assert.equal(finished.status, 'ok');
+});
+
+test('shared sync_deadline_sec caps primary plus fallback attempt budget', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 10,
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'none',
+      reasoning_effort: 'none',
+      timeout_sec: 600,
+      max_context_hint: 983040,
+    },
+    fallback_chain: [
+      { name: 'fallback_1_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 1000000 },
+      { name: 'fallback_2_paid', model: 'opencode-go/glm-5.3-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 1000000 },
+    ],
+  });
+  let clock = 1700000000000;
+  const observed = [];
+  const router = createRouter({
+    configPath,
+    now: () => clock,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      observed.push({ model: modelFromArgs(args), timeoutSec: opts.timeoutSec });
+      const consumedMs = observed.length === 1 ? 6000 : 4000;
+      clock += consumedMs;
+      return {
+        exitCode: 124,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+        durationMs: consumedMs,
+      };
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeExplore({ question: 'Budget capped?', workspace_dir: dir });
+  assert.equal(res.status, 'failed');
+  assert.equal(res.deadline_exceeded, true);
+  assert.match(res.summary, /Sync deadline exceeded/);
+  assert.deepEqual(observed, [
+    { model: 'opencode-go/hy4-flash#none', timeoutSec: 10 },
+    { model: 'opencode-go/deepseek-v4.1-flash#high', timeoutSec: 4 },
+  ]);
+  assert.ok(clock - 1700000000000 <= 10000, 'total budget must not exceed sync_deadline_sec');
+});
+
+test('NDJSON progress tracker extracts session, files, tools, and text; timeout returns 0-token progress without LLM call', async () => {
+  const events = [
+    stepStartEvent('ses_progress'),
+    {
+      type: 'tool_use',
+      timestamp: 101,
+      sessionID: 'ses_progress',
+      part: {
+        type: 'tool',
+        tool: 'read',
+        callID: 'call-1',
+        state: { input: { filePath: 'src/a.js' }, status: 'completed' },
+      },
+    },
+    {
+      type: 'tool_use',
+      timestamp: 102,
+      sessionID: 'ses_progress',
+      part: {
+        type: 'tool',
+        tool: 'read',
+        callID: 'call-1',
+        state: { input: { filePath: 'src/a.js' }, status: 'completed' },
+      },
+    },
+    {
+      type: 'tool_use',
+      timestamp: 103,
+      sessionID: 'ses_progress',
+      part: {
+        type: 'tool',
+        tool: 'edit',
+        callID: 'call-2',
+        state: { input: { filePath: 'src/b.js', oldString: 'x' }, status: 'completed' },
+      },
+    },
+    {
+      type: 'tool_use',
+      timestamp: 104,
+      sessionID: 'ses_progress',
+      part: {
+        type: 'tool',
+        tool: 'bash',
+        callID: 'call-3',
+        state: { input: { command: 'npm test' }, status: 'completed' },
+      },
+    },
+    textEvent('Refactoring the parser step by step', 'ses_progress'),
+  ];
+  const rawProgress = ndjson(events);
+  const tracker = createNdjsonProgressTracker();
+  const firstLineEnd = rawProgress.indexOf('\n') + 1;
+  tracker.push(rawProgress.slice(0, firstLineEnd + 15));
+  tracker.push(rawProgress.slice(firstLineEnd + 15));
+  const snapshot = tracker.finish();
+  const extracted = extractNdjsonProgress(rawProgress);
+  for (const progress of [snapshot, extracted]) {
+    assert.equal(progress.session_id, 'ses_progress');
+    assert.deepEqual(progress.files_read, ['src/a.js']);
+    assert.deepEqual(progress.files_edited, ['src/b.js']);
+    assert.equal(progress.last_tool.name, 'bash');
+    assert.equal(progress.last_tool.target, 'npm test');
+    assert.equal(progress.tool_calls_count, 3);
+    assert.match(progress.last_text, /Refactoring the parser step by step/);
+  }
+
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    coder: {
+      model: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      reasoning_effort: 'high',
+      timeout_sec: 600,
+      max_context_hint: 1000000,
+      max_fix_rounds: 2,
+    },
+    fallback_chain: [
+      { name: 'fallback_1_paid', model: 'opencode/deepseek-v4.1-flash-free', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 200000 },
+    ],
+  });
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      calls.push({ args, timeoutSec: opts.timeoutSec });
+      return {
+        exitCode: 124,
+        stdout: ndjson([
+          stepStartEvent('ses_ndjson_timeout'),
+          {
+            type: 'tool_use',
+            timestamp: 201,
+            sessionID: 'ses_ndjson_timeout',
+            part: {
+              type: 'tool',
+              tool: 'edit',
+              callID: 'edit-1',
+              state: { input: { filePath: 'src/parser.mjs' }, status: 'completed' },
+            },
+          },
+          textEvent('Refactored parser before timeout', 'ses_ndjson_timeout'),
+        ]),
+        stderr: '',
+        timedOut: true,
+        durationMs: 600000,
+      };
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: ' M src/parser.mjs\n' },
+      'git diff --stat': { stdout: ' src/parser.mjs | 10 +++++-----\n' },
+    }),
+  });
+
+  const res = await router.routeImplement({
+    spec: 'Refactor parser',
+    workspace_dir: dir,
+    allowed_files: ['src/parser.mjs'],
+  });
+  assert.equal(res.status, 'timed_out');
+  assert.equal(res.timed_out, true);
+  assert.equal(calls.length, 1, '0-token NDJSON progress must not make a second LLM call');
+  assert.equal(res.progress_check.attempted, true);
+  assert.equal(res.progress_check.mode, 'ndjson');
+  assert.equal(res.progress_check.ok, true);
+  assert.equal(res.progress_check.timeout_sec, 0);
+  assert.equal(res.progress_check.model_used, null);
+  assert.equal(res.progress_check.progress.session_id, 'ses_ndjson_timeout');
+  assert.deepEqual(res.progress_check.progress.files_edited, ['src/parser.mjs']);
+  assert.equal(res.progress_check.progress.tool_calls_count, 1);
+  assert.match(res.progress_check.progress.last_text, /Refactored parser before timeout/);
+  assert.match(res.progress_check.report, /session_id: ses_ndjson_timeout/);
+  assert.match(res.progress_check.report, /files_edited: src\/parser\.mjs/);
+  assert.equal(res.progress.session_id, 'ses_ndjson_timeout');
+});
+
+test('idle timeout kills a silent process with 124/idleTimedOut and runTierSequence falls back to the next tier', async () => {
+  const fakeSpawn = makeFakeSpawn(() => ({
+    hang: true,
+    onKill: (_signal, child) => {
+      child.emit('close', null);
+    },
+  }));
+  const directRes = await runOpenCodeProcess(
+    { args: ['run', '--model', 'm#none', 'prompt'], cwd: makeTmpDir(), timeoutSec: 10, idleTimeoutSec: 0.05 },
+    { spawn: fakeSpawn },
+  );
+  assert.equal(directRes.idleTimedOut, true);
+  assert.equal(directRes.timedOut, true);
+  assert.equal(directRes.exitCode, 124);
+  assert.ok(fakeSpawn.calls[0].child.killSignals.includes('SIGKILL'));
+
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { idle_timeout_sec: 0.05, sync_deadline_sec: 0 });
+  const fallbackSpawn = makeFakeSpawn((call) => {
+    const model = modelFromArgs(call.args);
+    if (model === 'opencode-go/hy4-flash#none') {
+      return {
+        hang: true,
+        onKill: (_signal, child) => {
+          child.emit('close', null);
+        },
+      };
+    }
+    return {
+      stdout: ndjson([textEvent('IDLE_FALLBACK_OK'), stepFinishEvent()]),
+      exitCode: 0,
+    };
+  });
+  const router = createRouter({
+    configPath,
+    spawn: fallbackSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  const res = await router.routeExplore({ question: 'Fallback after idle', workspace_dir: dir });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fallback_level, 1);
+  assert.equal(res.model_used, 'opencode/deepseek-v4.1-flash-free#high');
+  assert.match(res.summary, /IDLE_FALLBACK_OK/);
+  assert.equal(fallbackSpawn.calls.length, 2);
+  assert.ok(fallbackSpawn.calls[0].child.killSignals.includes('SIGKILL'));
+  assert.ok(res.fallback_reasons.some((reason) => /idle_timeout/i.test(reason)));
+});
+
+test('per-request idle_timeout_sec overrides config idle timeout and reaches runOpenCodeProcess', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    idle_timeout_sec: 0,
+    fallback_chain: [],
+    explore: {
+      model: 'opencode/hy4-flash-free',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 60,
+      max_context_hint: 983040,
+    },
+  });
+  const fakeSpawn = makeFakeSpawn(() => ({
+    hang: true,
+    onKill: (_signal, child) => {
+      child.emit('close', null);
+    },
+  }));
+  const router = createRouter({
+    configPath,
+    spawn: fakeSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  const startedAt = Date.now();
+  const res = await router.routeExplore({
+    question: 'Per-request idle timeout',
+    workspace_dir: dir,
+    idle_timeout_sec: 0.05,
+  });
+  assert.equal(res.status, 'failed');
+  assert.equal(res.timed_out, true);
+  assert.equal(fakeSpawn.calls.length, 1);
+  assert.ok(fakeSpawn.calls[0].child.killSignals.includes('SIGKILL'));
+  assert.ok(Date.now() - startedAt < 2000, 'per-request idle timeout must stop the hung child quickly');
+});
+
+test('runOpenCodeProcess captures a final NDJSON line without trailing newline', async () => {
+  const raw = JSON.stringify({
+    type: 'text',
+    timestamp: 1,
+    sessionID: 'ses_no_newline',
+    part: { type: 'text', text: 'FINAL_LINE_NO_NEWLINE' },
+  });
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const res = await runOpenCodeProcess(
+    { args: ['run', '--model', 'm', 'prompt'], cwd: makeTmpDir(), timeoutSec: 5 },
+    { spawn: fakeSpawn },
+  );
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.progress.session_id, 'ses_no_newline');
+  assert.match(res.progress.last_text, /FINAL_LINE_NO_NEWLINE/);
+});
+
+test('writeFreeTierCooldown atomically preserves a longer existing expiry and reason', () => {
+  const dir = makeTmpDir();
+  const t0 = 1700000000000;
+  const longer = writeFreeTierCooldown(dir, {
+    now: t0,
+    durationMs: 7200 * 1000,
+    reason: 'FreeLimitGoActiveError: switch to Go model',
+  });
+  assert.ok(longer);
+  const shorter = writeFreeTierCooldown(dir, {
+    now: t0 + 1000,
+    durationMs: 1800 * 1000,
+    reason: '429 Too Many Requests',
+  });
+  assert.ok(shorter);
+  assert.equal(shorter.until, t0 + 7200 * 1000);
+  assert.equal(shorter.reason, longer.reason);
+  const cooldownFile = path.join(dir, '.free-tier-cooldown.json');
+  const onDisk = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+  assert.equal(onDisk.until, t0 + 7200 * 1000);
+  assert.equal(onDisk.reason, longer.reason);
+  assert.deepEqual(
+    fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')),
+    [],
+  );
+});
+
+test('taskSemaphore wait is bounded by sync_deadline_sec', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 1.5,
+    concurrency: { max_parallel_tasks: 1 },
+    fallback_chain: [],
+    explore: {
+      model: 'opencode/hy4-flash-free',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 60,
+      max_context_hint: 983040,
+    },
+  });
+  let releaseFirst;
+  const gate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => {
+    markFirstStarted = resolve;
+  });
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      calls.push({ args, opts });
+      markFirstStarted();
+      await gate;
+      return {
+        exitCode: 0,
+        stdout: ndjson([
+          textEvent('FIRST_OK', 'ses_first'),
+          stepFinishEvent({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, 'ses_first'),
+        ]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 5,
+      };
+    },
+    execCommand: makeFakeExec(),
+  });
+  const firstPromise = router.routeExplore({
+    question: 'hold semaphore',
+    workspace_dir: dir,
+    timeout_sec: 30,
+  });
+  await firstStarted;
+  const startedAt = Date.now();
+  const second = await router.routeExplore({ question: 'queued behind deadline', workspace_dir: dir });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(second.deadline_exceeded, true);
+  assert.equal(calls.length, 1, 'queued dispatch must not spawn once the sync deadline expires');
+  assert.ok(elapsed < 4000, `taskSemaphore wait should be bounded by deadline (waited ${elapsed}ms)`);
+  releaseFirst();
+  const first = await firstPromise;
+  assert.equal(first.status, 'ok');
+});
+
+test('warm server detection and --server args; coder_fast profile selects its own chain', async () => {
+  const warmUrl = 'http://127.0.0.1:4099';
+  const probes = [];
+  const direct = await detectHotServer(
+    {
+      opencode_server_url: 'http://127.0.0.1:9',
+      warm_server: { enabled: true, auto_start: false, host: '127.0.0.1', port: 4099, startup_timeout_ms: 100 },
+    },
+    {
+      probeUrl: async (url) => {
+        probes.push(url);
+        return url === warmUrl;
+      },
+      execCommand: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    },
+  );
+  assert.deepEqual(direct, { online: true, url: warmUrl, mode: 'warm-server' });
+  assert.ok(probes.includes(warmUrl));
+
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    opencode_server_url: 'http://127.0.0.1:9',
+    warm_server: { enabled: true, auto_start: false, host: '127.0.0.1', port: 4099, startup_timeout_ms: 100 },
+    sync_deadline_sec: 0,
+  });
+  const fakeSpawn = makeFakeSpawn(() => ({
+    stdout: ndjson([textEvent('WARM_OK'), stepFinishEvent()]),
+    exitCode: 0,
+  }));
+  const router = createRouter({
+    configPath,
+    spawn: fakeSpawn,
+    probeUrl: async (url) => url === warmUrl,
+    execCommand: makeFakeExec(),
+  });
+  const warmRes = await router.routeExplore({ question: 'warm?', workspace_dir: dir });
+  assert.equal(warmRes.status, 'ok');
+  const warmArgs = fakeSpawn.calls[0].args;
+  assert.equal(warmArgs[warmArgs.indexOf('--server') + 1], warmUrl);
+  assert.ok(!warmArgs.includes('--standalone'));
+
+  const fastDir = makeTmpDir();
+  const { configPath: fastConfigPath } = writeConfig(fastDir, { sync_deadline_sec: 0 });
+  const fastCalls = [];
+  const fastRouter = createRouter({
+    configPath: fastConfigPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args, opts) => {
+      const model = modelFromArgs(args);
+      fastCalls.push({ model, timeoutSec: opts.timeoutSec });
+      if (model === 'opencode/deepseek-v4.1-flash-free#low') return rateLimitFailure();
+      return okText('FAST_FALLBACK_OK');
+    },
+    execCommand: makeFakeExec(),
+  });
+  const fastRes = await fastRouter.routeImplement({
+    spec: 'Fast implementation',
+    workspace_dir: fastDir,
+    profile: 'coder_fast',
+  });
+  assert.equal(fastRes.status, 'ok');
+  assert.equal(fastRes.model_used, 'opencode-go/deepseek-v4.1-flash#low');
+  assert.deepEqual(fastCalls, [
+    { model: 'opencode/deepseek-v4.1-flash-free#low', timeoutSec: 180 },
+    { model: 'opencode-go/deepseek-v4.1-flash#low', timeoutSec: 180 },
+  ]);
+});
+
+test('prefer_paid skips free tiers, extended go-active cooldown differs from standard cooldown, and explore prompt has large-file rule', async () => {
+  const dir = makeTmpDir();
+  const chain = [
+    { name: 'free_tier', model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', timeout_sec: 300, max_context_hint: 983040, free: true },
+    { name: 'paid_tier', model: 'opencode-go/hy4-flash', variant: 'medium', reasoning_effort: 'medium', timeout_sec: 300, max_context_hint: 983040, free: false },
+  ];
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+  });
+  const paidCalls = [];
+  const paidSpawn = makeFakeSpawn((call) => {
+    paidCalls.push(modelFromArgs(call.args));
+    return { stdout: ndjson([textEvent('PAID_ONLY'), stepFinishEvent()]), exitCode: 0 };
+  });
+  const router = createRouter({
+    configPath,
+    spawn: paidSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  const paidRes = await router.routeExplore({
+    question: 'Prefer paid please',
+    workspace_dir: dir,
+    prefer_paid: true,
+    target_paths: ['huge.log'],
+  });
+  assert.equal(paidRes.status, 'ok');
+  assert.deepEqual(paidCalls, ['opencode-go/hy4-flash#medium']);
+  assert.ok(paidRes.fallback_reasons.some((r) => /prefer_paid enabled/.test(r)));
+  const prompt = paidSpawn.calls[0].args[paidSpawn.calls[0].args.length - 1];
+  assert.match(prompt, /MANDATORY large-file rule/);
+  assert.match(prompt, />100KB/);
+  assert.match(prompt, /NEVER read them sequentially/);
+  assert.match(prompt, /read-only shell\/script commands/);
+  assert.match(prompt, /rg, head\/tail, wc -l, jq, python3 -c, node -e, sqlite3/);
+
+  // Config-level prefer_paid also skips free tiers by default.
+  const configPaidDir = makeTmpDir();
+  const { configPath: configPaidPath } = writeConfig(configPaidDir, {
+    sync_deadline_sec: 0,
+    prefer_paid: true,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+  });
+  const configPaidCalls = [];
+  const configPaidRouter = createRouter({
+    configPath: configPaidPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      configPaidCalls.push(modelFromArgs(args));
+      return okText('CONFIG_PAID');
+    },
+    execCommand: makeFakeExec(),
+  });
+  const configPaidRes = await configPaidRouter.routeExplore({ question: 'Config prefer paid', workspace_dir: configPaidDir });
+  assert.equal(configPaidRes.status, 'ok');
+  assert.deepEqual(configPaidCalls, ['opencode-go/hy4-flash#medium']);
+
+  // Standard free-limit cooldown vs extended FreeLimitGoActiveError cooldown.
+  const cooldownDir = makeTmpDir();
+  const { configPath: cooldownConfigPath } = writeConfig(cooldownDir, {
+    sync_deadline_sec: 0,
+    free_tier_cooldown_sec: 1800,
+    free_tier_go_active_cooldown_sec: 7200,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+  });
+  let mode = 'standard';
+  const rawStandard = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_std',
+      error: {
+        type: 'provider.free-limit',
+        message: 'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached...' },
+          }),
+        },
+      },
+    },
+  ]);
+  const rawGoActive = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_go',
+      error: {
+        type: 'provider.go-active',
+        message: 'OpenCode Go is active. Switch to an OpenCode Go model to keep going.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'FreeLimitGoActiveError',
+              message: 'Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model to keep going...',
+            },
+          }),
+        },
+        retryAfterMs: 4331000,
+      },
+    },
+  ]);
+  const cooldownSpawn = makeFakeSpawn((call) => {
+    if (modelFromArgs(call.args).startsWith('opencode/')) {
+      return { stdout: mode === 'standard' ? rawStandard : rawGoActive, exitCode: 1 };
+    }
+    return { stdout: ndjson([textEvent('COOLDOWN_PAID_OK'), stepFinishEvent()]), exitCode: 0 };
+  });
+  const fixedNow = 1767300000000;
+  const cooldownRouter = createRouter({
+    configPath: cooldownConfigPath,
+    spawn: cooldownSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    now: () => fixedNow,
+  });
+  const cooldownFile = path.join(cooldownDir, 'logs', '.free-tier-cooldown.json');
+  const standardRes = await cooldownRouter.routeExplore({ question: 'standard limit', workspace_dir: cooldownDir });
+  assert.equal(standardRes.status, 'ok');
+  const standardData = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+  assert.equal(standardData.duration_ms, 1800 * 1000);
+  assert.equal(standardData.until, fixedNow + 1800 * 1000);
+
+  fs.rmSync(cooldownFile, { force: true });
+  mode = 'go-active';
+  const goActiveRes = await cooldownRouter.routeExplore({ question: 'go active limit', workspace_dir: cooldownDir });
+  assert.equal(goActiveRes.status, 'ok');
+  const goActiveData = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+  assert.equal(goActiveData.duration_ms, 7200 * 1000);
+  assert.equal(goActiveData.until, fixedNow + 7200 * 1000);
+  assert.ok(goActiveData.duration_ms > standardData.duration_ms);
+});
+
+test('routerTask and routerRecentTasks retrieve completed tasks across router reloads', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { sync_deadline_sec: 0 });
+  let callIndex = 0;
+  const fakeSpawn = makeFakeSpawn((call) => {
+    callIndex += 1;
+    const prompt = call.args[call.args.length - 1];
+    const n = prompt.includes('first question') ? 1 : 2;
+    return {
+      stdout: ndjson([
+        textEvent(`HISTORY_SUMMARY_${n}`, `ses_history_${n}`),
+        stepFinishEvent(),
+      ]),
+      exitCode: 0,
+    };
+  });
+  const router1 = createRouter({
+    configPath,
+    spawn: fakeSpawn,
+    probeUrl: async () => false,
+    execCommand: makeFakeExec(),
+  });
+  const firstRes = await router1.routeExplore({ question: 'first question', workspace_dir: dir });
+  assert.equal(firstRes.status, 'ok');
+  const secondRes = await router1.routeExplore({ question: 'second question', workspace_dir: dir });
+  assert.equal(secondRes.status, 'ok');
+  assert.equal(callIndex, 2);
+  const recentBeforeReload = router1.routerRecentTasks({ limit: 10 });
+  assert.equal(recentBeforeReload.length, 2);
+  const firstTask = recentBeforeReload.find((t) => t.summary && t.summary.includes('HISTORY_SUMMARY_1'));
+  const secondTask = recentBeforeReload.find((t) => t.summary && t.summary.includes('HISTORY_SUMMARY_2'));
+  assert.ok(firstTask && secondTask);
+  assert.ok(fs.existsSync(path.join(dir, 'logs', 'dashboard-state.json')));
+
+  const router2 = createRouter({ configPath });
+  const loaded = router2.loadConfig();
+  assert.equal(loaded.log_dir, path.join(dir, 'logs'));
+  const persistedFirst = router2.routerTask({ task_id: firstTask.id });
+  assert.ok(persistedFirst, 'completed task should be retrievable after reload');
+  assert.equal(persistedFirst.task_id, firstTask.id);
+  assert.equal(persistedFirst.status, 'ok');
+  assert.equal(persistedFirst.session_id, 'ses_history_1');
+  assert.match(persistedFirst.summary, /HISTORY_SUMMARY_1/);
+  assert.ok(persistedFirst.log_path && fs.existsSync(persistedFirst.log_path));
+  assert.ok(Array.isArray(persistedFirst.modified_files));
+
+  const recentLimited = router2.routerRecentTasks({ limit: 1 });
+  assert.equal(recentLimited.length, 1);
+  assert.equal(recentLimited[0].id, secondTask.id);
+  assert.equal(recentLimited[0].task_id, secondTask.id);
+  const recentAll = router2.routerRecentTasks({ limit: 5 });
+  assert.equal(recentAll.length, 2);
+  assert.deepEqual(recentAll.map((t) => t.id).sort(), [firstTask.id, secondTask.id].sort());
+});

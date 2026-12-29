@@ -69,6 +69,17 @@ v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps�
 - **实时任务列表与详情面板**：按状态/工具/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志。
 - **MCP 管理工具**：`router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`，并附带 `ui://opencode-router/dashboard.html` 视图），`router_status` 亦会直接返回看板状态、MCP App URI 与 HTTP URL。
 
+## v1.4.0 可靠性与异步特性
+
+- **异步任务句柄（防 3 分钟 MCP 超时）**：`route_explore` / `route_implement` / `route_swarm` / `route_review`（CLI：`explore` / `implement` / `swarm` / `review`）支持 `async: true` / `--async`，立即返回 `status: "running"` 与 `task_id`。用 `route_wait` / `wait`（`--task-id`、`--wait-sec`，默认 30s、上限 120s）等待或轮询进度（超时不取消任务），用 `route_cancel` / `cancel` 取消任务并回收 MCP 中止/取消信号与子进程组。
+- **历史任务恢复**：`router_task` / `task` 按 `task_id` 查询持久化状态、摘要、`session_id`、`log_path`、进度与修改文件；`router_recent_tasks` / `recent-tasks`（`limit` / `status` / `tool`）列出最近任务，断连或跨进程后可恢复结果。
+- **写锁排队快速失败**：写锁等待默认 15s（`concurrency.write_queue_timeout_sec`，可用 `--queue-timeout-sec` 覆盖），超时直接返回 `status: "busy"` 与 `busy_holders`，不无限阻塞。
+- **同步时间预算**：同步调用默认 150s deadline（`sync_deadline_sec`，可用 `--deadline-sec` 覆盖），避免超过 MCP 客户端超时；`--async` 任务不受同步预算限制。
+- **空闲挂起超时**：子进程默认 60s 无输出空闲超时（`idle_timeout_sec`，可用 `--idle-timeout-sec` 调整），自动终止静默挂起进程组。
+- **0-token NDJSON 实时进度**：L2 超时进度默认从 `opencode run --format json` 的 NDJSON 事件流提取（`progress_check_mode: "ndjson"`），不额外调用模型，实时反映工具调用与修改文件。
+- **常驻热服务**：自动复用/启动持久化 warm `opencode serve`（`warm_server`，默认 `http://127.0.0.1:4099`），降低冷启动延迟；仍兼容自定义 `opencode_server_url` 与后台服务。
+- **均衡路由与低延迟档位**：常规探索先在免费层尝试，命中免费额度限制会写入全局冷却（普通冷却 30min；`FreeLimitGoActiveError` 等 Go active 限制扩展冷却 2h / `free_tier_go_active_cooldown_sec: 7200`）。L0 对复杂、多文件或延迟敏感任务动态传 `prefer_paid: true` / `--prefer-paid` 跳过免费层直走付费高可靠链路；小型单文件编辑 / 轻量补丁使用 `profile: "coder_fast"` / `--profile coder_fast`（默认 180s，低延迟 `#low` 链）降低延迟，复杂改动仍用 `coder`。
+
 ## 前置条件
 
 - Node.js ≥ 20（零第三方依赖，无需 `npm install`）。
@@ -85,7 +96,7 @@ v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps�
 
 | 层级 | 角色 | 单并发链（活跃 = 1） | 多并发链（活跃 ≥ 2） | 超时 | 上下文提示 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| L1 | `explore` | `opencode/hy4-flash-free#high` → `opencode/deepseek-v4.1-flash-free#low` → `opencode-go/hy4-flash#high` → `opencode-go/deepseek-v4.1-flash#low` | `opencode-go/hy4-flash#high` → `opencode-go/deepseek-v4.1-flash#low` | 300s (5min) | 983K / 200K / 1M | 只读探索 + 日志压缩。`hy4-flash` / `hy4-flash-free` 仅支持 `none` / `high`，统一使用 `#high`。 |
+| L1 | `explore` | `opencode/hy4-flash-free#medium` → `opencode/deepseek-v4.1-flash-free#low` → `opencode-go/hy4-flash#medium` → `opencode-go/deepseek-v4.1-flash#low` | `opencode-go/hy4-flash#medium` → `opencode-go/deepseek-v4.1-flash#low` | 300s (5min) | 983K / 200K / 1M | 只读探索 + 日志压缩。默认 `#medium` reasoning；>100KB 大文件须用只读脚本/命令定向提取。 |
 | L2 | `coder` | `opencode/deepseek-v4.1-flash-free#high` → `opencode-go/deepseek-v4.1-flash#high` | `opencode-go/deepseek-v4.1-flash#high` → `opencode-go/glm-5.3-flash#high` | 600s (10min) | 200K / 1M | 实现与修复循环，`max_fix_rounds: 2`（2 轮熔断）。超时后不盲目降级重跑，先发起 2min 只读进度汇报交回 L0 决定续跑或终止。 |
 | L3 | `critic` | `opencode-go/kimi-k3.1-pro#high` → `opencode-go/kimi-k3.1-pro-fast#high` | 同左（保持不变） | 600s (10min) | 262,144 | 异构对抗评审（`--agent plan` 只读）。 |
 | L4 | `review_scout` | `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1` | `opencode-go/muse-ember-1.1` | 180s (3min) | 1,048,576 | L3 专属异构只读取证层，大 Diff / 多文件评审按需自动触发；失败/超时自动回退 L3 自行读代码。 |
