@@ -5,7 +5,7 @@
   "version": "1.4.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/xiang9916/opencode-router",
-  "description": "强制分层路由插件 + 动态会话关联拓扑看板：L0 主控规划验收，通过 PreToolUse Hook 强制卸载代码探索（L1）与编码测试（L2），支持并行分片 Swarm（worker_light 轻模型降级 + Worktree 隔离自动合并）与异构强模型 L3 Critic（kimi-k3.1-pro）对抗评审，并在 Antigravity 插件面板实时可视化活跃会话关联拓扑。",
+  "description": "强制分层路由插件 + 动态会话关联拓扑看板：L0 主控规划验收，通过 PreToolUse Hook 强制卸载代码探索（L1）与编码测试（L2），支持并行分片 Swarm（worker_light 轻模型降级 + Worktree 隔离自动合并）与异构强模型 L3 Critic（默认 glm-5.3#max / 多模态 kimi-k3.1-pro#high）对抗评审，并在 Antigravity 插件面板实时可视化活跃会话关联拓扑。",
   "suggestedPrompts": [
     "检查路由状态，确认 OpenCode 服务、并发配置、L3 Critic 与 Swarm 档位。",
     "打开 router_dashboard，查看动态会话关联拓扑与实时任务详情。",

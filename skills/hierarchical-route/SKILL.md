@@ -63,8 +63,8 @@ L0 基于摸底摘要产出可验收的 Spec，必须包含：
 
 ## 4. L3 Critic 异构对抗评审（`route_review`，推荐触发 + 软拦截）
 
-- 复杂 Spec 定稿前（`mode: "spec_review"`）、跨多文件/高风险改动后（`mode: "diff_review"`）或重要文档定稿前（`mode: "doc_review"`），建议调用 `route_review`（严格只读，默认异构模型 `opencode-go/kimi-k3.1-pro#high`；L4 取证单并发优先 `opencode/muse-ember-1.1-free`，多并发 ≥ 2 直走 `opencode-go/muse-ember-1.1`）。
-- 派发前极简汇报示例：`派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`、`并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`。
+- 复杂 Spec 定稿前（`mode: "spec_review"`）、跨多文件/高风险改动后（`mode: "diff_review"`）或重要文档定稿前（`mode: "doc_review"`），建议调用 `route_review`（严格只读，默认 `opencode-go/glm-5.3#max` 纯文本 600s/200K，多模态与回退 `opencode-go/kimi-k3.1-pro#high` 600s/262K；L4 取证单并发优先 `opencode/muse-ember-1.1-free`，多并发 ≥ 2 直走 `opencode-go/muse-ember-1.1`）。重大前端改动或独立视觉/设计评审自动走 `kimi-k3.1-pro#high`；PDF/辅助截图由 L4 描述供 `glm-5.3#max`；Kimi 失败降级 L4 + `glm-5.3#max`（L4 也失败则纯文本并标注未评审）；支持 `--multimodal` / `--no-multimodal` / `--attachment`。
+- 派发前极简汇报示例：`派出 1 个 L3 Critic 对抗评审子代理（opencode-go/glm-5.3#max；多模态 opencode-go/kimi-k3.1-pro#high）`、`并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`。
 - 若返回 `verdict: "BLOCK"`，L0 应优先修复 `blocking_issues` 或向用户明确说明放行理由，最终裁决权归 L0。
 
 ## 5. L0 终审与看板观测

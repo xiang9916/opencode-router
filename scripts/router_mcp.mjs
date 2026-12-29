@@ -286,7 +286,7 @@ const TOOLS = [
   {
     name: 'route_review',
     description:
-      'L3 Critic 异构强模型对抗评审层（默认 opencode-go/kimi-k3.1-pro#high，默认超时 10min，独立 fallback 链，严格 --agent plan 只读）。大 Diff / 多文件评审时按需自动先派 L4 Review Scout（单并发 opencode/muse-ember-1.1-free，多并发 opencode-go/muse-ember-1.1，3min 超时，与 L1 异构隔离）提取独立证据包，L4 超时或失败自动回退给 L3 自行读代码。支持 spec_review / diff_review / doc_review。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
+      'L3 Critic 异构对抗评审层（默认 opencode-go/glm-5.3#max 纯文本；多模态/降级回退 opencode-go/kimi-k3.1-pro#high，10min 超时，严格 --agent plan 只读）。大 Diff / 多文件按需先派 L4 Review Scout 提取证据；图片/PDF 附件可交 L4 生成 <=1500 字摘要或直接交 Kimi 评审。支持 spec_review / diff_review / doc_review。[Pre-dispatch brief required] Before calling this tool, output one short line telling the user the subagent count and expected model/tier.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -306,7 +306,7 @@ const TOOLS = [
         target_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: '可选：限定 Kimi 只读核查的关联文件路径',
+          description: '可选：限定 L3 只读核查的关联文件路径',
         },
         diff_ref: {
           type: 'string',
@@ -325,6 +325,16 @@ const TOOLS = [
         use_scout: {
           type: 'boolean',
           description: '可选：强制开启（true）或跳过（false）L4 Muse Ember 预审取证；省略时按 Diff/文件规模自动触发',
+        },
+        multimodal: {
+          type: 'string',
+          enum: ['auto', 'force', 'off'],
+          description: '可选：多模态路由模式，默认 auto（自动识别图片/PDF 与前端大改）；force 强制 Kimi 多模态直审，off 仅纯文本',
+        },
+        attachments: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：图片 / PDF 等待评审附件路径列表',
         },
         async: {
           type: 'boolean',

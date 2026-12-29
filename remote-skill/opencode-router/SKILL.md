@@ -124,7 +124,7 @@ opencode-router swarm \
   --tasks-file .swarm-tasks.json \
   --workspace "$PWD"
 
-# L3 Critic 异构强模型对抗评审（严格只读，kimi-k3.1-pro#high；推荐触发 + 软拦截）
+# L3 Critic 异构强模型对抗评审（严格只读，默认 glm-5.3#max，多模态/回退 kimi-k3.1-pro#high；推荐触发 + 软拦截）
 opencode-router review --mode spec_review --content-file .spec.md --workspace "$PWD"
 opencode-router review --mode diff_review --content "审查本次重构 Diff" --workspace "$PWD"
 

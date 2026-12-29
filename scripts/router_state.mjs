@@ -154,10 +154,10 @@ export function buildTopology(config = {}, tasks = []) {
     label: 'L3 Critic',
     role: 'critic',
     tier: 'L3',
-    model: criticCfg.model || 'opencode-go/kimi-k3.1-pro',
-    variant: criticCfg.variant || 'high',
-    model_spec: formatModelSpec(criticCfg.model || 'opencode-go/kimi-k3.1-pro', criticCfg.variant || 'high'),
-    max_context_hint: criticCfg.max_context_hint ?? 262144,
+    model: criticCfg.model || 'opencode-go/glm-5.3',
+    variant: criticCfg.variant || 'max',
+    model_spec: formatModelSpec(criticCfg.model || 'opencode-go/glm-5.3', criticCfg.variant || 'max'),
+    max_context_hint: criticCfg.max_context_hint ?? 200000,
     timeout_sec: criticCfg.timeout_sec ?? 600,
   });
 

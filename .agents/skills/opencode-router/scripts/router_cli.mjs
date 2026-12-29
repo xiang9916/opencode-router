@@ -20,7 +20,7 @@ Commands:
   implement | route_implement   Implementation task (--spec, --spec-file, --session-id, --timeout-sec, --workspace, --allowed-file, --allowed-files, --verify, --verify-command, --profile, --review-after-verify, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec, --queue-timeout-sec)
   verify | route_verify         Verify a command or goal (--command, --goal, --command-or-goal, --workspace)
   swarm | route_swarm           Parallel sharded fan-out/fan-in (--mode, --shared-sop, --sop-file, --tasks, --tasks-file, --profile, --max-concurrency, --isolate-worktree, --fail-fast, --workspace, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec, --queue-timeout-sec)
-  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --use-scout, --no-scout, --workspace, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec)
+  review | route_review         L3 Critic adversarial review (--mode, --content, --content-file, --target-path, --target-paths, --diff-ref, --focus-area, --focus-areas, --strictness, --use-scout, --no-scout, --multimodal, --no-multimodal, --multimodal-mode, --attachment, --attachments, --workspace, --async, --prefer-paid, --deadline-sec, --idle-timeout-sec)
   wait | route_wait             Wait for an async task (--task-id, --wait-sec)
   cancel | route_cancel         Cancel a running async task (--task-id)
   task | router_task            Look up a task by id (--task-id)
@@ -130,6 +130,11 @@ const KNOWN_FLAGS = new Set([
   '--limit',
   '--status',
   '--tool',
+  '--multimodal',
+  '--no-multimodal',
+  '--multimodal-mode',
+  '--attachment',
+  '--attachments',
 ]);
 
 class CliArgumentError extends Error {
@@ -526,6 +531,33 @@ export function parseCliArgs(argv = []) {
         if (name === '--no-scout') {
           noValue();
           cliInput.use_scout = false;
+          continue;
+        }
+        if (name === '--multimodal') {
+          noValue();
+          cliInput.multimodal = 'force';
+          continue;
+        }
+        if (name === '--no-multimodal') {
+          noValue();
+          cliInput.multimodal = 'off';
+          continue;
+        }
+        if (name === '--multimodal-mode') {
+          const raw = takeValue();
+          const mm = raw.trim().toLowerCase();
+          if (mm !== 'auto' && mm !== 'force' && mm !== 'off') {
+            throw new CliArgumentError(`--multimodal-mode must be auto, force, or off: ${raw}`);
+          }
+          cliInput.multimodal = mm;
+          continue;
+        }
+        if (name === '--attachment') {
+          setArrayFlag(cliInput, 'attachments', [takeValue()]);
+          continue;
+        }
+        if (name === '--attachments') {
+          setArrayFlag(cliInput, 'attachments', splitCommaList(takeValue()));
           continue;
         }
       } else if (command === 'wait') {

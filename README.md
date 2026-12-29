@@ -98,9 +98,11 @@ v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps�
 | --- | --- | --- | --- | --- | --- | --- |
 | L1 | `explore` | `opencode/hy4-flash-free#medium` → `opencode/deepseek-v4.1-flash-free#low` → `opencode-go/hy4-flash#medium` → `opencode-go/deepseek-v4.1-flash#low` | `opencode-go/hy4-flash#medium` → `opencode-go/deepseek-v4.1-flash#low` | 300s (5min) | 983K / 200K / 1M | 只读探索 + 日志压缩。默认 `#medium` reasoning；>100KB 大文件须用只读脚本/命令定向提取。 |
 | L2 | `coder` | `opencode/deepseek-v4.1-flash-free#high` → `opencode-go/deepseek-v4.1-flash#high` | `opencode-go/deepseek-v4.1-flash#high` → `opencode-go/glm-5.3-flash#high` | 600s (10min) | 200K / 1M | 实现与修复循环，`max_fix_rounds: 2`（2 轮熔断）。超时后不盲目降级重跑，先发起 2min 只读进度汇报交回 L0 决定续跑或终止。 |
-| L3 | `critic` | `opencode-go/kimi-k3.1-pro#high` → `opencode-go/kimi-k3.1-pro-fast#high` | 同左（保持不变） | 600s (10min) | 262,144 | 异构对抗评审（`--agent plan` 只读）。 |
+| L3 | `critic` | `opencode-go/glm-5.3#max`（纯文本） | 同左（保持不变） | 600s (10min) | 200K / 262K | 异构对抗评审（`--agent plan` 只读）；多模态与回退为 `opencode-go/kimi-k3.1-pro#high`（600s，262K）。 |
 | L4 | `review_scout` | `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1` | `opencode-go/muse-ember-1.1` | 180s (3min) | 1,048,576 | L3 专属异构只读取证层，大 Diff / 多文件评审按需自动触发；失败/超时自动回退 L3 自行读代码。 |
 | Swarm | `coder`（默认） | `opencode-go/deepseek-v4.1-flash#high` → `opencode-go/glm-5.3-flash#high` | 同左 | 600s (10min) | 1,000,000 | 统一默认付费 `coder` 档位（兼容旧 `--profile worker_light` 别名，已彻底移除 `kimi-k3.2-flash`）；保留显式 `explore` 覆盖。 |
+
+L3 自动路由：重大前端改动或独立视觉/设计评审自动走多模态 `opencode-go/kimi-k3.1-pro#high`；PDF/辅助截图由 L4 描述供 `glm-5.3#max` 评审；Kimi 失败降级为 L4 + `glm-5.3#max`（L4 也失败则纯文本并标注未评审）；支持 `--multimodal` / `--no-multimodal` / `--attachment`。
 
 实际下发给 CLI 的模型串由 `formatModelSpec(model, variant)` 生成，不会出现重复 `#`。本地验证命令超时通过顶层 `verify.timeout_sec`（默认 300s / 5min）与 L2 解耦。
 

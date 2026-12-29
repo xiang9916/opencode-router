@@ -203,15 +203,23 @@
     }
   },
   "critic": {
-    "model": "opencode-go/kimi-k3.1-pro",
-    "variant": "high",
-    "reasoning_effort": "high",
+    "model": "opencode-go/glm-5.3",
+    "variant": "max",
+    "reasoning_effort": "max",
     "timeout_sec": 600,
-    "max_context_hint": 262144,
+    "max_context_hint": 200000,
+    "multimodal": {
+      "name": "critic_multimodal_kimi",
+      "model": "opencode-go/kimi-k3.1-pro",
+      "variant": "high",
+      "reasoning_effort": "high",
+      "timeout_sec": 600,
+      "max_context_hint": 262144
+    },
     "fallback": [
       {
-        "name": "critic_fallback_fast",
-        "model": "opencode-go/kimi-k3.1-pro-fast",
+        "name": "critic_fallback_kimi",
+        "model": "opencode-go/kimi-k3.1-pro",
         "variant": "high",
         "reasoning_effort": "high",
         "timeout_sec": 600,

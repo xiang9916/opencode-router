@@ -87,6 +87,7 @@ opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ```
 
 - For large diffs / multi-file reviews, `review` automatically runs heterogeneous **L4 Review Scout** (single concurrency: `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1`; multi concurrency ≥ 2: directly `opencode-go/muse-ember-1.1`, 3min read-only) first to extract an independent evidence pack for L3 (gracefully falling back to L3 reading files directly if L4 times out/fails).
+- Default L3 is `opencode-go/glm-5.3#max` (text-only, 600s, 200K); auto-routes major frontend changes / standalone visual/design reviews to `opencode-go/kimi-k3.1-pro#high` (600s, 262K), PDF/auxiliary screenshots via L4 description for `glm-5.3#max`, Kimi failure to L4 + `glm-5.3#max` (or text-only with unreviewed note if L4 also fails); supports `--multimodal` / `--no-multimodal` / `--attachment`.
 - When `verdict === "BLOCK"`, prioritize fixing `blocking_issues` or explicitly explain the override rationale to the user; L0 retains final decision authority.
 
 ## Rule 5: Mandatory Verification (`opencode-router verify`)
@@ -96,7 +97,7 @@ opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ## Rule 6: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
 
 - Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0.
-- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
+- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/glm-5.3#max；多模态 opencode-go/kimi-k3.1-pro#high）`).
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.

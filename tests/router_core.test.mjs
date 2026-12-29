@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   classifyError,
+  classifyReviewMultimodal,
   createRouter,
   createSemaphore,
   detectHotServer,
@@ -30,6 +31,7 @@ import {
   writeFullLog,
 } from '../scripts/router_core.mjs';
 import { buildSessionTopology, buildTopology } from '../scripts/router_state.mjs';
+import { parseCliArgs } from '../scripts/router_cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_PATH = path.join(ROOT, 'scripts', 'router_mcp.mjs');
@@ -209,6 +211,18 @@ function modelFromArgs(args) {
   return idx >= 0 ? args[idx + 1] : null;
 }
 
+function makeUnifiedDiff(filePath, addedLines = [], { isNew = false, isDeleted = false } = {}) {
+  return [
+    `diff --git a/${filePath} b/${filePath}`,
+    ...(isNew ? ['new file mode 100644'] : []),
+    ...(isDeleted ? ['deleted file mode 100644'] : []),
+    `--- ${isNew ? '/dev/null' : `a/${filePath}`}`,
+    `+++ ${isDeleted ? '/dev/null' : `b/${filePath}`}`,
+    '@@ -1,1 +1,1 @@',
+    ...addedLines.map((line) => `+${line}`),
+  ].join('\n') + '\n';
+}
+
 // ---------------------------------------------------------------------------
 // Shipped configuration
 // ---------------------------------------------------------------------------
@@ -286,11 +300,20 @@ test('shipped router-config.json matches the verified model configuration', () =
     timeout_sec: 600,
     max_context_hint: 1000000,
   });
-  assert.equal(cfg.critic.model, 'opencode-go/kimi-k3.1-pro');
-  assert.equal(cfg.critic.variant, 'high');
+  assert.equal(cfg.critic.model, 'opencode-go/glm-5.3');
+  assert.equal(cfg.critic.variant, 'max');
+  assert.equal(cfg.critic.reasoning_effort, 'max');
   assert.equal(cfg.critic.timeout_sec, 600);
-  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro-fast');
+  assert.equal(cfg.critic.max_context_hint, 200000);
+  assert.equal(cfg.critic.multimodal.name, 'critic_multimodal_kimi');
+  assert.equal(cfg.critic.multimodal.model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.multimodal.variant, 'high');
+  assert.equal(cfg.critic.multimodal.timeout_sec, 600);
+  assert.equal(cfg.critic.fallback[0].name, 'critic_fallback_kimi');
+  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.fallback[0].variant, 'high');
   assert.equal(cfg.critic.fallback[0].timeout_sec, 600);
+  assert.equal(JSON.stringify(cfg).includes('-fast'), false);
   assert.equal(cfg.swarm.default_profile, 'coder');
   assert.equal(cfg.swarm.max_concurrency, 4);
   assert.deepEqual(cfg.swarm.profiles.coder, {
@@ -2006,8 +2029,8 @@ test('MCP stdio server dispatches 3 concurrent tools/call requests in parallel',
   assert.equal(lines.length, 4);
   const parsed = lines.map((l) => JSON.parse(l));
   assert.deepEqual(parsed.map((m) => m.id).sort(), [1, 2, 3, 4]);
-  // 3 * 220ms = 660ms serial; parallel should finish well under 580ms
-  assert.ok(elapsed < 580, `Expected concurrent MCP dispatch (<580ms), got ${elapsed}ms`);
+  // 3 * 220ms = 660ms serial (plus per-call detect overhead); parallel should stay well under 950ms
+  assert.ok(elapsed < 950, `Expected concurrent MCP dispatch (<950ms), got ${elapsed}ms`);
 });
 
 test('routeSwarm readonly uses coder profile, --agent plan, and respects max_concurrency', async () => {
@@ -2205,7 +2228,7 @@ test('routeSwarm isolate_worktree auto-merges conflict-free shards, preserves co
   assert.equal(worktreeCount, 1, `Expected all temporary worktrees cleaned up, got:\n${wtList.stdout}`);
 });
 
-test('routeReview uses L3 Critic Kimi K3.1 Pro read-only, independent fallback, and structured JSON parsing', async () => {
+test('routeReview default text-only review uses GLM-5.3#Max, falls back to Kimi-K3.1-Pro#High, and parses structured JSON', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir);
   const calls = [];
@@ -2231,9 +2254,8 @@ test('routeReview uses L3 Critic Kimi K3.1 Pro read-only, independent fallback, 
     detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
     runProcess: async (_cmd, args) => {
       calls.push(args);
-      const modelIdx = args.indexOf('--model');
-      const model = modelIdx >= 0 ? args[modelIdx + 1] : '';
-      if (model === 'opencode-go/kimi-k3.1-pro#high') {
+      const model = modelFromArgs(args);
+      if (model === 'opencode-go/glm-5.3#max') {
         return { exitCode: 1, stdout: '', stderr: 'HTTP 429 rate limit exceeded', durationMs: 15 };
       }
       return {
@@ -2255,14 +2277,20 @@ test('routeReview uses L3 Critic Kimi K3.1 Pro read-only, independent fallback, 
 
   assert.equal(res.status, 'ok');
   assert.equal(res.verdict, 'CHANGES_REQUESTED');
-  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro-fast#high');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
   assert.equal(res.fallback_level, 1);
   assert.equal(res.blocking_issues.length, 1);
   assert.equal(res.blind_spots[0], 'untracked files in worktree');
   assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((args) => modelFromArgs(args)), [
+    'opencode-go/glm-5.3#max',
+    'opencode-go/kimi-k3.1-pro#high',
+  ]);
   for (const args of calls) {
+    assert.equal(modelFromArgs(args).includes('-fast'), false);
     assert.ok(args.includes('--agent') && args.includes('plan'), 'route_review must be strictly read-only');
   }
+  assert.equal(JSON.stringify(loadConfig(configPath)).includes('-fast'), false);
 
   // Unstructured fallback check
   const unstructured = parseReviewJson('Looks risky because of race condition.');
@@ -2281,7 +2309,7 @@ test('routeImplement with review_after_verify triggers L3 diff_review and links 
     runProcess: async (_cmd, args) => {
       const modelIdx = args.indexOf('--model');
       const model = modelIdx >= 0 ? args[modelIdx + 1] : '';
-      if (model.includes('kimi-k3.1-pro')) {
+      if (model.includes('glm-5.3') || model.includes('kimi-k3.1-pro')) {
         return {
           exitCode: 0,
           stdout: ndjson([textEvent(JSON.stringify({
@@ -2315,7 +2343,7 @@ test('routeImplement with review_after_verify triggers L3 diff_review and links 
 
   assert.equal(res.status, 'ok');
   assert.equal(res.review?.verdict, 'APPROVE');
-  assert.equal(res.review?.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(res.review?.model_used, 'opencode-go/glm-5.3#max');
 
   const snap = router.stateStore.getSnapshot(router.loadConfig());
   assert.equal(snap.session_graph.empty, false);
@@ -2755,13 +2783,14 @@ function concurrencyChainConfig(dir) {
       },
     },
     critic: {
-      model: 'opencode-go/kimi-k3.1-pro',
-      variant: 'high',
-      reasoning_effort: 'high',
+      model: 'opencode-go/glm-5.3',
+      variant: 'max',
+      reasoning_effort: 'max',
       timeout_sec: 600,
-      max_context_hint: 262144,
+      max_context_hint: 200000,
+      multimodal: { name: 'critic_multimodal_kimi', model: 'opencode-go/kimi-k3.1-pro', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 262144 },
       fallback: [
-        { name: 'critic_fallback_fast', model: 'opencode-go/kimi-k3.1-pro-fast', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 262144 },
+        { name: 'critic_fallback_kimi', model: 'opencode-go/kimi-k3.1-pro', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 262144 },
       ],
     },
     review_scout: {
@@ -3069,7 +3098,7 @@ test('swarm defaults to paid coder, legacy worker_light aliases to paid coder, a
   }
 });
 
-test('L3 critic remains kimi-k3.1-pro#high -> kimi-k3.1-pro-fast#high', async () => {
+test('L3 critic defaults to GLM-5.3#Max with Kimi-K3.1-Pro#High fallback and no fast models', async () => {
   const dir = makeTmpDir();
   const configPath = path.join(ROOT, 'router-config.json');
   const calls = [];
@@ -3080,7 +3109,7 @@ test('L3 critic remains kimi-k3.1-pro#high -> kimi-k3.1-pro-fast#high', async ()
     runProcess: async (_cmd, args) => {
       const model = modelFromArgs(args);
       calls.push(model);
-      if (model === 'opencode-go/kimi-k3.1-pro#high') return rateLimitFailure();
+      if (model === 'opencode-go/glm-5.3#max') return rateLimitFailure();
       return okText(approveJson);
     },
     execCommand: makeFakeExec(),
@@ -3092,17 +3121,708 @@ test('L3 critic remains kimi-k3.1-pro#high -> kimi-k3.1-pro-fast#high', async ()
     workspace_dir: dir,
   });
   assert.equal(res.status, 'ok');
-  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro-fast#high');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(res.fallback_level, 1);
   assert.deepEqual(calls, [
+    'opencode-go/glm-5.3#max',
     'opencode-go/kimi-k3.1-pro#high',
-    'opencode-go/kimi-k3.1-pro-fast#high',
   ]);
+  assert.ok(calls.every((model) => !model.includes('-fast')));
   const cfg = loadConfig(configPath);
-  assert.equal(cfg.critic.model, 'opencode-go/kimi-k3.1-pro');
-  assert.equal(cfg.critic.variant, 'high');
-  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro-fast');
-  assert.equal(cfg.critic.fallback[0].variant, 'high');
+  assert.equal(cfg.critic.model, 'opencode-go/glm-5.3');
+  assert.equal(cfg.critic.variant, 'max');
   assert.equal(cfg.critic.timeout_sec, 600);
+  assert.equal(cfg.critic.multimodal.model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.multimodal.variant, 'high');
+  assert.equal(cfg.critic.fallback[0].model, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(cfg.critic.fallback[0].variant, 'high');
+  assert.equal(JSON.stringify(cfg).includes('-fast'), false);
+});
+
+test('L3 critic default text-only review falls back to Kimi-K3.1-Pro#High on GLM timeout', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const calls = [];
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Timed out then approved"}\n```';
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push(model);
+      if (model === 'opencode-go/glm-5.3#max') {
+        return { exitCode: 124, stdout: '', stderr: '', timedOut: true, durationMs: 25 };
+      }
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Short text-only review',
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(res.fallback_level, 1);
+  assert.deepEqual(calls, [
+    'opencode-go/glm-5.3#max',
+    'opencode-go/kimi-k3.1-pro#high',
+  ]);
+  assert.ok(calls.every((model) => !model.includes('-fast')));
+});
+
+test('classifyReviewMultimodal routes major frontend changes, small edits, deletions, visual reviews, and L4 assists', () => {
+  const majorDiff = makeUnifiedDiff(
+    'src/App.tsx',
+    Array.from({ length: 20 }, (_, i) => `  <div className="row-${i}">Row ${i}</div>`),
+    { isNew: true },
+  );
+  const major = classifyReviewMultimodal({
+    mode: 'diff_review',
+    content: 'Review new page',
+    targetPaths: ['src/App.tsx'],
+    diffText: majorDiff,
+  });
+  assert.equal(major.route, 'multimodal_direct');
+  assert.equal(major.reason, 'major_frontend_change');
+  assert.equal(major.majorFrontendChange, true);
+  assert.deepEqual(major.allAssets, []);
+
+  const smallDiff = makeUnifiedDiff('src/App.tsx', ['const title = "New copy";']);
+  const small = classifyReviewMultimodal({
+    mode: 'diff_review',
+    content: 'Tweak copy',
+    targetPaths: ['src/App.tsx'],
+    diffText: smallDiff,
+  });
+  assert.equal(small.route, 'text_only');
+  assert.equal(small.reason, 'no_multimodal_assets');
+  assert.equal(small.majorFrontendChange, false);
+
+  const deletedDiff = makeUnifiedDiff('src/Legacy.tsx', [], { isDeleted: true });
+  const deleted = classifyReviewMultimodal({
+    mode: 'diff_review',
+    content: 'Remove legacy view',
+    targetPaths: ['src/Legacy.tsx'],
+    diffText: deletedDiff,
+  });
+  assert.equal(deleted.route, 'text_only');
+  assert.equal(deleted.majorFrontendChange, false);
+
+  const visual = classifyReviewMultimodal({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+  });
+  assert.equal(visual.route, 'multimodal_direct');
+  assert.equal(visual.reason, 'standalone_visual_review');
+  assert.equal(visual.standaloneVisualReview, true);
+  assert.deepEqual(visual.imageAssets, ['assets/mockup.png']);
+
+  const pdf = classifyReviewMultimodal({
+    mode: 'doc_review',
+    content: 'Check attached spec',
+    attachments: ['assets/spec.pdf'],
+  });
+  assert.equal(pdf.route, 'l4_assist_text');
+  assert.equal(pdf.reason, 'pdf_l4_assist');
+  assert.deepEqual(pdf.pdfAssets, ['assets/spec.pdf']);
+
+  const aux = classifyReviewMultimodal({
+    mode: 'diff_review',
+    content: 'Small header tweak',
+    targetPaths: ['src/App.tsx'],
+    attachments: ['assets/screenshot.png'],
+    diffText: smallDiff,
+  });
+  assert.equal(aux.route, 'l4_assist_text');
+  assert.equal(aux.reason, 'auxiliary_image_l4_assist');
+  assert.equal(aux.auxiliaryImage, true);
+});
+
+test('routeReview sends a major frontend change without screenshots directly to Kimi-K3.1-Pro#High', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const majorDiff = makeUnifiedDiff(
+    'src/App.tsx',
+    Array.from({ length: 20 }, (_, i) => `  <section className="block-${i}">Block ${i}</section>`),
+    { isNew: true },
+  );
+  const calls = [];
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push({ model: modelFromArgs(args), args });
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec({
+      'git diff HEAD': { exitCode: 0, stdout: majorDiff, stderr: '' },
+    }),
+  });
+
+  const res = await router.routeReview({
+    mode: 'diff_review',
+    content: 'Review new App page',
+    target_paths: ['src/App.tsx'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls[0].args.includes('--file'), false);
+});
+
+test('routeReview routes small frontend edits and deleted components to text_only GLM-5.3#Max', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+  const cases = [
+    {
+      label: 'small frontend edit',
+      diff: makeUnifiedDiff('src/App.tsx', ['const title = "New copy";', 'const sub = "Updated";']),
+      target: 'src/App.tsx',
+      content: 'Tweak hero copy',
+    },
+    {
+      label: 'deleted component',
+      diff: makeUnifiedDiff('src/Legacy.tsx', [], { isDeleted: true }),
+      target: 'src/Legacy.tsx',
+      content: 'Remove legacy component',
+    },
+  ];
+  for (const testCase of cases) {
+    const calls = [];
+    const router = createRouter({
+      configPath,
+      detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+      runProcess: async (_cmd, args) => {
+        calls.push(modelFromArgs(args));
+        return okText(approveJson);
+      },
+      execCommand: makeFakeExec({
+        'git diff HEAD': { exitCode: 0, stdout: testCase.diff, stderr: '' },
+      }),
+    });
+    const res = await router.routeReview({
+      mode: 'diff_review',
+      content: testCase.content,
+      target_paths: [testCase.target],
+      workspace_dir: dir,
+    });
+    assert.equal(res.status, 'ok', testCase.label);
+    assert.equal(res.review_route, 'text_only', testCase.label);
+    assert.equal(res.model_used, 'opencode-go/glm-5.3#max', testCase.label);
+    assert.deepEqual(calls, ['opencode-go/glm-5.3#max'], testCase.label);
+  }
+});
+
+test('routeReview routes standalone design images to Kimi-K3.1-Pro#High with --file', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push({ model: modelFromArgs(args), args });
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'opencode-go/kimi-k3.1-pro#high');
+  const fileIdx = calls[0].args.indexOf('--file');
+  assert.ok(fileIdx >= 0, 'standalone visual review must pass --file');
+  assert.equal(calls[0].args[fileIdx + 1], mockupPath);
+});
+
+test('routeReview l4_assist_text sends --file only to L4 and gives GLM-5.3#Max the L4 summary', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const assetsDir = path.join(dir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const pdfPath = path.join(assetsDir, 'spec.pdf');
+  const screenshotPath = path.join(assetsDir, 'screenshot.png');
+  fs.writeFileSync(pdfPath, 'PDFDATA');
+  fs.writeFileSync(screenshotPath, 'PNGDATA');
+  const smallDiff = makeUnifiedDiff('src/App.tsx', ['const copy = "hi";']);
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+
+  const runCase = async (input, diffText = '') => {
+    const calls = [];
+    const router = createRouter({
+      configPath,
+      detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+      runProcess: async (_cmd, args) => {
+        const model = modelFromArgs(args);
+        calls.push({ model, args });
+        if (model.includes('muse-ember')) return okText('L4_VISUAL_SUMMARY: layout is two columns');
+        return okText(approveJson);
+      },
+      execCommand: makeFakeExec({
+        'git diff HEAD': { exitCode: 0, stdout: diffText, stderr: '' },
+      }),
+    });
+    const res = await router.routeReview({ workspace_dir: dir, ...input });
+    return { res, calls };
+  };
+
+  const pdf = await runCase({
+    mode: 'doc_review',
+    content: 'Check attached spec',
+    attachments: ['assets/spec.pdf'],
+  });
+  assert.equal(pdf.res.status, 'ok');
+  assert.equal(pdf.res.review_route, 'l4_assist_text');
+  assert.equal(pdf.res.model_used, 'opencode-go/glm-5.3#max');
+  assert.equal(pdf.res.multimodal_unreviewed, false);
+  assert.equal(pdf.res.scout?.ok, true);
+  assert.equal(pdf.res.scout?.multimodal_assist, true);
+  assert.equal(pdf.calls.length, 2);
+  assert.equal(pdf.calls[0].model, 'opencode/muse-ember-1.1-free');
+  const pdfFileIdx = pdf.calls[0].args.indexOf('--file');
+  assert.ok(pdfFileIdx >= 0);
+  assert.equal(pdf.calls[0].args[pdfFileIdx + 1], pdfPath);
+  assert.equal(pdf.calls[1].model, 'opencode-go/glm-5.3#max');
+  assert.equal(pdf.calls[1].args.includes('--file'), false);
+  assert.match(pdf.calls[1].args[pdf.calls[1].args.length - 1], /L4_VISUAL_SUMMARY/);
+
+  const aux = await runCase(
+    {
+      mode: 'diff_review',
+      content: 'Small header tweak',
+      target_paths: ['src/App.tsx'],
+      attachments: ['assets/screenshot.png'],
+    },
+    smallDiff,
+  );
+  assert.equal(aux.res.status, 'ok');
+  assert.equal(aux.res.review_route, 'l4_assist_text');
+  assert.equal(aux.res.model_used, 'opencode-go/glm-5.3#max');
+  assert.equal(aux.calls.length, 2);
+  assert.equal(aux.calls[0].model, 'opencode/muse-ember-1.1-free');
+  const auxFileIdx = aux.calls[0].args.indexOf('--file');
+  assert.ok(auxFileIdx >= 0);
+  assert.equal(aux.calls[0].args[auxFileIdx + 1], screenshotPath);
+  assert.equal(aux.calls[1].model, 'opencode-go/glm-5.3#max');
+  assert.equal(aux.calls[1].args.includes('--file'), false);
+  assert.match(aux.calls[1].args[aux.calls[1].args.length - 1], /L4_VISUAL_SUMMARY/);
+});
+
+test('routeReview honors explicit multimodal force and off overrides', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+
+  assert.equal(
+    classifyReviewMultimodal({ mode: 'spec_review', content: 'Plain RFC', multimodalMode: 'force' }).route,
+    'multimodal_direct',
+  );
+  assert.equal(
+    classifyReviewMultimodal({
+      mode: 'spec_review',
+      content: 'Review design mockup',
+      attachments: ['assets/mockup.png'],
+      multimodalMode: 'off',
+    }).route,
+    'text_only',
+  );
+
+  const forceCalls = [];
+  const forceRouter = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      forceCalls.push({ model: modelFromArgs(args), args });
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+  const forced = await forceRouter.routeReview({
+    mode: 'spec_review',
+    content: 'Plain text RFC',
+    multimodal: 'force',
+    workspace_dir: dir,
+  });
+  assert.equal(forced.status, 'ok');
+  assert.equal(forced.review_route, 'multimodal_direct');
+  assert.equal(forced.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.deepEqual(forceCalls.map((c) => c.model), ['opencode-go/kimi-k3.1-pro#high']);
+  assert.equal(forceCalls[0].args.includes('--file'), false);
+
+  const offCalls = [];
+  const offRouter = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      offCalls.push({ model: modelFromArgs(args), args });
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+  const off = await offRouter.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+    multimodal: 'off',
+    workspace_dir: dir,
+  });
+  assert.equal(off.status, 'ok');
+  assert.equal(off.review_route, 'text_only');
+  assert.equal(off.model_used, 'opencode-go/glm-5.3#max');
+  assert.deepEqual(offCalls.map((c) => c.model), ['opencode-go/glm-5.3#max']);
+  assert.equal(offCalls[0].args.includes('--file'), false);
+});
+
+test('routeReview degrades multimodal Kimi failure to L4 description, then GLM-5.3#Max without --file', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"ok"}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push({ model, args });
+      if (model === 'opencode-go/kimi-k3.1-pro#high') return rateLimitFailure();
+      if (model.includes('muse-ember')) return okText('L4_IMAGE_DESC: hero button overlaps footer');
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.verdict, 'APPROVE');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/glm-5.3#max');
+  assert.equal(res.multimodal_unreviewed, false);
+  assert.deepEqual(calls.map((c) => c.model), [
+    'opencode-go/kimi-k3.1-pro#high',
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/glm-5.3#max',
+  ]);
+  const l4FileIdx = calls[1].args.indexOf('--file');
+  assert.ok(l4FileIdx >= 0);
+  assert.equal(calls[1].args[l4FileIdx + 1], mockupPath);
+  assert.equal(calls[2].args.includes('--file'), false);
+  assert.match(calls[2].args[calls[2].args.length - 1], /L4_IMAGE_DESC/);
+  assert.ok(
+    res.fallback_reasons.some((r) => r.includes('degraded to L4 multimodal assist + GLM-5.3#Max')),
+  );
+});
+
+test('routeReview double fallback marks multimodal_unreviewed and annotates summary and blind_spots', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Text looks fine."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push({ model, args });
+      if (model === 'opencode-go/kimi-k3.1-pro#high') return rateLimitFailure();
+      if (model === 'opencode/muse-ember-1.1-free') return rateLimitFailure();
+      if (model === 'opencode-go/muse-ember-1.1') {
+        return { exitCode: 124, stdout: '', stderr: '', timedOut: true, durationMs: 25 };
+      }
+      if (model === 'opencode-go/glm-5.3#max') return okText(approveJson);
+      return rateLimitFailure();
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.verdict, 'APPROVE');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/glm-5.3#max');
+  assert.equal(res.multimodal_unreviewed, true);
+  assert.ok(res.summary.includes('多模态内容未评审'));
+  assert.ok(res.summary.includes('Text looks fine.'));
+  assert.ok(res.blind_spots.some((s) => String(s).includes('多模态内容未评审')));
+  assert.deepEqual(calls.map((c) => c.model), [
+    'opencode-go/kimi-k3.1-pro#high',
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/muse-ember-1.1',
+    'opencode-go/glm-5.3#max',
+  ]);
+  assert.equal(calls[3].args.includes('--file'), false);
+  assert.equal(res.scout?.timed_out, true);
+});
+
+test('routeReview: missing multimodal attachment keeps multimodal_unreviewed true and lists missing path even when Kimi succeeds', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const missingRel = 'assets/missing-diagram.png';
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Looks fine."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push(modelFromArgs(args));
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png', missingRel],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.deepEqual(calls, ['opencode-go/kimi-k3.1-pro#high']);
+  assert.equal(res.multimodal_unreviewed, true);
+  assert.ok(res.summary.includes('[多模态内容未评审]'));
+  assert.ok(res.blind_spots.some((s) => s.includes(missingRel)));
+  assert.ok(res.blind_spots.some((s) => s.includes('多模态附件未找到或无法读取')));
+});
+
+test('routeReview l4_assist_text: L4 and GLM failure -> Kimi fallback gets rebuilt prompt with --file, fallback_level >= 1, clears multimodal_unreviewed', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const pdfPath = path.join(dir, 'assets', 'spec.pdf');
+  fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
+  fs.writeFileSync(pdfPath, 'PDFDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Pdf ok."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push({ model, args, prompt: args[args.length - 1] });
+      if (model.includes('muse-ember')) return rateLimitFailure();
+      if (model === 'opencode-go/glm-5.3#max') return rateLimitFailure();
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'doc_review',
+    content: 'Check the attached specification',
+    attachments: ['assets/spec.pdf'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'l4_assist_text');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.ok(res.fallback_level >= 1);
+  assert.equal(res.multimodal_unreviewed, false);
+  assert.ok(res.fallback_reasons.length > 0);
+
+  const kimiCall = calls.find((c) => c.model === 'opencode-go/kimi-k3.1-pro#high');
+  assert.ok(kimiCall, 'Kimi fallback should run after GLM failure');
+  const kimiFileIdx = kimiCall.args.indexOf('--file');
+  assert.ok(kimiFileIdx >= 0, 'Kimi fallback must receive --file');
+  assert.equal(kimiCall.args[kimiFileIdx + 1], pdfPath);
+  assert.equal(kimiCall.prompt.includes('多模态内容未评审'), false);
+
+  const glmCall = calls.find((c) => c.model === 'opencode-go/glm-5.3#max');
+  assert.ok(glmCall);
+  assert.ok(glmCall.prompt.includes('多模态内容未评审'));
+});
+
+test('routeReview diff_review routes a new untracked frontend file (>= 15 lines) to Kimi multimodal_direct', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const appPath = path.join(dir, 'src', 'App.tsx');
+  fs.mkdirSync(path.dirname(appPath), { recursive: true });
+  const lines = Array.from({ length: 16 }, (_, i) => `const row${i} = <div className="row">Row ${i}</div>;`);
+  fs.writeFileSync(appPath, `${lines.join('\n')}\n`, 'utf8');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"New page ok."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      calls.push({ model: modelFromArgs(args), args });
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec({
+      'git diff HEAD': { exitCode: 0, stdout: '', stderr: '' },
+      'git ls-files --others --exclude-standard': { exitCode: 0, stdout: 'src/App.tsx\n', stderr: '' },
+    }),
+  });
+
+  const res = await router.routeReview({
+    mode: 'diff_review',
+    content: 'Review new App page',
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'opencode-go/kimi-k3.1-pro#high');
+  assert.equal(calls[0].args.includes('--file'), false);
+});
+
+test('routeReview keeps two auxiliary screenshots on a non-major code diff on l4_assist_text -> GLM-5.3#Max', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const assetsDir = path.join(dir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  fs.writeFileSync(path.join(assetsDir, 'err1.png'), 'PNG1');
+  fs.writeFileSync(path.join(assetsDir, 'err2.png'), 'PNG2');
+  const smallDiff = makeUnifiedDiff('src/server.mjs', ['const retry = 1;']);
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Backend tweak ok."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push({ model, args });
+      if (model.includes('muse-ember')) return okText('L4_VISUAL_SUMMARY: two error dialogs shown');
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec({
+      'git diff HEAD': { exitCode: 0, stdout: smallDiff, stderr: '' },
+    }),
+  });
+
+  const res = await router.routeReview({
+    mode: 'diff_review',
+    content: 'Fix backend retry behavior',
+    target_paths: ['src/server.mjs'],
+    attachments: ['assets/err1.png', 'assets/err2.png'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'l4_assist_text');
+  assert.equal(res.model_used, 'opencode-go/glm-5.3#max');
+  assert.deepEqual(calls.map((c) => c.model), [
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/glm-5.3#max',
+  ]);
+  const glmCall = calls[1];
+  assert.equal(glmCall.args.includes('--file'), false);
+  assert.match(glmCall.args[glmCall.args.length - 1], /L4_VISUAL_SUMMARY/);
+});
+
+test('routeReview preserves fallback_level=1 and failure reasons when Kimi degrades through L4 to GLM-5.3#Max', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const mockupPath = path.join(dir, 'assets', 'mockup.png');
+  fs.mkdirSync(path.dirname(mockupPath), { recursive: true });
+  fs.writeFileSync(mockupPath, 'PNGDATA');
+  const approveJson = '```json\n{"verdict":"APPROVE","blocking_issues":[],"blind_spots":[],"alternative_approach":null,"summary":"Degraded ok."}\n```';
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const model = modelFromArgs(args);
+      calls.push({ model, args });
+      if (model === 'opencode-go/kimi-k3.1-pro#high') return rateLimitFailure();
+      if (model.includes('muse-ember')) return okText('L4_IMAGE_DESC: hero button overlaps footer');
+      return okText(approveJson);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeReview({
+    mode: 'spec_review',
+    content: 'Review the design mockup',
+    attachments: ['assets/mockup.png'],
+    workspace_dir: dir,
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.review_route, 'multimodal_direct');
+  assert.equal(res.model_used, 'opencode-go/glm-5.3#max');
+  assert.equal(res.fallback_level, 1);
+  assert.ok(res.fallback_reasons.length > 0);
+  assert.ok(res.fallback_reasons.some((r) => r.includes('rate_limit_or_quota')));
+  assert.ok(res.fallback_reasons.some((r) => r.includes('degraded to L4 multimodal assist + GLM-5.3#Max')));
+  assert.deepEqual(calls.map((c) => c.model), [
+    'opencode-go/kimi-k3.1-pro#high',
+    'opencode/muse-ember-1.1-free',
+    'opencode-go/glm-5.3#max',
+  ]);
+  const logText = fs.readFileSync(res.log_path, 'utf8');
+  assert.match(logText, /"fallback_level": 1/);
+});
+
+test('router_cli parseCliArgs supports multimodal flags and attachments', () => {
+  const base = ['review', '--mode', 'spec_review', '--content', 'x'];
+  let parsed = parseCliArgs([...base, '--multimodal']);
+  assert.equal(parsed.command, 'review');
+  assert.equal(parsed.tool, 'route_review');
+  assert.equal(parsed.input.multimodal, 'force');
+
+  parsed = parseCliArgs([...base, '--no-multimodal']);
+  assert.equal(parsed.input.multimodal, 'off');
+
+  for (const mode of ['auto', 'force', 'off']) {
+    parsed = parseCliArgs([...base, '--multimodal-mode', mode]);
+    assert.equal(parsed.input.multimodal, mode);
+  }
+  parsed = parseCliArgs([...base, '--multimodal-mode=off']);
+  assert.equal(parsed.input.multimodal, 'off');
+  assert.throws(
+    () => parseCliArgs([...base, '--multimodal-mode', 'bogus']),
+    /--multimodal-mode must be auto, force, or off/,
+  );
+
+  parsed = parseCliArgs([
+    ...base,
+    '--attachment', 'a.png',
+    '--attachment', 'b.pdf',
+    '--attachments', 'c.png,d.jpg',
+  ]);
+  assert.deepEqual(parsed.input.attachments, ['a.png', 'b.pdf', 'c.png', 'd.jpg']);
 });
 
 

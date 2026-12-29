@@ -218,15 +218,23 @@ export const DEFAULT_SWARM = {
   },
 };
 export const DEFAULT_CRITIC = {
-  model: 'opencode-go/kimi-k3.1-pro',
-  variant: 'high',
-  reasoning_effort: 'high',
+  model: 'opencode-go/glm-5.3',
+  variant: 'max',
+  reasoning_effort: 'max',
   timeout_sec: 600,
-  max_context_hint: 262144,
+  max_context_hint: 200000,
+  multimodal: {
+    name: 'critic_multimodal_kimi',
+    model: 'opencode-go/kimi-k3.1-pro',
+    variant: 'high',
+    reasoning_effort: 'high',
+    timeout_sec: 600,
+    max_context_hint: 262144,
+  },
   fallback: [
     {
-      name: 'critic_fallback_fast',
-      model: 'opencode-go/kimi-k3.1-pro-fast',
+      name: 'critic_fallback_kimi',
+      model: 'opencode-go/kimi-k3.1-pro',
       variant: 'high',
       reasoning_effort: 'high',
       timeout_sec: 600,
@@ -589,6 +597,299 @@ function lastNonEmptyLines(text, count) {
 }
 
 // ---------------------------------------------------------------------------
+// Multimodal classification helpers
+// ---------------------------------------------------------------------------
+
+const FRONTEND_EXTENSIONS = new Set([
+  '.html', '.htm', '.css', '.scss', '.sass', '.less',
+  '.jsx', '.tsx', '.vue', '.svelte', '.astro',
+]);
+const IMAGE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.avif', '.ico',
+]);
+const VISUAL_NAME_RE =
+  /mockup|design|figma|wireframe|diagram|flow|page|layout|prototype|设计|架构|流程|原型|\barch\b|\bui\b/i;
+const VISUAL_CONTENT_RE =
+  /设计稿|架构图|流程图|原型|视觉|界面|页面|mockup|wireframe|diagram|architecture|screenshot|layout|\bUI\b/i;
+const LAYOUT_STYLE_RE =
+  /display:|flex|grid|position:|@media|keyframes|className|style=|<div|<section|<main|<header|<nav|<form|<table|<button|tailwind/i;
+
+export function normalizeMultimodalMode(value) {
+  if (value === true) return 'force';
+  if (value === false) return 'off';
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase();
+    if (v === 'auto' || v === 'force' || v === 'off') return v;
+  }
+  return 'auto';
+}
+
+function isTextOnlyModel(model) {
+  return /glm-5\.3/i.test(String(model ?? ''));
+}
+
+function resolveExistingFiles(workspaceDir, assets = []) {
+  const existingFiles = [];
+  const unresolvedFiles = [];
+  const seen = new Set();
+  const seenUnresolved = new Set();
+  for (const asset of Array.isArray(assets) ? assets : []) {
+    const raw = typeof asset === 'string' ? asset.trim() : '';
+    if (!raw) continue;
+    const resolved = path.resolve(workspaceDir, expandHome(raw));
+    try {
+      if (!fs.statSync(resolved).isFile()) {
+        if (!seenUnresolved.has(raw)) {
+          seenUnresolved.add(raw);
+          unresolvedFiles.push(raw);
+        }
+        continue;
+      }
+    } catch {
+      if (!seenUnresolved.has(raw)) {
+        seenUnresolved.add(raw);
+        unresolvedFiles.push(raw);
+      }
+      continue;
+    }
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    existingFiles.push(resolved);
+  }
+  return { existingFiles, unresolvedFiles };
+}
+
+function readFileHead(absPath, maxBytes = 8192) {
+  let fd = null;
+  try {
+    fd = fs.openSync(absPath, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const bytes = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytes).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function scanUntrackedFrontendFiles(workspaceDir, candidates = []) {
+  const stats = [];
+  const seen = new Set();
+  for (const rawCandidate of Array.isArray(candidates) ? candidates : []) {
+    const raw = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+    if (!raw) continue;
+    const ext = path.extname(raw).toLowerCase();
+    if (!FRONTEND_EXTENSIONS.has(ext)) continue;
+    const resolved = path.resolve(workspaceDir, expandHome(raw));
+    if (seen.has(resolved)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    seen.add(resolved);
+    const head = readFileHead(resolved, 8192);
+    const lines = head.split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    stats.push({
+      path: raw,
+      added: lines.length,
+      addedLines: lines,
+    });
+  }
+  return stats;
+}
+
+export function detectMajorFrontendChange(diffText, targetPaths = [], mode = '', untrackedFiles = []) {
+  const targets = normalizeStringList(targetPaths);
+  const frontendTargets = targets.filter((p) => FRONTEND_EXTENSIONS.has(path.extname(p).toLowerCase()));
+  const text = String(diffText ?? '');
+  const untrackedEntries = (Array.isArray(untrackedFiles) ? untrackedFiles : [])
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry) => {
+      const p = typeof entry.path === 'string' ? entry.path.trim() : '';
+      if (!p || !FRONTEND_EXTENSIONS.has(path.extname(p).toLowerCase())) return null;
+      const addedRaw = Number(entry.added);
+      const added = Number.isFinite(addedRaw) ? Math.max(0, addedRaw) : 0;
+      if (added <= 0) return null;
+      const addedLines = Array.isArray(entry.addedLines)
+        ? entry.addedLines.map((line) => String(line))
+        : typeof entry.text === 'string'
+          ? entry.text.split(/\r?\n/)
+          : [];
+      return {
+        path: p,
+        added,
+        deleted: 0,
+        isNew: true,
+        isDeleted: false,
+        addedLines,
+      };
+    })
+    .filter(Boolean);
+
+  if (!text.trim()) {
+    if (untrackedEntries.length === 0) {
+      return mode === 'diff_review' && frontendTargets.length >= 3;
+    }
+    if (mode === 'diff_review' && frontendTargets.length >= 3) return true;
+  }
+
+  const files = [];
+  let current = null;
+  if (text.trim()) {
+    for (const line of text.split(/\r?\n/)) {
+      const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (header) {
+        if (current) files.push(current);
+        current = {
+          path: (header[2] || header[1] || '').trim(),
+          added: 0,
+          deleted: 0,
+          isNew: false,
+          isDeleted: false,
+          addedLines: [],
+        };
+        continue;
+      }
+      if (!current) continue;
+      if (/^new file mode /.test(line)) {
+        current.isNew = true;
+      } else if (/^deleted file mode /.test(line)) {
+        current.isDeleted = true;
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        current.added += 1;
+        current.addedLines.push(line.slice(1));
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        current.deleted += 1;
+      }
+    }
+    if (current) files.push(current);
+  }
+  for (const entry of untrackedEntries) {
+    if (!files.some((f) => f.path === entry.path)) files.push(entry);
+  }
+
+  // Pure deletions never count as a major frontend change.
+  const frontendFiles = files.filter(
+    (f) =>
+      FRONTEND_EXTENSIONS.has(path.extname(f.path).toLowerCase()) &&
+      !f.isDeleted &&
+      f.added > 0,
+  );
+  if (frontendFiles.length === 0) return false;
+
+  const newFrontend = frontendFiles.filter((f) => f.isNew);
+  if (newFrontend.some((f) => f.added >= 15) || newFrontend.length >= 2) return true;
+
+  const totalAdded = frontendFiles.reduce((sum, f) => sum + f.added, 0);
+  if (frontendFiles.length >= 2 && totalAdded >= 20) return true;
+
+  for (const f of frontendFiles) {
+    if (f.added >= 40) return true;
+    if (f.added >= 15 && f.addedLines.some((line) => LAYOUT_STYLE_RE.test(line))) return true;
+  }
+  return false;
+}
+
+export function classifyReviewMultimodal({
+  mode = '',
+  content = '',
+  targetPaths = [],
+  attachments = [],
+  diffText = '',
+  multimodalMode = 'auto',
+  untrackedFiles = [],
+} = {}) {
+  const targets = normalizeStringList(targetPaths);
+  const attachmentList = normalizeStringList(attachments);
+  const assetSource = [];
+  const seen = new Set();
+  for (const item of [...attachmentList, ...targets]) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      assetSource.push(item);
+    }
+  }
+
+  const imageAssets = [];
+  const pdfAssets = [];
+  for (const item of assetSource) {
+    const ext = path.extname(item).toLowerCase();
+    if (IMAGE_EXTENSIONS.has(ext)) imageAssets.push(item);
+    else if (ext === '.pdf') pdfAssets.push(item);
+  }
+  const allAssets = [...new Set([...imageAssets, ...pdfAssets])];
+
+  const majorFrontendChange = detectMajorFrontendChange(diffText, targets, mode, untrackedFiles);
+
+  const targetSet = new Set();
+  for (const t of targets) {
+    targetSet.add(t);
+    targetSet.add(path.normalize(t));
+  }
+  const imageInTargets = imageAssets.some((img) => targetSet.has(img) || targetSet.has(path.normalize(img)));
+  const contentText = String(content ?? '');
+  const diffEmpty = !String(diffText ?? '').trim();
+
+  let standaloneVisualReview = false;
+  let auxiliaryImage = false;
+  if (imageAssets.length > 0) {
+    const visualNameMatch = imageAssets.some((img) => VISUAL_NAME_RE.test(path.basename(img)));
+    const visualContentMatch = VISUAL_CONTENT_RE.test(contentText);
+    const countCanTriggerStandalone =
+      mode !== 'diff_review' || diffEmpty || visualNameMatch || visualContentMatch;
+    const byCount = imageAssets.length >= 2 && countCanTriggerStandalone;
+    const byName = visualNameMatch;
+    const byContext =
+      (mode !== 'diff_review' && visualContentMatch) ||
+      (diffEmpty && imageInTargets);
+    standaloneVisualReview = byCount || byName || byContext;
+    if (!standaloneVisualReview) auxiliaryImage = true;
+  }
+
+  const modeValue = normalizeMultimodalMode(multimodalMode);
+  let route;
+  let reason;
+  if (modeValue === 'force') {
+    route = 'multimodal_direct';
+    reason = 'explicit_force';
+  } else if (modeValue === 'off') {
+    route = 'text_only';
+    reason = 'explicit_off';
+  } else if (majorFrontendChange || standaloneVisualReview) {
+    route = 'multimodal_direct';
+    reason = majorFrontendChange ? 'major_frontend_change' : 'standalone_visual_review';
+  } else if (pdfAssets.length > 0 || imageAssets.length > 0) {
+    route = 'l4_assist_text';
+    reason = pdfAssets.length > 0 ? 'pdf_l4_assist' : (auxiliaryImage ? 'auxiliary_image_l4_assist' : 'visual_l4_assist');
+  } else {
+    route = 'text_only';
+    reason = 'no_multimodal_assets';
+  }
+
+  return {
+    route,
+    reason,
+    imageAssets,
+    pdfAssets,
+    allAssets,
+    majorFrontendChange,
+    standaloneVisualReview,
+    auxiliaryImage,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
@@ -682,6 +983,10 @@ export function loadConfig(configPath) {
         .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
         .map((entry) => ({ ...entry }))
     : DEFAULT_CRITIC.fallback.map((entry) => ({ ...entry }));
+  const criticMultimodal =
+    criticObj.multimodal && typeof criticObj.multimodal === 'object' && !Array.isArray(criticObj.multimodal)
+      ? { ...DEFAULT_CRITIC.multimodal, ...criticObj.multimodal }
+      : { ...DEFAULT_CRITIC.multimodal };
   const reviewScoutObj =
     parsed.review_scout && typeof parsed.review_scout === 'object' && !Array.isArray(parsed.review_scout)
       ? parsed.review_scout
@@ -797,6 +1102,7 @@ export function loadConfig(configPath) {
     critic: {
       ...DEFAULT_CRITIC,
       ...criticObj,
+      multimodal: criticMultimodal,
       fallback: criticFallback,
     },
     review_scout: {
@@ -2679,36 +2985,63 @@ function buildContinuePrompt({ workspaceDir, spec, allowedFiles, verifyCommand, 
   return lines.join('\n');
 }
 
-function buildReviewScoutPrompt({ workspaceDir, mode, content, targetPaths, focusAreas, diffText }) {
+function buildReviewScoutPrompt({
+  workspaceDir,
+  mode,
+  content,
+  targetPaths,
+  focusAreas,
+  diffText,
+  multimodalAssist = false,
+  attachmentFiles = [],
+}) {
   const lines = [
     'You are the L4 Review Scout — a fast, strictly READ-ONLY heterogeneous pre-review analyst.',
     `Workspace: ${workspaceDir}`,
     `Review Mode: ${mode}`,
     '',
     '## Goal',
-    'Independently inspect the target files, diff, and relevant callers/callees to assemble a compact factual evidence pack for L3 Critic.',
-    'Do NOT issue a final verdict. Focus on concrete facts, file:line anchors, invariants, and suspicious spots.',
+    multimodalAssist
+      ? 'Inspect the attached visual/document files (via --file) and return a compact factual multimodal description for L3 Critic.'
+      : 'Independently inspect the target files, diff, and relevant callers/callees to assemble a compact factual evidence pack for L3 Critic.',
+    multimodalAssist
+      ? 'Do NOT issue a final verdict. Describe only what is visibly present and concrete risks; never invent unseen details.'
+      : 'Do NOT issue a final verdict. Focus on concrete facts, file:line anchors, invariants, and suspicious spots.',
     '',
     '## Content / Goal Under Review',
-    capTail(content, 8000),
+    capTail(content, multimodalAssist ? 4000 : 8000),
     '',
     '## Target Paths',
     formatListOrNone(targetPaths, '(inspect only files directly referenced by the diff or content)'),
-    '',
-    '## Focus Areas',
-    formatListOrNone(focusAreas, '(correctness, concurrency, edge cases, backward compatibility, security)'),
   ];
-  if (mode === 'diff_review' && diffText) {
-    lines.push('', '## Captured Git Diff (excerpt)', capTail(diffText, 16000));
+  if (multimodalAssist) {
+    lines.push('', '## Attached Files (visual / document assets)', formatListOrNone(attachmentFiles, '(none resolved)'));
   }
   lines.push(
     '',
-    '## Output Format (strictly read-only, <= 2200 chars)',
-    '1. Key Files & Line Ranges: relevant definitions, callers, and state mutations',
-    '2. Call Chains & Invariants: assumptions that must hold across modules',
-    '3. Suspicious Spots & Edge Cases: concrete potential defects or missing tests for L3 Critic to verify',
-    'Do NOT dump full files and do NOT edit any files.',
+    '## Focus Areas',
+    formatListOrNone(focusAreas, '(correctness, concurrency, edge cases, backward compatibility, security)'),
   );
+  if (mode === 'diff_review' && diffText) {
+    lines.push('', '## Captured Git Diff (excerpt)', capTail(diffText, multimodalAssist ? 6000 : 16000));
+  }
+  if (multimodalAssist) {
+    lines.push(
+      '',
+      '## Output Format (strictly read-only, <= 1500 chars)',
+      'Concise factual visual/document summary: (1) what the attachment shows (layout/sections/diagram/text), (2) concrete visible issues or risks relevant to the review, (3) facts L3 must verify.',
+      'Stay <= 1500 chars. Do NOT dump raw text, do NOT guess unseen details, and do NOT edit any files.',
+    );
+  } else {
+    lines.push(
+      '',
+      '## Output Format (strictly read-only, <= 2200 chars)',
+      '1. Key Files & Line Ranges: relevant definitions, callers, and state mutations',
+      '2. Call Chains & Invariants: assumptions that must hold across modules',
+      '3. Suspicious Spots & Edge Cases: concrete potential defects or missing tests for L3 Critic to verify',
+      'Do NOT dump full files and do NOT edit any files.',
+    );
+  }
   return lines.join('\n');
 }
 
@@ -2721,6 +3054,8 @@ function buildReviewPrompt({
   strictness,
   diffText,
   scoutEvidence = '',
+  attachmentFiles = [],
+  multimodalNote = '',
 }) {
   const modeDesc =
     mode === 'spec_review'
@@ -2744,7 +3079,7 @@ function buildReviewPrompt({
     `Objective: ${modeDesc}`,
     '',
     '## Content / Goal Under Review',
-    content,
+    capTail(content, 24000),
     '',
     '## Target Paths (read-only verification scope)',
     formatListOrNone(targetPaths, '(none specified; inspect only directly relevant files)'),
@@ -2756,9 +3091,15 @@ function buildReviewPrompt({
     lines.push(
       '',
       '## L4 Independent Evidence Pack (pre-scanned by heterogeneous scout)',
-      capTail(scoutEvidence, 4000),
+      capTail(scoutEvidence, 3000),
       '(Verify any critical finding directly against the diff/files before blocking.)',
     );
+  }
+  if (Array.isArray(attachmentFiles) && attachmentFiles.length > 0) {
+    lines.push('', '## Attached Files (visual / document assets)', formatListOrNone(attachmentFiles, ''));
+  }
+  if (multimodalNote) {
+    lines.push('', '## Multimodal Coverage Note', multimodalNote);
   }
   if (mode === 'diff_review') {
     lines.push('', '## Captured Git Diff', diffText ? capTail(diffText, 24000) : '(no git diff captured; inspect target_paths directly)');
@@ -3500,7 +3841,7 @@ export function createRouter(deps = {}) {
     return applyRoleTimeout(primary);
   }
 
-  function buildRunArgs(mode, modelSpec, server, prompt, sessionId = null) {
+  function buildRunArgs(mode, modelSpec, server, prompt, sessionId = null, files = []) {
     const args = ['run'];
     if (typeof sessionId === 'string' && sessionId.trim()) {
       args.push('--session', sessionId.trim());
@@ -3524,6 +3865,19 @@ export function createRouter(deps = {}) {
       args.push('--standalone');
     }
     // background-service: `opencode run` auto-connects to the running service
+    const existingFiles = Array.isArray(files)
+      ? files.filter((file) => {
+          if (typeof file !== 'string' || !file.trim()) return false;
+          try {
+            return fs.statSync(file).isFile();
+          } catch {
+            return false;
+          }
+        })
+      : [];
+    for (const file of existingFiles) {
+      args.push('--file', file);
+    }
     args.push(prompt);
     return args;
   }
@@ -3638,6 +3992,7 @@ export function createRouter(deps = {}) {
     logDir = null,
     taskId = null,
     sessionId = null,
+    files = [],
     progressCheckOnTimeout = false,
     progressCheckTimeoutSec = DEFAULT_CODER.progress_check_timeout_sec,
     preferPaid = false,
@@ -3645,11 +4000,15 @@ export function createRouter(deps = {}) {
     signal = null,
     idleTimeoutSec = 0,
     onProgress = null,
+    levelOffset = 0,
   }) {
     const attempts = [];
     const fallbackReasons = [];
     const estimatedTokens = estimatePromptTokens(prompt);
     const cooldownLogDir = cfg?.log_dir || logDir || null;
+    const safeLevelOffset = Number.isFinite(Number(levelOffset)) && Number(levelOffset) > 0
+      ? Math.floor(Number(levelOffset))
+      : 0;
     let lastFailure = null;
 
     const cancelledReturn = () => ({
@@ -3681,8 +4040,9 @@ export function createRouter(deps = {}) {
       if (deadlineAt !== null && (deadlineAt - nowFn()) / 1000 <= 1) return deadlineReturn();
 
       const tier = tiers[level];
-      const label = tier.name || `level_${level}`;
-      const tierId = resolveTierNodeId(mode, level);
+      const attemptLevel = level + safeLevelOffset;
+      const label = tier.name || `level_${attemptLevel}`;
+      const tierId = resolveTierNodeId(mode, attemptLevel);
 
       if (preferPaid && isFreeTier(tier)) {
         const preferReason = 'prefer_paid enabled';
@@ -3750,7 +4110,7 @@ export function createRouter(deps = {}) {
         const reason = `skipped ${label}: estimated context exceeds ${tier.max_context_hint} (estimated ${estimatedTokens} tokens)`;
         fallbackReasons.push(reason);
         attempts.push({
-          level,
+          level: attemptLevel,
           name: label,
           model: formatModelSpec(tier.model, tier.variant),
           skipped: true,
@@ -3759,7 +4119,7 @@ export function createRouter(deps = {}) {
         if (taskId) {
           stateStore.markAttemptEnd(taskId, {
             tier_id: tierId,
-            level,
+            level: attemptLevel,
             name: label,
             phase: mode,
             model: formatModelSpec(tier.model, tier.variant),
@@ -3783,13 +4143,15 @@ export function createRouter(deps = {}) {
           if (remainingSec <= 1) return deadlineReturn();
         }
         const spec = formatModelSpec(tier.model, variant);
-        const args = buildRunArgs(mode, spec, server, prompt, sessionId);
+        const requestedTierFiles = Array.isArray(tier.files) ? tier.files : files;
+        const tierFiles = isTextOnlyModel(tier.model) ? [] : requestedTierFiles;
+        const args = buildRunArgs(mode, spec, server, prompt, sessionId, tierFiles);
         const baseTimeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 600;
         const timeoutSec = deadlineAt !== null ? Math.min(baseTimeoutSec, remainingSec) : baseTimeoutSec;
         if (taskId) {
           stateStore.markAttemptStart(taskId, {
             tier_id: tierId,
-            level,
+            level: attemptLevel,
             name: label,
             phase: mode,
             model: spec,
@@ -3876,7 +4238,7 @@ export function createRouter(deps = {}) {
             );
 
         attempts.push({
-          level,
+          level: attemptLevel,
           name: label,
           model: spec,
           args,
@@ -3897,7 +4259,7 @@ export function createRouter(deps = {}) {
         if (taskId) {
           stateStore.markAttemptEnd(taskId, {
             tier_id: tierId,
-            level,
+            level: attemptLevel,
             name: label,
             phase: mode,
             model: spec,
@@ -3925,7 +4287,7 @@ export function createRouter(deps = {}) {
             ok: true,
             tier,
             tierLabel: label,
-            level,
+            level: attemptLevel,
             spec,
             result: res,
             parsed,
@@ -3970,7 +4332,7 @@ export function createRouter(deps = {}) {
         }
 
         lastFailure = {
-          level,
+          level: attemptLevel,
           tier,
           tierLabel: label,
           spec,
@@ -4042,7 +4404,7 @@ export function createRouter(deps = {}) {
                   firstLine(stripThinkingTags(checkRes.stderr)) ||
                   `exit code ${checkRes.exitCode}`;
             attempts.push({
-              level,
+              level: attemptLevel,
               name: `${label}_progress_check`,
               phase: 'progress_check',
               model: progressModelSpec,
@@ -5165,6 +5527,10 @@ export function createRouter(deps = {}) {
 
     const targetPaths = normalizeStringList(input.target_paths);
     const focusAreas = normalizeStringList(input.focus_areas);
+    const attachments = normalizeStringList(input.attachments);
+    const multimodalMode = normalizeMultimodalMode(
+      input.multimodal !== undefined ? input.multimodal : input.multimodal_mode,
+    );
     const strictness = input.strictness === 'normal' ? 'normal' : 'adversarial';
     const diffRef = typeof input.diff_ref === 'string' ? input.diff_ref.trim() : '';
     const parentTaskId = typeof input.parent_task_id === 'string' && input.parent_task_id.trim()
@@ -5193,6 +5559,7 @@ export function createRouter(deps = {}) {
     }
 
     let diffText = '';
+    let untrackedFrontendFiles = [];
     if (mode === 'diff_review') {
       const safeRef = diffRef && /^[a-zA-Z0-9._/^~:-]+$/.test(diffRef) ? diffRef : '';
       const diffCmd = safeRef ? `git diff ${safeRef}` : 'git diff HEAD';
@@ -5211,7 +5578,52 @@ export function createRouter(deps = {}) {
         });
         if (fallbackDiff.exitCode === 0) diffText = fallbackDiff.stdout || '';
       }
+
+      // Best-effort untracked file detection so new frontend files created
+      // outside staged/HEAD diffs still trigger multimodal review.
+      const untrackedCandidates = [];
+      try {
+        const untrackedRes = await execCommandImpl('git ls-files --others --exclude-standard', {
+          cwd: workspaceDir,
+          timeoutSec: 15,
+          env: {},
+        });
+        if (untrackedRes?.exitCode === 0 && untrackedRes.stdout) {
+          for (const line of String(untrackedRes.stdout).split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (trimmed) untrackedCandidates.push(trimmed);
+          }
+        }
+      } catch {
+        // Non-fatal: untracked inspection is best-effort.
+      }
+      for (const tp of targetPaths) {
+        if (!FRONTEND_EXTENSIONS.has(path.extname(tp).toLowerCase())) continue;
+        if (diffText && diffText.includes(tp)) continue;
+        try {
+          if (fs.statSync(path.resolve(workspaceDir, expandHome(tp))).isFile()) {
+            untrackedCandidates.push(tp);
+          }
+        } catch {
+          /* missing file; ignore */
+        }
+      }
+      untrackedFrontendFiles = scanUntrackedFrontendFiles(workspaceDir, untrackedCandidates);
     }
+
+    const classification = classifyReviewMultimodal({
+      mode,
+      content,
+      targetPaths,
+      attachments,
+      diffText,
+      multimodalMode,
+      untrackedFiles: untrackedFrontendFiles,
+    });
+    const { existingFiles: existingAssetFiles, unresolvedFiles } = resolveExistingFiles(
+      workspaceDir,
+      classification.allAssets,
+    );
 
     const tiers = tierList(cfg, 'critic');
     const primaryTier = tiers[0] || cfg.critic;
@@ -5221,6 +5633,13 @@ export function createRouter(deps = {}) {
       input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
     const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
     const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
+    const criticMultimodalTier = {
+      ...DEFAULT_CRITIC.multimodal,
+      ...(cfg.critic.multimodal && typeof cfg.critic.multimodal === 'object' && !Array.isArray(cfg.critic.multimodal)
+        ? cfg.critic.multimodal
+        : {}),
+    };
+    const initialTier = classification.route === 'multimodal_direct' ? criticMultimodalTier : primaryTier;
 
     const task = stateStore.startTask({
       ...(callOptions?.taskId ? { id: callOptions.taskId } : {}),
@@ -5228,7 +5647,7 @@ export function createRouter(deps = {}) {
       input: { mode, content },
       workspace_dir: workspaceDir,
       initial_tier: 'L3',
-      initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+      initial_model: formatModelSpec(initialTier.model, initialTier.variant),
       target_paths: targetPaths,
       parent_task_id: parentTaskId,
       review_mode: mode,
@@ -5252,9 +5671,13 @@ export function createRouter(deps = {}) {
       typeof input.use_scout === 'boolean' ? input.use_scout : autoTriggerScout;
 
     let scoutEvidence = '';
+    let multimodalEvidence = '';
     let scoutMeta = null;
+    let multimodalScoutMeta = null;
     const scoutAttempts = [];
-    if (shouldUseScout) {
+    const scoutRuns = [];
+
+    const runScout = async ({ multimodalAssist = false, files = [] } = {}) => {
       const scoutStartedAt = nowFn();
       const scoutPrompt = buildReviewScoutPrompt({
         workspaceDir,
@@ -5263,11 +5686,271 @@ export function createRouter(deps = {}) {
         targetPaths,
         focusAreas,
         diffText,
+        multimodalAssist,
+        attachmentFiles: files,
       });
       const scoutSeq = await runTierSequence({
         tiers: tierList(cfg, 'review_scout'),
         prompt: scoutPrompt,
         mode: 'review_scout',
+        workspaceDir,
+        server,
+        cfg,
+        taskId: task.id,
+        files,
+        preferPaid,
+        deadlineAt,
+        signal,
+        idleTimeoutSec,
+        onProgress,
+      });
+      scoutAttempts.push(...scoutSeq.attempts);
+      const scoutText = scoutSeq.ok ? scoutSeq.parsed.text.trim() : '';
+      const scoutOk = Boolean(scoutSeq.ok && scoutText);
+      const meta = {
+        triggered: true,
+        multimodal_assist: Boolean(multimodalAssist),
+        ok: scoutOk,
+        model_used: scoutSeq.ok ? scoutSeq.spec : (scoutSeq.failure?.spec ?? null),
+        fallback_level: scoutSeq.ok ? scoutSeq.level : (scoutSeq.failure?.level ?? 0),
+        fallback_reasons: scoutSeq.fallbackReasons,
+        timed_out: Boolean(!scoutSeq.ok && scoutSeq.failure?.result?.timedOut),
+        duration_ms: Math.max(0, nowFn() - scoutStartedAt),
+        error: scoutOk ? null : buildFailureSummary(scoutSeq.failure, scoutSeq.fallbackReasons),
+      };
+      scoutRuns.push(meta);
+      return { ok: scoutOk, text: scoutOk ? scoutText : '', meta };
+    };
+
+    const unreviewedReason = '多模态内容未评审（Kimi-K3.1-Pro#High 与 L4 均不可用，本次仅评审纯文本部分）';
+    const unreviewedTag = '[多模态内容未评审]';
+    const unreviewedPromptNote =
+      '多模态内容未评审：Kimi-K3.1-Pro#High 与 L4 均不可用，请仅基于纯文本评审，并在 blind_spots 中注明。';
+    let multimodalUnreviewed = false;
+    let prompt = '';
+    let seq;
+
+    if (classification.route === 'multimodal_direct') {
+      if (shouldUseScout) {
+        const run = await runScout({ multimodalAssist: false, files: [] });
+        if (run.ok) scoutEvidence = run.text;
+        scoutMeta = run.meta;
+      }
+
+      prompt = buildReviewPrompt({
+        workspaceDir,
+        mode,
+        content,
+        targetPaths,
+        focusAreas,
+        strictness,
+        diffText,
+        scoutEvidence,
+        attachmentFiles: existingAssetFiles,
+      });
+
+      seq = await runTierSequence({
+        tiers: [criticMultimodalTier],
+        prompt,
+        mode: 'review',
+        workspaceDir,
+        server,
+        cfg,
+        taskId: task.id,
+        files: existingAssetFiles,
+        preferPaid,
+        deadlineAt,
+        signal,
+        idleTimeoutSec,
+        onProgress,
+      });
+
+      if (!seq.ok) {
+        const kimiFailureReasons = Array.isArray(seq.fallbackReasons) ? [...seq.fallbackReasons] : [];
+        const primaryFailureSummary = buildFailureSummary(seq.failure, seq.fallbackReasons);
+        const canRunMultimodalScout = input.use_scout !== false && scoutCfg.enabled !== false;
+        if (canRunMultimodalScout) {
+          const run = await runScout({ multimodalAssist: true, files: existingAssetFiles });
+          multimodalScoutMeta = run.meta;
+          scoutMeta = run.meta;
+          if (run.ok) multimodalEvidence = run.text;
+        }
+        multimodalUnreviewed = !multimodalEvidence;
+        if (!multimodalEvidence) {
+          multimodalScoutMeta = multimodalScoutMeta || {
+            triggered: false,
+            multimodal_assist: true,
+            ok: false,
+            model_used: null,
+            fallback_level: 0,
+            fallback_reasons: [],
+            timed_out: false,
+            duration_ms: 0,
+            error: canRunMultimodalScout
+              ? 'no multimodal description obtained'
+              : (input.use_scout === false ? 'skipped by use_scout=false' : 'review_scout disabled'),
+          };
+          scoutMeta = scoutMeta || multimodalScoutMeta;
+        }
+
+        prompt = buildReviewPrompt({
+          workspaceDir,
+          mode,
+          content,
+          targetPaths,
+          focusAreas,
+          strictness,
+          diffText,
+          scoutEvidence: multimodalEvidence || scoutEvidence,
+          multimodalNote: multimodalUnreviewed ? unreviewedPromptNote : '',
+        });
+
+        seq = await runTierSequence({
+          tiers: [primaryTier],
+          prompt,
+          mode: 'review',
+          workspaceDir,
+          server,
+          cfg,
+          taskId: task.id,
+          files: [],
+          levelOffset: 1,
+          preferPaid,
+          deadlineAt,
+          signal,
+          idleTimeoutSec,
+          onProgress,
+        });
+        const degradedReasons = Array.isArray(seq.fallbackReasons) ? seq.fallbackReasons : [];
+        seq.fallbackReasons = [
+          `multimodal primary failed (${primaryFailureSummary}); degraded to L4 multimodal assist + GLM-5.3#Max`,
+          ...kimiFailureReasons,
+          ...degradedReasons,
+        ];
+      }
+    } else if (classification.route === 'l4_assist_text') {
+      let l4Ok = false;
+      if (input.use_scout !== false && scoutCfg.enabled !== false) {
+        const run = await runScout({ multimodalAssist: true, files: existingAssetFiles });
+        l4Ok = run.ok;
+        if (run.ok) multimodalEvidence = run.text;
+        scoutMeta = run.meta;
+      } else {
+        scoutMeta = {
+          triggered: false,
+          multimodal_assist: true,
+          ok: false,
+          model_used: null,
+          fallback_level: 0,
+          fallback_reasons: [],
+          timed_out: false,
+          duration_ms: 0,
+          error: input.use_scout === false ? 'skipped by use_scout=false' : 'review_scout disabled',
+        };
+      }
+      multimodalUnreviewed = !l4Ok;
+
+      const primaryPrompt = buildReviewPrompt({
+        workspaceDir,
+        mode,
+        content,
+        targetPaths,
+        focusAreas,
+        strictness,
+        diffText,
+        scoutEvidence: multimodalEvidence,
+        multimodalNote: multimodalUnreviewed ? unreviewedPromptNote : '',
+      });
+
+      const primaryTextTier = tiers[0] || cfg.critic;
+      const criticFallbacks = tiers.slice(1);
+      seq = await runTierSequence({
+        tiers: [primaryTextTier],
+        prompt: primaryPrompt,
+        mode: 'review',
+        workspaceDir,
+        server,
+        cfg,
+        taskId: task.id,
+        files: [],
+        preferPaid,
+        deadlineAt,
+        signal,
+        idleTimeoutSec,
+        onProgress,
+      });
+
+      if (!seq.ok && criticFallbacks.length > 0) {
+        const primarySeq = seq;
+        const primaryFailureReasons =
+          Array.isArray(primarySeq.fallbackReasons) && primarySeq.fallbackReasons.length > 0
+            ? [...primarySeq.fallbackReasons]
+            : [`glm_text_primary_failed: ${buildFailureSummary(primarySeq.failure, primarySeq.fallbackReasons)}`];
+        const fallbackPrompt = buildReviewPrompt({
+          workspaceDir,
+          mode,
+          content,
+          targetPaths,
+          focusAreas,
+          strictness,
+          diffText,
+          scoutEvidence: multimodalEvidence,
+          attachmentFiles: existingAssetFiles,
+          multimodalNote: '',
+        });
+        const fallbackSeq = await runTierSequence({
+          tiers: criticFallbacks,
+          prompt: fallbackPrompt,
+          mode: 'review',
+          workspaceDir,
+          server,
+          cfg,
+          taskId: task.id,
+          files: existingAssetFiles,
+          levelOffset: 1,
+          preferPaid,
+          deadlineAt,
+          signal,
+          idleTimeoutSec,
+          onProgress,
+        });
+        seq = {
+          ...fallbackSeq,
+          attempts: [...primarySeq.attempts, ...fallbackSeq.attempts],
+          fallbackReasons: [
+            ...primaryFailureReasons,
+            ...(Array.isArray(fallbackSeq.fallbackReasons) ? fallbackSeq.fallbackReasons : []),
+          ],
+        };
+        if (fallbackSeq.ok) {
+          const noAssetsRequested = classification.allAssets.length === 0;
+          if (unresolvedFiles.length === 0 && (existingAssetFiles.length > 0 || noAssetsRequested)) {
+            multimodalUnreviewed = false;
+          }
+        }
+      }
+    } else {
+      if (shouldUseScout) {
+        const run = await runScout({ multimodalAssist: false, files: [] });
+        if (run.ok) scoutEvidence = run.text;
+        scoutMeta = run.meta;
+      }
+
+      prompt = buildReviewPrompt({
+        workspaceDir,
+        mode,
+        content,
+        targetPaths,
+        focusAreas,
+        strictness,
+        diffText,
+        scoutEvidence,
+      });
+
+      seq = await runTierSequence({
+        tiers,
+        prompt,
+        mode: 'review',
         workspaceDir,
         server,
         cfg,
@@ -5278,50 +5961,7 @@ export function createRouter(deps = {}) {
         idleTimeoutSec,
         onProgress,
       });
-      scoutAttempts.push(...scoutSeq.attempts);
-      const scoutText = scoutSeq.ok ? scoutSeq.parsed.text.trim() : '';
-      const scoutOk = Boolean(scoutSeq.ok && scoutText);
-      if (scoutOk) {
-        scoutEvidence = scoutText;
-      }
-      scoutMeta = {
-        triggered: true,
-        ok: scoutOk,
-        model_used: scoutSeq.ok ? scoutSeq.spec : (scoutSeq.failure?.spec ?? null),
-        fallback_level: scoutSeq.ok ? scoutSeq.level : (scoutSeq.failure?.level ?? 0),
-        fallback_reasons: scoutSeq.fallbackReasons,
-        timed_out: Boolean(!scoutSeq.ok && scoutSeq.failure?.result?.timedOut),
-        duration_ms: Math.max(0, nowFn() - scoutStartedAt),
-        error: scoutOk ? null : buildFailureSummary(scoutSeq.failure, scoutSeq.fallbackReasons),
-      };
     }
-
-    const prompt = buildReviewPrompt({
-      workspaceDir,
-      mode,
-      content,
-      targetPaths,
-      focusAreas,
-      strictness,
-      diffText,
-      scoutEvidence,
-    });
-
-    const seq = await runTierSequence({
-      tiers,
-      prompt,
-      mode: 'review',
-      workspaceDir,
-      server,
-      cfg,
-      taskId: task.id,
-      preferPaid,
-      deadlineAt,
-      signal,
-      idleTimeoutSec,
-      onProgress,
-    });
-
     const combinedAttempts = [...scoutAttempts, ...seq.attempts];
     const durationMs = Math.max(0, nowFn() - startedAt);
     const cancelled = Boolean(seq.cancelled);
@@ -5347,10 +5987,29 @@ export function createRouter(deps = {}) {
           summary: rawText,
         };
 
+    if (unresolvedFiles.length > 0) multimodalUnreviewed = true;
+    const unresolvedBlindSpot =
+      unresolvedFiles.length > 0
+        ? `多模态附件未找到或无法读取（${unresolvedFiles.join(', ')}），相关多模态内容未评审`
+        : '';
+    if (multimodalUnreviewed) {
+      if (!Array.isArray(parsedReview.blind_spots)) parsedReview.blind_spots = [];
+      if (unresolvedBlindSpot && !parsedReview.blind_spots.includes(unresolvedBlindSpot)) {
+        parsedReview.blind_spots.push(unresolvedBlindSpot);
+      }
+      if (!parsedReview.blind_spots.includes(unreviewedReason)) {
+        parsedReview.blind_spots.push(unreviewedReason);
+      }
+      if (!String(parsedReview.summary || '').includes(unreviewedTag)) {
+        parsedReview.summary = `${unreviewedTag} ${parsedReview.summary || ''}`.trim();
+      }
+    }
+
     const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
     const extraParts = [];
     if (scoutMeta) {
-      extraParts.push(`## L4 Review Scout\n${JSON.stringify(scoutMeta, null, 2)}${scoutEvidence ? `\n\n### L4 Evidence Pack\n${scoutEvidence}` : ''}`);
+      const loggedEvidence = multimodalEvidence || scoutEvidence;
+      extraParts.push(`## L4 Review Scout\n${JSON.stringify(scoutMeta, null, 2)}${loggedEvidence ? `\n\n### L4 Evidence Pack\n${loggedEvidence}` : ''}`);
     }
     if (diffText) {
       extraParts.push(`## captured git diff\n${diffText}`);
@@ -5366,6 +6025,11 @@ export function createRouter(deps = {}) {
         diff_ref: diffRef || null,
         target_paths: targetPaths,
         focus_areas: focusAreas,
+        attachments: classification.allAssets,
+        existing_asset_files: existingAssetFiles,
+        review_route: classification.route,
+        multimodal_unreviewed: multimodalUnreviewed,
+        multimodal_classification: classification,
         server,
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
@@ -5375,6 +6039,8 @@ export function createRouter(deps = {}) {
         fallback_level: fallbackLevel,
         fallback_reasons: seq.fallbackReasons,
         scout: scoutMeta,
+        scout_runs: scoutRuns,
+        multimodal_assist_scout: multimodalScoutMeta,
       },
       request: prompt,
       attempts: combinedAttempts,
@@ -5420,6 +6086,8 @@ export function createRouter(deps = {}) {
         blocking_issues: parsedReview.blocking_issues,
         blind_spots: parsedReview.blind_spots,
         alternative_approach: parsedReview.alternative_approach,
+        review_route: classification.route,
+        multimodal_unreviewed: multimodalUnreviewed,
       },
     });
 
@@ -5443,6 +6111,8 @@ export function createRouter(deps = {}) {
       alternative_approach: parsedReview.alternative_approach,
       summary,
       parsed_json: parsedReview.parsed,
+      review_route: classification.route,
+      multimodal_unreviewed: multimodalUnreviewed,
       log_path: logPath,
       raw_log_path: logPath,
       session_id: finalSessionId,
@@ -6534,7 +7204,14 @@ export function createRouter(deps = {}) {
         single_chain: describeChain(cfg.coder.single_chain),
         multi_chain: describeChain(cfg.coder.multi_chain),
       },
-      critic: describeTier(cfg.critic, 0, 'critic'),
+      critic: {
+        ...describeTier(cfg.critic, 0, 'critic'),
+        multimodal: describeTier(
+          cfg.critic.multimodal || DEFAULT_CRITIC.multimodal,
+          0,
+          'critic_multimodal',
+        ),
+      },
       review_scout: {
         ...describeTier(cfg.review_scout, 0, 'review_scout'),
         enabled: cfg.review_scout.enabled !== false,
