@@ -139,7 +139,7 @@
       },
       {
         "name": "coder_fast_multi_2_glm_paid",
-        "model": "opencode-go/glm-5.1#low",
+        "model": "opencode-go/glm-5.3-flash#low",
         "timeout_sec": 180
       }
     ]
