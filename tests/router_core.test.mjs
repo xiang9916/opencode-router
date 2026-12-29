@@ -272,7 +272,7 @@ test('shipped router-config.json matches the verified model configuration', () =
   );
   assert.deepEqual(
     cfg.coder_fast.multi_chain.map((e) => formatModelSpec(e.model, e.variant)),
-    ['opencode-go/deepseek-v4.1-flash#low', 'opencode-go/glm-5.1#low'],
+    ['opencode-go/deepseek-v4.1-flash#low', 'opencode-go/glm-5.3-flash#low'],
   );
   assert.equal(cfg.sync_deadline_sec, 150);
   assert.equal(cfg.idle_timeout_sec, 60);
@@ -4527,7 +4527,7 @@ test('warm server detection and --server args; coder_fast profile selects its ow
       execCommand: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     },
   );
-  assert.deepEqual(direct, { online: true, url: warmUrl, mode: 'warm-server' });
+  assert.deepEqual(direct, { online: true, url: warmUrl, mode: 'warm-server', password: null });
   assert.ok(probes.includes(warmUrl));
 
   const dir = makeTmpDir();

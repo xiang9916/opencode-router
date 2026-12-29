@@ -172,7 +172,7 @@ export const DEFAULT_CODER_FAST = {
     },
     {
       name: 'coder_fast_multi_2_glm_paid',
-      model: 'opencode-go/glm-5.1#low',
+      model: 'opencode-go/glm-5.3-flash#low',
       timeout_sec: 180,
     },
   ],
@@ -2234,16 +2234,44 @@ function parseServiceStatusUrl(text) {
 }
 
 /**
+ * Sanitizes hot-server info for logs/status/returned JSON (never exposes passwords).
+ */
+export function sanitizeServerInfo(server) {
+  return {
+    online: Boolean(server?.online),
+    url: server?.url ?? null,
+    mode: server?.mode || 'standalone',
+  };
+}
+
+function readWarmServerState(logDir) {
+  try {
+    const raw = fs.readFileSync(path.join(logDir, 'warm-server.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // missing or invalid state is non-fatal
+  }
+  return null;
+}
+
+/**
  * Detects whether a hot OpenCode server is available.
  *  1. custom `config.opencode_server_url` reachable -> custom-server
  *  2. `opencode service status` prints an http:// URL -> background-service
- *  3. otherwise -> standalone
+ *  3. warm server (saved auth state or auto-start) -> warm-server
+ *  4. otherwise -> standalone
  */
 export async function detectHotServer(config, deps = {}) {
   const probe = deps.probeUrl || probeUrl;
   const exec = deps.execCommand || execShellCommand;
   const env = deps.env || {};
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const logDirRaw =
+    typeof config?.log_dir === 'string' && config.log_dir.trim()
+      ? config.log_dir
+      : DEFAULT_LOG_DIR;
+  const logDir = path.resolve(expandHome(logDirRaw));
 
   const customUrl = config?.opencode_server_url;
   if (typeof customUrl === 'string' && customUrl.trim()) {
@@ -2256,6 +2284,20 @@ export async function detectHotServer(config, deps = {}) {
     if (reachable) {
       return { online: true, url: customUrl.trim(), mode: 'custom-server' };
     }
+  }
+
+  try {
+    const res = await exec('opencode service status', {
+      timeoutSec: SERVICE_STATUS_TIMEOUT_MS / 1000,
+      env,
+    });
+    const combined = `${res?.stdout || ''}\n${res?.stderr || ''}`;
+    const url = parseServiceStatusUrl(combined);
+    if (url) {
+      return { online: true, url, mode: 'background-service' };
+    }
+  } catch {
+    // ignore; continue to warm server / standalone
   }
 
   const warmRaw =
@@ -2275,104 +2317,112 @@ export async function detectHotServer(config, deps = {}) {
   );
   const warmUrl = `http://${warmHost}:${warmPort}`;
   const warmDisabledByEnv = parseEnvFlag(process.env.OPENCODE_ROUTER_DISABLE_WARM_SERVER) === true;
-  const canAutoStartWarm =
-    warmEnabled &&
-    warmAutoStart &&
-    !warmDisabledByEnv &&
-    (!deps.execCommand || typeof deps.spawnWarmServer === 'function');
 
   if (warmEnabled && !warmDisabledByEnv) {
+    const saved = readWarmServerState(logDir);
+    const hasSavedAuth =
+      saved &&
+      typeof saved === 'object' &&
+      saved.url === warmUrl &&
+      typeof saved.password === 'string' &&
+      saved.password.length > 0;
+
     let reachable = false;
     try {
       reachable = Boolean(await probe(warmUrl, SERVER_PROBE_TIMEOUT_MS));
     } catch {
       reachable = false;
     }
-    if (reachable) {
-      return { online: true, url: warmUrl, mode: 'warm-server' };
+
+    if (reachable && (deps.probeUrl || hasSavedAuth)) {
+      return {
+        online: true,
+        url: warmUrl,
+        mode: 'warm-server',
+        password: saved?.password || null,
+      };
     }
-  }
 
-  try {
-    const res = await exec('opencode service status', {
-      timeoutSec: SERVICE_STATUS_TIMEOUT_MS / 1000,
-      env,
-    });
-    const combined = `${res?.stdout || ''}\n${res?.stderr || ''}`;
-    const url = parseServiceStatusUrl(combined);
-    if (url) {
-      return { online: true, url, mode: 'background-service' };
-    }
-  } catch {
-    // ignore; continue to warm server auto-start / standalone
-  }
+    const spawnWarm =
+      typeof deps.spawnWarmServer === 'function'
+        ? deps.spawnWarmServer
+        : typeof deps.spawn === 'function'
+          ? deps.spawn
+          : null;
+    const canAutoStartWarm =
+      warmAutoStart && (spawnWarm || (!deps.execCommand && !deps.probeUrl));
 
-  if (canAutoStartWarm) {
-    try {
-      const spawnWarm =
-        typeof deps.spawnWarmServer === 'function' ? deps.spawnWarmServer : deps.spawn || spawn;
-      const child = spawnWarm(
-        'opencode',
-        ['serve', '--hostname', warmHost, '--port', String(warmPort)],
-        {
-          detached: true,
-          stdio: 'ignore',
-          env: buildChildEnv(env),
-        },
-      );
+    if (!reachable && canAutoStartWarm) {
       try {
-        child?.unref?.();
-      } catch {
-        /* ignore */
-      }
-      try {
-        child?.on?.('error', () => {});
-      } catch {
-        /* ignore */
-      }
-
-      let elapsed = 0;
-      while (elapsed < startupTimeoutMs) {
-        const step = Math.min(150, Math.max(1, startupTimeoutMs - elapsed));
-        await wait(step);
-        elapsed += step;
-        let reachable = false;
+        const spawnFn = spawnWarm || spawn;
+        const password = crypto.randomBytes(24).toString('base64url');
+        const child = spawnFn(
+          'opencode',
+          ['serve', '--hostname', warmHost, '--port', String(warmPort)],
+          {
+            detached: true,
+            stdio: 'ignore',
+            env: buildChildEnv({
+              ...env,
+              OPENCODE_SERVER_PASSWORD: password,
+              OPENCODE_PASSWORD: password,
+            }),
+          },
+        );
         try {
-          reachable = Boolean(await probe(warmUrl, SERVER_PROBE_TIMEOUT_MS));
+          child?.unref?.();
         } catch {
-          reachable = false;
+          /* ignore */
         }
-        if (reachable) {
-          const logDirRaw =
-            typeof config?.log_dir === 'string' && config.log_dir.trim()
-              ? config.log_dir
-              : DEFAULT_LOG_DIR;
-          const logDir = path.resolve(expandHome(logDirRaw));
+        try {
+          child?.on?.('error', () => {});
+        } catch {
+          /* ignore */
+        }
+
+        let elapsed = 0;
+        while (elapsed < startupTimeoutMs) {
+          const step = Math.min(150, Math.max(1, startupTimeoutMs - elapsed));
+          await wait(step);
+          elapsed += step;
+          let ready = false;
           try {
-            fs.mkdirSync(logDir, { recursive: true });
-            fs.writeFileSync(
-              path.join(logDir, 'warm-server.json'),
-              JSON.stringify(
-                {
-                  url: warmUrl,
-                  host: warmHost,
-                  port: warmPort,
-                  pid: child?.pid ?? null,
-                  started_at: new Date().toISOString(),
-                },
-                null,
-                2,
-              ),
-              'utf8',
-            );
+            ready = Boolean(await probe(warmUrl, SERVER_PROBE_TIMEOUT_MS));
           } catch {
-            /* non-fatal */
+            ready = false;
           }
-          return { online: true, url: warmUrl, mode: 'warm-server' };
+          if (ready) {
+            try {
+              fs.mkdirSync(logDir, { recursive: true });
+              const statePath = path.join(logDir, 'warm-server.json');
+              fs.writeFileSync(
+                statePath,
+                JSON.stringify(
+                  {
+                    url: warmUrl,
+                    pid: child?.pid ?? null,
+                    password,
+                    started_at: new Date().toISOString(),
+                  },
+                  null,
+                  2,
+                ),
+                { encoding: 'utf8', mode: 0o600 },
+              );
+              try {
+                fs.chmodSync(statePath, 0o600);
+              } catch {
+                /* non-fatal */
+              }
+            } catch {
+              /* non-fatal */
+            }
+            return { online: true, url: warmUrl, mode: 'warm-server', password };
+          }
         }
+      } catch {
+        // warm server auto-start failure is non-fatal
       }
-    } catch {
-      // warm server auto-start failure is non-fatal
     }
   }
 
@@ -3446,7 +3496,7 @@ export function createRouter(deps = {}) {
   const configPath = deps.configPath || process.env.OPENCODE_ROUTER_CONFIG || DEFAULT_CONFIG_PATH;
   const hasInjectedServerDeps = Boolean(deps.execCommand || deps.runShell || deps.spawn || deps.detectServer);
   const serverDeps = {
-    probeUrl: probeUrlImpl,
+    ...(deps.probeUrl ? { probeUrl: deps.probeUrl } : {}),
     execCommand: execCommandImpl,
     ...(deps.spawnWarmServer ? { spawnWarmServer: deps.spawnWarmServer } : {}),
     ...(!hasInjectedServerDeps ? { spawnWarmServer: spawnImpl } : {}),
@@ -3498,7 +3548,11 @@ export function createRouter(deps = {}) {
             raw.online === undefined
               ? mode === 'custom-server' || mode === 'background-service'
               : Boolean(raw.online);
-          return { online, url: raw.url ?? null, mode };
+          const info = { online, url: raw.url ?? null, mode };
+          if (mode === 'warm-server' && typeof raw.password === 'string' && raw.password) {
+            info.password = raw.password;
+          }
+          return info;
         }
       } catch {
         // fall through to standalone
@@ -3886,6 +3940,7 @@ export function createRouter(deps = {}) {
     args,
     workspaceDir,
     timeoutSec,
+    env = {},
     signal = null,
     idleTimeoutSec = 0,
     onProgress = null,
@@ -3924,7 +3979,7 @@ export function createRouter(deps = {}) {
             return normalizeExecResult(
               await runProcessImpl('opencode', args, {
                 cwd: workspaceDir,
-                env: buildChildEnv({}),
+                env: buildChildEnv(env),
                 timeoutMs: effectiveTimeoutSec * 1000,
                 timeoutSec: effectiveTimeoutSec,
                 timeout_sec: effectiveTimeoutSec,
@@ -3954,7 +4009,7 @@ export function createRouter(deps = {}) {
             args,
             cwd: workspaceDir,
             timeoutSec: effectiveTimeoutSec,
-            env: {},
+            env,
             idleTimeoutSec,
             signal,
             onProgress,
@@ -4146,6 +4201,10 @@ export function createRouter(deps = {}) {
         const requestedTierFiles = Array.isArray(tier.files) ? tier.files : files;
         const tierFiles = isTextOnlyModel(tier.model) ? [] : requestedTierFiles;
         const args = buildRunArgs(mode, spec, server, prompt, sessionId, tierFiles);
+        const callEnv =
+          server?.mode === 'warm-server' && server.password
+            ? { OPENCODE_PASSWORD: server.password }
+            : {};
         const baseTimeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 600;
         const timeoutSec = deadlineAt !== null ? Math.min(baseTimeoutSec, remainingSec) : baseTimeoutSec;
         if (taskId) {
@@ -4163,6 +4222,7 @@ export function createRouter(deps = {}) {
             args,
             workspaceDir,
             timeoutSec,
+            env: callEnv,
             signal,
             idleTimeoutSec,
             onProgress,
@@ -4388,6 +4448,7 @@ export function createRouter(deps = {}) {
               args: checkArgs,
               workspaceDir,
               timeoutSec: checkTimeoutSec,
+              env: callEnv,
               signal,
               idleTimeoutSec,
               onProgress,
@@ -4646,7 +4707,7 @@ export function createRouter(deps = {}) {
         profile: profileOverride,
         target_paths: targetPaths,
         max_chars: maxChars,
-        server,
+        server: sanitizeServerInfo(server),
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
         model_used: modelUsed,
@@ -5073,7 +5134,7 @@ export function createRouter(deps = {}) {
         allowed_files: allowedFiles,
         verify_command: verifyCommand || null,
         review_after_verify: reviewAfterVerify,
-        server,
+        server: sanitizeServerInfo(server),
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
         timed_out: timedOut,
@@ -5400,7 +5461,7 @@ export function createRouter(deps = {}) {
         direct_exit_code: exitCode,
         direct_timed_out: Boolean(direct?.timedOut),
         direct_duration_ms: direct?.durationMs ?? null,
-        server,
+        server: sanitizeServerInfo(server),
         status,
         source,
         escalated,
@@ -6030,7 +6091,7 @@ export function createRouter(deps = {}) {
         review_route: classification.route,
         multimodal_unreviewed: multimodalUnreviewed,
         multimodal_classification: classification,
-        server,
+        server: sanitizeServerInfo(server),
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
         verdict: parsedReview.verdict,
@@ -7171,7 +7232,7 @@ export function createRouter(deps = {}) {
       status: 'ok',
       opencode_connected: Boolean(server.online || versionAvailable),
       opencode_version: opencodeVersion,
-      hot_server: server,
+      hot_server: sanitizeServerInfo(server),
       config_path: path.resolve(expandHome(configPath)),
       routing_policy: cfg.routing_policy,
       concurrency: cfg.concurrency,
@@ -7192,7 +7253,7 @@ export function createRouter(deps = {}) {
       },
       max_output_chars: cfg.max_output_chars,
       log_dir: cfg.log_dir,
-      server,
+      server: sanitizeServerInfo(server),
       verify: { ...cfg.verify },
       explore: {
         ...describeTier(cfg.explore, 0, 'explore'),
