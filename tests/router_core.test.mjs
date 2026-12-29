@@ -21,16 +21,20 @@ import {
   looksLikeShellCommand,
   parseOpenCodeJsonOutput,
   parseReviewJson,
+  readFreeTierCooldown,
+  readProcStartTime,
+  resolveConversationKey,
   createNdjsonProgressTracker,
   extractNdjsonProgress,
   runOpenCodeProcess,
   runProcess,
+  stripModelVariant,
   truncateOutput,
   validateDisjointAllowedFiles,
   writeFreeTierCooldown,
   writeFullLog,
 } from '../scripts/router_core.mjs';
-import { buildSessionTopology, buildTopology } from '../scripts/router_state.mjs';
+import { buildSessionTopology, buildTopology, createStateStore } from '../scripts/router_state.mjs';
 import { parseCliArgs } from '../scripts/router_cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -368,12 +372,31 @@ test('formatModelSpec handles variants without double #', () => {
   );
   assert.equal(
     formatModelSpec('opencode-go/deepseek-v4.1-flash#low', ''),
-    'opencode-go/deepseek-v4.1-flash#low',
+    'opencode-go/deepseek-v4.1-flash',
   );
   assert.equal(
     formatModelSpec('opencode-go/deepseek-v4.1-flash#low', 'high'),
-    'opencode-go/deepseek-v4.1-flash#low',
+    'opencode-go/deepseek-v4.1-flash#high',
   );
+});
+
+test('stripModelVariant and formatModelSpec strip, replace, and preserve #variant correctly', () => {
+  assert.equal(stripModelVariant('opencode-go/hy4-flash#medium'), 'opencode-go/hy4-flash');
+  assert.equal(stripModelVariant('opencode-go/hy4-flash'), 'opencode-go/hy4-flash');
+  assert.equal(stripModelVariant(null), '');
+  assert.equal(stripModelVariant(undefined), '');
+
+  // Strip embedded #medium when variant is '' or null.
+  assert.equal(formatModelSpec('opencode-go/hy4-flash#medium', ''), 'opencode-go/hy4-flash');
+  assert.equal(formatModelSpec('opencode-go/hy4-flash#medium', null), 'opencode-go/hy4-flash');
+
+  // Replace embedded #medium when an explicit variant is passed.
+  assert.equal(formatModelSpec('opencode-go/hy4-flash#medium', 'low'), 'opencode-go/hy4-flash#low');
+  assert.equal(formatModelSpec('opencode-go/hy4-flash#medium', 'high'), 'opencode-go/hy4-flash#high');
+
+  // Preserve the model (including any embedded variant) when variant is undefined.
+  assert.equal(formatModelSpec('opencode-go/hy4-flash#medium', undefined), 'opencode-go/hy4-flash#medium');
+  assert.equal(formatModelSpec('opencode-go/hy4-flash', undefined), 'opencode-go/hy4-flash');
 });
 
 test('loadConfig hot-reloads from disk and expands ~ in log_dir', () => {
@@ -865,7 +888,11 @@ test('routeExplore free-tier limit arms global cooldown, skips free tiers, and r
     now: () => clock,
   });
 
-  const first = await router.routeExplore({ workspace_dir: dir, question: 'first' });
+  const first = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'first',
+    conversation_id: 'global',
+  });
   assert.equal(first.status, 'ok');
   assert.equal(first.model_used, 'opencode-go/hy4-flash#high');
   assert.equal(first.fallback_level, 2);
@@ -886,7 +913,11 @@ test('routeExplore free-tier limit arms global cooldown, skips free tiers, and r
   assert.equal(cooldownData.retry_after_ms, 4331000);
 
   calls.length = 0;
-  const second = await router.routeExplore({ workspace_dir: dir, question: 'second' });
+  const second = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'second',
+    conversation_id: 'global',
+  });
   assert.equal(second.status, 'ok');
   assert.equal(second.model_used, 'opencode-go/hy4-flash#high');
   assert.equal(second.fallback_level, 2);
@@ -897,7 +928,11 @@ test('routeExplore free-tier limit arms global cooldown, skips free tiers, and r
   clock = cooldownData.until + 1000;
   freeLimited = false;
   calls.length = 0;
-  const third = await router.routeExplore({ workspace_dir: dir, question: 'third' });
+  const third = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'third',
+    conversation_id: 'global',
+  });
   assert.equal(third.status, 'ok');
   assert.equal(third.model_used, 'opencode/hy4-flash-free#high');
   assert.equal(third.fallback_level, 0);
@@ -3993,6 +4028,7 @@ test('MCP notifications/cancelled aborts in-flight tools/call, kills child proce
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
     warm_server: { enabled: false, auto_start: false },
+    auto_background_on_sync_deadline: false,
   });
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
@@ -4138,6 +4174,7 @@ test('shared sync_deadline_sec caps primary plus fallback attempt budget', async
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
     sync_deadline_sec: 10,
+    auto_background_on_sync_deadline: false,
     explore: {
       model: 'opencode-go/hy4-flash',
       variant: 'none',
@@ -4455,6 +4492,7 @@ test('taskSemaphore wait is bounded by sync_deadline_sec', async () => {
   const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
     sync_deadline_sec: 1.5,
+    auto_background_on_sync_deadline: false,
     concurrency: { max_parallel_tasks: 1 },
     fallback_chain: [],
     explore: {
@@ -4514,9 +4552,11 @@ test('taskSemaphore wait is bounded by sync_deadline_sec', async () => {
 test('warm server detection and --server args; coder_fast profile selects its own chain', async () => {
   const warmUrl = 'http://127.0.0.1:4099';
   const probes = [];
+  const dir = makeTmpDir();
   const direct = await detectHotServer(
     {
       opencode_server_url: 'http://127.0.0.1:9',
+      log_dir: path.join(dir, 'logs'),
       warm_server: { enabled: true, auto_start: false, host: '127.0.0.1', port: 4099, startup_timeout_ms: 100 },
     },
     {
@@ -4530,7 +4570,6 @@ test('warm server detection and --server args; coder_fast profile selects its ow
   assert.deepEqual(direct, { online: true, url: warmUrl, mode: 'warm-server', password: null });
   assert.ok(probes.includes(warmUrl));
 
-  const dir = makeTmpDir();
   const { configPath } = writeConfig(dir, {
     opencode_server_url: 'http://127.0.0.1:9',
     warm_server: { enabled: true, auto_start: false, host: '127.0.0.1', port: 4099, startup_timeout_ms: 100 },
@@ -4701,7 +4740,11 @@ test('prefer_paid skips free tiers, extended go-active cooldown differs from sta
     now: () => fixedNow,
   });
   const cooldownFile = path.join(cooldownDir, 'logs', '.free-tier-cooldown.json');
-  const standardRes = await cooldownRouter.routeExplore({ question: 'standard limit', workspace_dir: cooldownDir });
+  const standardRes = await cooldownRouter.routeExplore({
+    question: 'standard limit',
+    workspace_dir: cooldownDir,
+    conversation_id: 'global',
+  });
   assert.equal(standardRes.status, 'ok');
   const standardData = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
   assert.equal(standardData.duration_ms, 1800 * 1000);
@@ -4709,7 +4752,11 @@ test('prefer_paid skips free tiers, extended go-active cooldown differs from sta
 
   fs.rmSync(cooldownFile, { force: true });
   mode = 'go-active';
-  const goActiveRes = await cooldownRouter.routeExplore({ question: 'go active limit', workspace_dir: cooldownDir });
+  const goActiveRes = await cooldownRouter.routeExplore({
+    question: 'go active limit',
+    workspace_dir: cooldownDir,
+    conversation_id: 'global',
+  });
   assert.equal(goActiveRes.status, 'ok');
   const goActiveData = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
   assert.equal(goActiveData.duration_ms, 7200 * 1000);
@@ -4770,4 +4817,841 @@ test('routerTask and routerRecentTasks retrieve completed tasks across router re
   const recentAll = router2.routerRecentTasks({ limit: 5 });
   assert.equal(recentAll.length, 2);
   assert.deepEqual(recentAll.map((t) => t.id).sort(), [firstTask.id, secondTask.id].sort());
+});
+
+test('variant_unavailable strips #medium from model and caches unavailable variant across calls', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    explore: {
+      model: 'opencode-go/hy4-flash#medium',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      single_chain: [
+        {
+          name: 'explore_variant_model',
+          model: 'opencode-go/hy4-flash#medium',
+          variant: 'medium',
+          reasoning_effort: 'medium',
+          timeout_sec: 300,
+          max_context_hint: 983040,
+          free: false,
+        },
+      ],
+    },
+    fallback_chain: [],
+  });
+  const rawVariant = ndjson([errorEvent('Variant unavailable for opencode-go/hy4-flash#medium')]);
+  const rawOk = ndjson([textEvent('BASE_MODEL_OK'), stepFinishEvent()]);
+  const calls = [];
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    calls.push(spec);
+    if (spec === 'opencode-go/hy4-flash#medium') return { stdout: rawVariant, exitCode: 1 };
+    return { stdout: rawOk, exitCode: 0 };
+  });
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+
+  const first = await router.routeExplore({ workspace_dir: dir, question: 'first variant call' });
+  assert.equal(first.status, 'ok');
+  assert.equal(first.model_used, 'opencode-go/hy4-flash');
+  assert.deepEqual(calls, ['opencode-go/hy4-flash#medium', 'opencode-go/hy4-flash']);
+
+  const cacheFile = path.join(dir, 'logs', '.variant-unavailable-cache.json');
+  assert.ok(fs.existsSync(cacheFile), 'variant unavailable cache file should be written');
+  const cacheData = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.ok(cacheData.entries && cacheData.entries['opencode-go/hy4-flash#medium']);
+  assert.ok(Number.isFinite(cacheData.entries['opencode-go/hy4-flash#medium'].until));
+
+  calls.length = 0;
+  const second = await router.routeExplore({ workspace_dir: dir, question: 'second variant call' });
+  assert.equal(second.status, 'ok');
+  assert.equal(second.model_used, 'opencode-go/hy4-flash');
+  assert.deepEqual(
+    calls,
+    ['opencode-go/hy4-flash'],
+    'cached unavailable variant should skip the failed #medium retry and call the stripped model directly',
+  );
+  assert.ok(second.fallback_reasons.some((r) => /variant_unavailable cached/i.test(r)));
+});
+
+test('conversation-scoped free->paid switching isolates conversations and keeps global cooldown compatible', async () => {
+  assert.equal(resolveConversationKey({ conversation_id: 'conv-A' }), 'conv-A');
+  assert.equal(resolveConversationKey({ conversation_id: '  conv-trim  ' }), 'conv-trim');
+  assert.equal(resolveConversationKey({}, { defaultConversationId: 'conv-default' }), 'conv-default');
+  assert.equal(resolveConversationKey({ conversation_id: 'global' }), 'global');
+
+  const dir = makeTmpDir();
+  const chain = [
+    {
+      name: 'explore_free',
+      model: 'opencode/hy4-flash-free',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: true,
+    },
+    {
+      name: 'explore_paid',
+      model: 'opencode-go/hy4-flash',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: false,
+    },
+  ];
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+    fallback_chain: [],
+  });
+  const rawGoActive = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_conv_go',
+      error: {
+        type: 'provider.go-active',
+        message: 'OpenCode Go is active. Switch to an OpenCode Go model to keep going.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'FreeLimitGoActiveError',
+              message: 'Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model to keep going...',
+            },
+          }),
+        },
+        retryAfterMs: 4331000,
+      },
+    },
+  ]);
+  const rawFreeOk = ndjson([textEvent('CONV_FREE_OK'), stepFinishEvent()]);
+  const rawPaidOk = ndjson([textEvent('CONV_PAID_OK'), stepFinishEvent()]);
+  const calls = [];
+  let freeShouldFail = true;
+  const fakeSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    calls.push(spec);
+    if (spec.startsWith('opencode/')) {
+      if (freeShouldFail) return { stdout: rawGoActive, exitCode: 1 };
+      return { stdout: rawFreeOk, exitCode: 0 };
+    }
+    return { stdout: rawPaidOk, exitCode: 0 };
+  });
+  const fixedNow = 1767400000000;
+  const router = createRouter({
+    configPath,
+    spawn: fakeSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    now: () => fixedNow,
+  });
+
+  const a1 = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'conversation A first call',
+    conversation_id: 'conv-A',
+  });
+  assert.equal(a1.status, 'ok');
+  assert.equal(a1.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(calls, ['opencode/hy4-flash-free#medium', 'opencode-go/hy4-flash#medium']);
+
+  const cooldownFile = path.join(dir, 'logs', '.free-tier-cooldown.json');
+  const firstData = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+  assert.ok(firstData.conversations && firstData.conversations['conv-A']);
+  assert.equal(firstData.conversations['conv-A'].until, fixedNow + 86400 * 1000);
+  assert.equal(firstData.until, undefined, 'conversation cooldown must not arm the global top-level entry');
+
+  calls.length = 0;
+  const a2 = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'conversation A second call',
+    conversation_id: 'conv-A',
+  });
+  assert.equal(a2.status, 'ok');
+  assert.equal(a2.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(calls, ['opencode-go/hy4-flash#medium'], 'conversation A should skip free after switching to paid');
+  assert.ok(a2.fallback_reasons.some((r) => /cooldown/i.test(r)));
+
+  calls.length = 0;
+  freeShouldFail = false;
+  const b1 = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'conversation B first call',
+    conversation_id: 'conv-B',
+  });
+  assert.equal(b1.status, 'ok');
+  assert.equal(b1.model_used, 'opencode/hy4-flash-free#medium');
+  assert.deepEqual(calls, ['opencode/hy4-flash-free#medium'], 'conversation B must still try free first');
+
+  // Global fallback remains backward-compatible with the legacy top-level cooldown shape.
+  const globalDir = makeTmpDir();
+  const { configPath: globalConfigPath } = writeConfig(globalDir, {
+    sync_deadline_sec: 0,
+    free_tier_cooldown_sec: 1800,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+    fallback_chain: [],
+  });
+  const rawFreeLimit = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_global_free_limit',
+      error: {
+        type: 'provider.free-limit',
+        message: 'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached...' },
+          }),
+        },
+      },
+    },
+  ]);
+  const globalCalls = [];
+  let globalFreeFail = true;
+  const globalSpawn = makeFakeSpawn((call) => {
+    const spec = modelFromArgs(call.args);
+    globalCalls.push(spec);
+    if (spec.startsWith('opencode/')) {
+      if (globalFreeFail) return { stdout: rawFreeLimit, exitCode: 1 };
+      return { stdout: rawFreeOk, exitCode: 0 };
+    }
+    return { stdout: rawPaidOk, exitCode: 0 };
+  });
+  const globalNow = 1767500000000;
+  const globalRouter = createRouter({
+    configPath: globalConfigPath,
+    spawn: globalSpawn,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    now: () => globalNow,
+  });
+  const g1 = await globalRouter.routeExplore({
+    workspace_dir: globalDir,
+    question: 'global fallback first',
+    conversation_id: 'global',
+  });
+  assert.equal(g1.status, 'ok');
+  assert.equal(g1.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(globalCalls, ['opencode/hy4-flash-free#medium', 'opencode-go/hy4-flash#medium']);
+  const globalCooldownFile = path.join(globalDir, 'logs', '.free-tier-cooldown.json');
+  const globalData = JSON.parse(fs.readFileSync(globalCooldownFile, 'utf8'));
+  assert.equal(globalData.until, globalNow + 1800 * 1000);
+  assert.equal(globalData.duration_ms, 1800 * 1000);
+  const globalCooldown = readFreeTierCooldown(path.join(globalDir, 'logs'));
+  assert.equal(globalCooldown.until, globalNow + 1800 * 1000);
+  assert.equal(globalCooldown.duration_ms, 1800 * 1000);
+
+  globalCalls.length = 0;
+  globalFreeFail = false;
+  const g2 = await globalRouter.routeExplore({
+    workspace_dir: globalDir,
+    question: 'global fallback second',
+    conversation_id: 'global',
+  });
+  assert.equal(g2.status, 'ok');
+  assert.equal(g2.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(globalCalls, ['opencode-go/hy4-flash#medium']);
+});
+
+test('Semaphore.release(token) is idempotent and never affects other active holders', async () => {
+  const semaphore = createSemaphore(2);
+  const tokenA = await semaphore.acquire({ label: 'holder-a' });
+  const tokenB = await semaphore.acquire({ label: 'holder-b' });
+  assert.equal(semaphore.active, 2);
+  assert.equal(semaphore.getHolders().length, 2);
+
+  semaphore.release('sem-unknown-token');
+  assert.equal(semaphore.active, 2, 'unknown token must not decrement active');
+  assert.deepEqual(
+    semaphore.getHolders().map((h) => h.token).sort(),
+    [tokenA, tokenB].sort(),
+  );
+
+  semaphore.release(tokenA);
+  assert.equal(semaphore.active, 1);
+  assert.deepEqual(semaphore.getHolders().map((h) => h.token), [tokenB]);
+
+  semaphore.release(tokenA);
+  semaphore.release('sem-unknown-token');
+  assert.equal(semaphore.active, 1, 'already released token must not decrement active twice');
+  assert.deepEqual(
+    semaphore.getHolders().map((h) => h.token),
+    [tokenB],
+    'already released token must not evict another active holder',
+  );
+
+  const tokenC = await semaphore.acquire({ label: 'holder-c' });
+  assert.equal(semaphore.active, 2);
+  semaphore.release(tokenA);
+  assert.equal(semaphore.active, 2);
+  assert.deepEqual(
+    semaphore.getHolders().map((h) => h.token).sort(),
+    [tokenB, tokenC].sort(),
+  );
+  semaphore.release(tokenB);
+  semaphore.release(tokenC);
+  assert.equal(semaphore.active, 0);
+  assert.equal(semaphore.getHolders().length, 0);
+});
+
+test('auto_background_on_sync_deadline promotes long sync calls and auto_background:false enforces hard deadline', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0.35,
+    auto_background_on_sync_deadline: true,
+    fallback_chain: [],
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+    },
+  });
+  let releaseRun;
+  const runGate = new Promise((resolve) => {
+    releaseRun = resolve;
+  });
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  let sawAbort = false;
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    runProcess: async (_cmd, args, opts) => {
+      calls.push(modelFromArgs(args));
+      if (opts?.signal) {
+        opts.signal.addEventListener('abort', () => {
+          sawAbort = true;
+        });
+      }
+      markStarted();
+      await runGate;
+      return {
+        exitCode: 0,
+        stdout: ndjson([textEvent('AUTO_BACKGROUND_DONE'), stepFinishEvent()]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 5,
+      };
+    },
+  });
+
+  const startedAt = Date.now();
+  const promoted = await router.routeExplore({ workspace_dir: dir, question: 'slow sync exploration' });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(promoted.status, 'running');
+  assert.equal(promoted.auto_backgrounded, true);
+  assert.equal(typeof promoted.task_id, 'string');
+  assert.ok(promoted.task_id.length > 0);
+  assert.ok(elapsed >= 250, `promotion should wait for the sync deadline (elapsed ${elapsed}ms)`);
+  assert.ok(elapsed < 4000, `promotion should return promptly (elapsed ${elapsed}ms)`);
+  assert.equal(sawAbort, false, 'promoted task must keep running instead of being aborted');
+  await started;
+  assert.equal(calls.length, 1);
+  const stillRunning = await router.routeWait({ task_id: promoted.task_id, wait_sec: 0.05 });
+  assert.equal(stillRunning.status, 'running');
+  releaseRun();
+  const finished = await router.routeWait({ task_id: promoted.task_id, wait_sec: 5 });
+  assert.equal(finished.status, 'ok');
+  assert.match(finished.summary, /AUTO_BACKGROUND_DONE/);
+
+  // Hard sync deadline still fires when auto-backgrounding is explicitly disabled.
+  const hardDir = makeTmpDir();
+  const { configPath: hardConfigPath } = writeConfig(hardDir, {
+    sync_deadline_sec: 10,
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'none',
+      reasoning_effort: 'none',
+      timeout_sec: 600,
+      max_context_hint: 983040,
+    },
+    fallback_chain: [
+      { name: 'fallback_1_paid', model: 'opencode-go/deepseek-v4.1-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 1000000 },
+      { name: 'fallback_2_paid', model: 'opencode-go/glm-5.3-flash', variant: 'high', reasoning_effort: 'high', timeout_sec: 600, max_context_hint: 1000000 },
+    ],
+  });
+  let clock = 1700000000000;
+  const observed = [];
+  const hardRouter = createRouter({
+    configPath: hardConfigPath,
+    now: () => clock,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    runProcess: async (_cmd, args, opts) => {
+      observed.push({ model: modelFromArgs(args), timeoutSec: opts.timeoutSec });
+      const consumedMs = observed.length === 1 ? 6000 : 4000;
+      clock += consumedMs;
+      return {
+        exitCode: 124,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+        durationMs: consumedMs,
+      };
+    },
+  });
+  const hard = await hardRouter.routeExplore({
+    workspace_dir: hardDir,
+    question: 'hard deadline without auto background',
+    auto_background: false,
+  });
+  assert.equal(hard.status, 'failed');
+  assert.equal(hard.deadline_exceeded, true);
+  assert.equal(hard.auto_backgrounded, undefined);
+  assert.match(hard.summary, /Sync deadline exceeded/);
+  assert.deepEqual(observed, [
+    { model: 'opencode-go/hy4-flash#none', timeoutSec: 10 },
+    { model: 'opencode-go/deepseek-v4.1-flash#high', timeoutSec: 4 },
+  ]);
+});
+
+test('cross-process routeTask/routeWait/routeCancel initialize log_dir, detect dead orphans, and cancel persisted tasks', async () => {
+  const dir = makeTmpDir();
+  const logDir = path.join(dir, 'logs');
+  const { configPath } = writeConfig(dir, {
+    log_dir: logDir,
+    sync_deadline_sec: 0,
+    explore: {
+      model: 'opencode-go/hy4-flash',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+    },
+  });
+
+  // A separate router instance persists a running async task to disk.
+  let releaseRun;
+  const runGate = new Promise((resolve) => {
+    releaseRun = resolve;
+  });
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const otherRouter = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    runProcess: async () => {
+      markStarted();
+      await runGate;
+      return {
+        exitCode: 0,
+        stdout: ndjson([textEvent('CROSS_PROCESS_DONE'), stepFinishEvent()]),
+        stderr: '',
+        timedOut: false,
+        durationMs: 5,
+      };
+    },
+  });
+  const running = await otherRouter.routeExplore({
+    workspace_dir: dir,
+    question: 'persisted cross process task',
+    async: true,
+  });
+  assert.equal(running.status, 'running');
+  await started;
+  const stateFile = path.join(logDir, 'dashboard-state.json');
+  assert.ok(fs.existsSync(stateFile), 'running task should be persisted to disk');
+
+  // Fresh router: no routeExplore/routeImplement was ever called on it.
+  const freshRouter = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  const persisted = freshRouter.routerTask({ task_id: running.task_id, workspace_dir: dir });
+  assert.ok(persisted, 'fresh router should initialize log_dir and load persisted task');
+  assert.equal(persisted.task_id, running.task_id);
+  assert.equal(persisted.status, 'running');
+
+  releaseRun();
+  const finished = await freshRouter.routeWait({
+    task_id: running.task_id,
+    workspace_dir: dir,
+    wait_sec: 5,
+  });
+  assert.equal(finished.status, 'ok');
+  assert.match(finished.summary, /CROSS_PROCESS_DONE/);
+
+  const findDeadPid = (startPid = 9999998) => {
+    for (let pid = startPid; pid > 1; pid--) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err && err.code === 'ESRCH') return pid;
+      }
+    }
+    throw new Error('could not find an unused pid for orphan test');
+  };
+  const deadOwnerPid = findDeadPid(9999998);
+  const deadChildPid = findDeadPid(deadOwnerPid - 1);
+  otherRouter.stateStore.startTask({
+    id: 'task_orphan_cross_process',
+    tool: 'route_explore',
+    workspace_dir: dir,
+    log_dir: logDir,
+    input: { question: 'orphan task' },
+    owner_pid: deadOwnerPid,
+    child_pid: deadChildPid,
+    child_pgid: deadChildPid,
+  });
+  const orphanResult = await freshRouter.routeWait({
+    task_id: 'task_orphan_cross_process',
+    workspace_dir: dir,
+    wait_sec: 1,
+  });
+  assert.equal(orphanResult.status, 'failed');
+  assert.match(orphanResult.summary, /orphan detected/i);
+  assert.match(orphanResult.summary, /exited unexpectedly/i);
+
+  // Cross-process cancellation targets a persisted running task and a real child process group.
+  const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  const dummyExit = new Promise((resolve) => {
+    dummy.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      dummy.once('spawn', resolve);
+      dummy.once('error', reject);
+    });
+    assert.ok(dummy.pid > 0);
+    otherRouter.stateStore.startTask({
+      id: 'task_cancel_cross_process',
+      tool: 'route_explore',
+      workspace_dir: dir,
+      log_dir: logDir,
+      input: { question: 'long running task' },
+      owner_pid: process.pid,
+      child_pid: dummy.pid,
+      child_pgid: dummy.pid,
+    });
+    const cancelled = await freshRouter.routeCancel({
+      task_id: 'task_cancel_cross_process',
+      workspace_dir: dir,
+    });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.cancelled_cross_process, true);
+    assert.equal(cancelled.task_status, 'cancelled');
+    assert.equal(cancelled.cancel_reason, 'cancelled_cross_process');
+
+    const afterCancel = freshRouter.routerTask({
+      task_id: 'task_cancel_cross_process',
+      workspace_dir: dir,
+    });
+    assert.ok(afterCancel);
+    assert.equal(afterCancel.status, 'cancelled');
+    assert.equal(afterCancel.cancel_reason, 'cancelled_cross_process');
+
+    const cancelledWait = await freshRouter.routeWait({
+      task_id: 'task_cancel_cross_process',
+      workspace_dir: dir,
+      wait_sec: 0.05,
+    });
+    assert.equal(cancelledWait.status, 'cancelled');
+
+    const exitResult = await Promise.race([
+      dummyExit,
+      sleep(3000).then(() => null),
+    ]);
+    assert.ok(exitResult, 'cross-process cancelled child process should terminate');
+  } finally {
+    try {
+      process.kill(-dummy.pid, 'SIGKILL');
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.kill(dummy.pid, 'SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test('cross-process cancelled task is not resurrected when live owner calls finishTask', () => {
+  const dir = makeTmpDir();
+  const logDir = path.join(dir, 'logs');
+  const ownerStore = createStateStore({ logDir, persist: true });
+  ownerStore.startTask({
+    id: 'task_cancel_guard',
+    tool: 'route_explore',
+    workspace_dir: dir,
+    log_dir: logDir,
+    input: { question: 'long running task' },
+  });
+  assert.equal(ownerStore.getTask('task_cancel_guard', { reload: false }).status, 'running');
+
+  const cancellerStore = createStateStore({ logDir, persist: true });
+  cancellerStore.ensureFreshState();
+  const cancelled = cancellerStore.finishTask('task_cancel_guard', {
+    status: 'cancelled',
+    summary: 'Cancelled (cross-process)',
+    error: 'Cancelled',
+    cancel_reason: 'cancelled_cross_process',
+  });
+  assert.equal(cancelled.status, 'cancelled');
+
+  // Live owner still has the task as running in memory and now completes it.
+  const staleFinish = ownerStore.finishTask('task_cancel_guard', {
+    status: 'ok',
+    summary: 'LIVE_OWNER_STALE_OK',
+    session_id: 'ses_stale',
+  });
+  assert.equal(staleFinish.status, 'cancelled');
+  assert.equal(staleFinish.cancel_reason, 'cancelled_cross_process');
+  assert.notEqual(staleFinish.summary, 'LIVE_OWNER_STALE_OK');
+
+  const reloaded = createStateStore({ logDir, persist: true }).getTask('task_cancel_guard');
+  assert.equal(reloaded.status, 'cancelled');
+  assert.equal(reloaded.cancel_reason, 'cancelled_cross_process');
+
+  const secondFinish = ownerStore.finishTask('task_cancel_guard', { status: 'failed', error: 'boom' });
+  assert.equal(secondFinish.status, 'cancelled');
+  assert.equal(secondFinish.cancel_reason, 'cancelled_cross_process');
+});
+
+test('cross-process routeCancel refuses to signal child PID when child_start_time mismatches', async () => {
+  const dir = makeTmpDir();
+  const logDir = path.join(dir, 'logs');
+  const { configPath } = writeConfig(dir, { log_dir: logDir, sync_deadline_sec: 0 });
+  const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err.code !== 'ESRCH';
+    }
+  };
+  try {
+    await new Promise((resolve, reject) => {
+      dummy.once('spawn', resolve);
+      dummy.once('error', reject);
+    });
+    assert.ok(dummy.pid > 0);
+    const actualStart = readProcStartTime(dummy.pid);
+    const mismatchedStart = actualStart ? `${actualStart}999` : '1';
+    const router = createRouter({
+      configPath,
+      detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+      execCommand: makeFakeExec(),
+    });
+    router.stateStore.startTask({
+      id: 'task_identity_mismatch',
+      tool: 'route_explore',
+      workspace_dir: dir,
+      log_dir: logDir,
+      input: { question: 'reused pid' },
+      owner_pid: process.pid,
+      child_pid: dummy.pid,
+      child_pgid: dummy.pid,
+      child_start_time: mismatchedStart,
+    });
+    const res = await router.routeCancel({
+      task_id: 'task_identity_mismatch',
+      workspace_dir: dir,
+    });
+    assert.equal(res.status, 'cancelled');
+    assert.equal(res.task_status, 'cancelled');
+    assert.equal(res.cancel_reason, 'cancelled_cross_process');
+    await sleep(100);
+    assert.equal(isAlive(dummy.pid), true, 'mismatched child PID must not be signalled');
+    const task = router.routerTask({ task_id: 'task_identity_mismatch', workspace_dir: dir });
+    assert.equal(task.status, 'cancelled');
+  } finally {
+    try {
+      process.kill(-dummy.pid, 'SIGKILL');
+    } catch {
+      /* ignore */
+    }
+    try {
+      process.kill(dummy.pid, 'SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test('variant_unavailable_ttl_sec: 0 disables variant-unavailable caching', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    variant_unavailable_ttl_sec: 0,
+    explore: {
+      model: 'opencode-go/hy4-flash#medium',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      single_chain: [
+        {
+          name: 'explore_variant_model',
+          model: 'opencode-go/hy4-flash#medium',
+          variant: 'medium',
+          reasoning_effort: 'medium',
+          timeout_sec: 300,
+          max_context_hint: 983040,
+          free: false,
+        },
+      ],
+    },
+    fallback_chain: [],
+  });
+  const rawVariant = ndjson([errorEvent('Variant unavailable for opencode-go/hy4-flash#medium')]);
+  const rawOk = ndjson([textEvent('TTL0_BASE_OK'), stepFinishEvent()]);
+  const calls = [];
+  const router = createRouter({
+    configPath,
+    spawn: makeFakeSpawn((call) => {
+      const spec = modelFromArgs(call.args);
+      calls.push(spec);
+      if (spec === 'opencode-go/hy4-flash#medium') return { stdout: rawVariant, exitCode: 1 };
+      return { stdout: rawOk, exitCode: 0 };
+    }),
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+
+  const first = await router.routeExplore({ workspace_dir: dir, question: 'ttl zero first' });
+  assert.equal(first.status, 'ok');
+  assert.deepEqual(calls, ['opencode-go/hy4-flash#medium', 'opencode-go/hy4-flash']);
+  const cacheFile = path.join(dir, 'logs', '.variant-unavailable-cache.json');
+  assert.equal(fs.existsSync(cacheFile), false, 'ttl=0 must not write variant cache');
+
+  calls.length = 0;
+  const second = await router.routeExplore({ workspace_dir: dir, question: 'ttl zero second' });
+  assert.equal(second.status, 'ok');
+  assert.deepEqual(
+    calls,
+    ['opencode-go/hy4-flash#medium', 'opencode-go/hy4-flash'],
+    'ttl=0 must not skip the variant retry on subsequent calls',
+  );
+});
+
+test('conversation_paid_ttl_sec: 0 disables conversation-scoped paid caching and falls back to global cooldown', async () => {
+  const dir = makeTmpDir();
+  const chain = [
+    {
+      name: 'explore_free',
+      model: 'opencode/hy4-flash-free',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: true,
+    },
+    {
+      name: 'explore_paid',
+      model: 'opencode-go/hy4-flash',
+      variant: 'medium',
+      reasoning_effort: 'medium',
+      timeout_sec: 300,
+      max_context_hint: 983040,
+      free: false,
+    },
+  ];
+  const { configPath } = writeConfig(dir, {
+    sync_deadline_sec: 0,
+    free_tier_cooldown_sec: 1800,
+    conversation_paid_ttl_sec: 0,
+    explore: { model: 'opencode/hy4-flash-free', variant: 'medium', reasoning_effort: 'medium', single_chain: chain },
+    fallback_chain: [],
+  });
+  const rawFreeLimit = ndjson([
+    {
+      type: 'error',
+      timestamp: 1,
+      sessionID: 'ses_ttl0_free',
+      error: {
+        type: 'provider.free-limit',
+        message: 'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.',
+        status: 429,
+        response: {
+          body: JSON.stringify({
+            type: 'error',
+            error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached...' },
+          }),
+        },
+      },
+    },
+  ]);
+  const rawFreeOk = ndjson([textEvent('TTL0_FREE_OK'), stepFinishEvent()]);
+  const rawPaidOk = ndjson([textEvent('TTL0_PAID_OK'), stepFinishEvent()]);
+  const calls = [];
+  let freeShouldFail = true;
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+    now: () => 1767600000000,
+    spawn: makeFakeSpawn((call) => {
+      const spec = modelFromArgs(call.args);
+      calls.push(spec);
+      if (spec.startsWith('opencode/')) {
+        if (freeShouldFail) return { stdout: rawFreeLimit, exitCode: 1 };
+        return { stdout: rawFreeOk, exitCode: 0 };
+      }
+      return { stdout: rawPaidOk, exitCode: 0 };
+    }),
+  });
+
+  const first = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'conv ttl zero first',
+    conversation_id: 'conv-ttl0',
+  });
+  assert.equal(first.status, 'ok');
+  assert.equal(first.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(calls, ['opencode/hy4-flash-free#medium', 'opencode-go/hy4-flash#medium']);
+  const cooldownFile = path.join(dir, 'logs', '.free-tier-cooldown.json');
+  const data = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+  assert.equal(data.conversations?.['conv-ttl0'], undefined, 'ttl=0 must not write conversation cache');
+  assert.equal(data.until, 1767600000000 + 1800 * 1000);
+  assert.equal(data.duration_ms, 1800 * 1000);
+  const readBack = readFreeTierCooldown(
+    path.join(dir, 'logs'),
+    { conversation_paid_ttl_sec: 0 },
+    { conversationKey: 'conv-ttl0' },
+  );
+  assert.equal(readBack.until, 1767600000000 + 1800 * 1000);
+
+  calls.length = 0;
+  const second = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'conv ttl zero second',
+    conversation_id: 'conv-ttl0',
+  });
+  assert.equal(second.status, 'ok');
+  assert.equal(second.model_used, 'opencode-go/hy4-flash#medium');
+  assert.deepEqual(calls, ['opencode-go/hy4-flash#medium']);
+  assert.ok(second.fallback_reasons.some((r) => /cooldown/i.test(r)));
 });

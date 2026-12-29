@@ -29,6 +29,7 @@ Commands:
 
 Global options:
   --config <path>               Router config path
+  --conversation-id <id>        Conversation key for conversation-scoped free/paid cooldowns
   --json <json> | --json-input <json>  Tool input as a JSON object (CLI flags override)
   --stdin                       Read a JSON object tool input from stdin
   --compact                     Print single-line JSON
@@ -81,6 +82,7 @@ const KNOWN_FLAGS = new Set([
   '--compact',
   '--stdin',
   '--config',
+  '--conversation-id',
   '--json',
   '--json-input',
   '--question',
@@ -311,6 +313,14 @@ export function parseCliArgs(argv = []) {
       }
       if (name === '--config') {
         configPath = takeValue();
+        continue;
+      }
+      if (name === '--conversation-id') {
+        const value = takeValue();
+        if (typeof value !== 'string' || !value.trim()) {
+          throw new CliArgumentError('--conversation-id must be a non-empty string');
+        }
+        cliInput.conversation_id = value.trim();
         continue;
       }
       if (name === '--json' || name === '--json-input') {
@@ -781,6 +791,19 @@ export async function runCli(argv = [], deps = {}) {
         "--async requires the long-lived MCP server; standalone CLI is one-shot. Run the command in the background in your shell and use 'opencode-router task <id>' or 'recent-tasks' to inspect persisted results.",
       );
     }
+    if (
+      !hasInjectedRouter &&
+      input.async !== true &&
+      input.auto_background === undefined &&
+      (parsed.command === 'explore' ||
+        parsed.command === 'implement' ||
+        parsed.command === 'review' ||
+        parsed.command === 'swarm')
+    ) {
+      // A one-shot CLI process cannot keep an in-process background task alive
+      // after returning, so keep synchronous sync_deadline_sec timeout behavior.
+      input.auto_background = false;
+    }
 
     const createRouterFn = typeof d.createRouter === 'function' ? d.createRouter : createRouter;
     let router;
@@ -792,22 +815,23 @@ export async function runCli(argv = [], deps = {}) {
       router = createRouterFn(routerOptions);
     }
 
+    const cliCallOptions = !hasInjectedRouter ? { enforceSyncDeadline: false } : undefined;
     let result;
     switch (parsed.command) {
       case 'explore':
-        result = await router.routeExplore(input);
+        result = await router.routeExplore(input, cliCallOptions);
         break;
       case 'implement':
-        result = await router.routeImplement(input);
+        result = await router.routeImplement(input, cliCallOptions);
         break;
       case 'verify':
-        result = await router.routeVerify(input);
+        result = await router.routeVerify(input, cliCallOptions);
         break;
       case 'swarm':
-        result = await router.routeSwarm(input);
+        result = await router.routeSwarm(input, cliCallOptions);
         break;
       case 'review':
-        result = await router.routeReview(input);
+        result = await router.routeReview(input, cliCallOptions);
         break;
       case 'wait':
         result = await router.routeWait(input);

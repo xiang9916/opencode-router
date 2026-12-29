@@ -33,7 +33,23 @@ function debugLog(...args) {
   );
 }
 
-const router = createRouter();
+const CONVERSATION_ENV_KEYS = [
+  'OPENCODE_ROUTER_CONVERSATION_ID',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'CONVERSATION_ID',
+  'GEMINI_CONVERSATION_ID',
+  'JULES_SESSION_ID',
+];
+const hasExplicitConversationEnv = CONVERSATION_ENV_KEYS.some((key) => {
+  const value = process.env[key];
+  return typeof value === 'string' && value.trim().length > 0;
+});
+const MCP_PROCESS_CONVERSATION_ID = hasExplicitConversationEnv
+  ? undefined
+  : `mcp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const router = createRouter(
+  MCP_PROCESS_CONVERSATION_ID ? { defaultConversationId: MCP_PROCESS_CONVERSATION_ID } : {},
+);
 const dashboard = createDashboardServer({ router });
 
 let dashboardAutoStartPromise = null;
@@ -64,6 +80,10 @@ const TOOLS = [
         question: {
           type: 'string',
           description: '要探索的具体问题或目标（越聚焦越好）',
+        },
+        conversation_id: {
+          type: 'string',
+          description: '可选：会话 ID，用于按会话隔离免费/付费切换与冷却（命中限流后仅当前会话切换付费，不影响其他会话）',
         },
         workspace_dir: {
           type: 'string',
@@ -127,6 +147,10 @@ const TOOLS = [
           minimum: 1,
           description: '可选：本次执行超时秒数覆盖（默认使用 coder.timeout_sec = 600s / 10min）；L0 续跑时可按预估时间自定义',
         },
+        conversation_id: {
+          type: 'string',
+          description: '可选：会话 ID，用于按会话隔离免费/付费切换与冷却（命中限流后仅当前会话切换付费，不影响其他会话）',
+        },
         workspace_dir: {
           type: 'string',
           description: '工作区目录。默认使用当前工作目录',
@@ -187,6 +211,10 @@ const TOOLS = [
           type: 'string',
           description: '要执行的验证命令（如 "npm test"）或需要核验的描述性目标',
         },
+        conversation_id: {
+          type: 'string',
+          description: '可选：会话 ID，用于按会话隔离免费/付费切换与冷却（命中限流后仅当前会话切换付费，不影响其他会话）',
+        },
         workspace_dir: {
           type: 'string',
           description: '工作区目录。默认使用当前工作目录',
@@ -243,6 +271,10 @@ const TOOLS = [
           minimum: 1,
           description: '可选：最大并行分片数（上限不超过 router-config.json 的 concurrency.max_parallel_tasks）',
         },
+        conversation_id: {
+          type: 'string',
+          description: '可选：会话 ID，用于按会话隔离免费/付费切换与冷却（命中限流后仅当前会话切换付费，不影响其他会话）',
+        },
         workspace_dir: {
           type: 'string',
           description: '工作区目录。默认使用当前工作目录',
@@ -298,6 +330,10 @@ const TOOLS = [
         content: {
           type: 'string',
           description: '待评审的 Spec、变更目标说明或文档内容',
+        },
+        conversation_id: {
+          type: 'string',
+          description: '可选：会话 ID，用于按会话隔离免费/付费切换与冷却（命中限流后仅当前会话切换付费，不影响其他会话）',
         },
         workspace_dir: {
           type: 'string',

@@ -25,15 +25,16 @@ bash <skill_dir>/scripts/setup-opencode.sh
 
 该脚本会幂等安装 OpenCode CLI、写全局 `~/.config/opencode/opencode.json`（不含密钥），并安装 `~/.opencode/bin/opencode-router` shim。
 
-## 强制委派策略（Hook 级硬约束）
+## 强制委派策略（Hook 级硬约束 + 适度放宽）
 
-Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents/hooks.json`：
+Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents/hooks.json`（支持 `{ hookEventName, toolCall }` 与 `{ hook_event_name, tool_name, tool_input }` 两种负载格式）：
 
-- **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`，L0 直接宽泛读/搜会被 Hook 拦截。
-- **强制 L2 实现**：所有工作区代码改动（不论改动行数）必须先写 Spec，再调用 `opencode-router implement`，L0 直接编辑工作区文件会被 Hook 拦截。
+- **强制 L1 探索**：所有扫仓、全局搜索和大文件阅读（> 120 行）必须调用 `opencode-router explore`（默认 `#medium` reasoning），L0 直接宽泛读/搜会被 Hook 拦截。
+- **强制 L2 实现 + 适度放宽**：所有超出放宽范围的代码改动必须先写 Spec，再调用 `opencode-router implement`。Hook 仅允许：`*.md`、Artifact/日志/临时 Spec、轻量级配置文件（`*.json` / `*.yaml` / `*.yml` / `*.toml` / `*.ini` / `*.env.example`，且现有文件与写入内容均 <= `max_direct_config_bytes: 51200` 与 `max_direct_config_lines: 500` 行），以及对**已存在**常规文件的 **<= 20 行**（`max_direct_edit_lines`）原地编辑（仅 `replace_file_content` / `multi_replace_file_content` / `edit_file` / `apply_patch`）。
+- **明确阻断**：锁文件（`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`Cargo.lock`、`composer.lock`、`poetry.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json`、`shrinkwrap.json`、`flake.lock`、`uv.lock`，大小写不敏感）、超大配置、新建/覆盖/删除代码文件（`write_to_file` / `create_file` / `delete_file`）一律必须委派 L2。
 - **强制验证**：测试/构建核验走 `opencode-router verify` 或 `implement --verify`。
 - **派发前极简汇报（每次必报，长对话亦不可省略）**：每次派出子代理（`explore` / `implement` / `swarm` / `review` / 委派型 `verify`）前，先用一句话向用户极简汇报派出的子代理数量与使用模型（例：`派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）` 或 `并行派出 2 个 L2 实现子代理（多并发直走 opencode-go/deepseek-v4.1-flash#high）`）。
-- 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理。
+- 仅纯概念问答、架构权衡与 Artifact 编写留在 L0 直接处理；绝不整文件重读已覆盖摘要的内容。
 
 ## 异步任务句柄与历史任务恢复（防 3 分钟 MCP 超时）
 
@@ -41,15 +42,17 @@ Remote 一键安装已将 `opencode-router-mandatory-delegation` 写入 `.agents
 - `opencode-router wait --task-id <id> [--wait-sec 30]` 等待完成或返回进度（默认 30s、上限 120s，等待超时不会取消任务）；`opencode-router cancel --task-id <id>` 取消并回收服务端 MCP 中止信号与子进程组。
 - 断连或跨进程恢复：`opencode-router task --task-id <id>` 查询状态/摘要/`session_id`/`log_path`/进度/修改文件；`opencode-router recent-tasks [--limit 10] [--status ...] [--tool ...]` 列出最近任务，从持久化状态恢复结果。
 
-## L0 均衡路由策略（免费优先 + 动态付费）
+## L0 均衡路由策略（免费优先 + 会话级付费切换 + 变体缓存）
 
 - 常规探索先走免费层；遇到免费额度限制（含 `FreeLimitGoActiveError`）会记录全局冷却（Go active 扩展冷却 2h），冷却期内自动跳过免费层。
+- **会话级免费→付费切换（conversation-scoped）**：同一会话在免费层额度耗尽/失败并切换到付费后，按 `conversation_paid_ttl_sec`（默认 `86400`s）缓存付费偏好，TTL 内后续调用直接优先付费，避免反复探测已耗尽免费模型。
 - L0 对**复杂、多文件或延迟敏感**任务动态传 `--prefer-paid`（`prefer_paid: true`），跳过免费层直走付费高可靠链路。
 - 小型单文件编辑 / 轻量补丁在 `implement` 使用 `--profile coder_fast`（`profile: "coder_fast"`）降低延迟；复杂改动使用 `coder`。
+- **Variant unavailable 缓存**：遇到 `Variant unavailable` 先去掉 `#variant` 同模型重试一次，并按 `variant_unavailable_ttl_sec`（默认 `1800`s）缓存该变体不可用状态，避免短时间重复失败尝试。
 
 ## 可靠性与进度默认值
 
-- **同步预算**：同步调用默认 150s deadline（`--deadline-sec` / `sync_deadline_sec`），超时返回可恢复结果。
+- **同步预算与自动后台化**：同步调用默认 150s deadline（`--deadline-sec` / `sync_deadline_sec`），`auto_background_on_sync_deadline: true` 时在触及同步 deadline 前自动转为后台任务句柄（`status: "running"` + `task_id`），超时返回可恢复结果。
 - **空闲挂起超时**：60s 无输出空闲超时（`--idle-timeout-sec` / `idle_timeout_sec`），避免子进程静默挂起。
 - **写锁排队快速失败**：写锁等待默认 15s（`--queue-timeout-sec` / `write_queue_timeout_sec`），超时直接返回 `status: "busy"` 与 `busy_holders`。
 - **0-token 实时进度**：L2 超时进度默认从 NDJSON 事件流提取（`progress_check_mode: "ndjson"`），不额外消耗模型 token。
@@ -97,6 +100,7 @@ opencode-router implement \
 回退形式：`node <skill_dir>/scripts/router_cli.mjs implement --spec "..." --allowed-file src/example.mjs --verify "..." --workspace "$PWD"`。
 
 - 回收 `modified_files`、`git_diff_stat`、`verify_exit_code`、`verify_errors`、`summary`、`fallback_level`、`fallback_reasons` 与 `log_path`。
+- 同步调用 150s deadline 且 `auto_background_on_sync_deadline: true` 时会自动转为后台任务句柄（`task_id`）；长任务也可主动传 `--async`，随后用 `wait` / `cancel` / `task` / `recent-tasks` 跨进程等待、取消或恢复。
 - **2 轮熔断（`max_fix_rounds: 2`）**：同一错误连续 2 轮修复仍失败时立即停止；L0 必须接管根因诊断、修订 Spec 后再重新下发，可缩小范围或更换验证方式，禁止原样重试。
 - 额度、上下文或服务错误由路由按 `fallback_chain` 自动降级，结果中会给出 `fallback_level` 与 `fallback_reasons`。
 
@@ -116,7 +120,7 @@ opencode-router swarm \
   --tasks '[{"id":"s1","target":"src/a.mjs"},{"id":"s2","target":"src/b.mjs"}]' \
   --workspace "$PWD"
 
-# 写模式开启 worktree 隔离（无冲突成功分片自动合并，冲突/失败保留 patch）
+# 写模式开启 worktree 隔离（Swarm 部分失败保留：无冲突成功分片自动合并并清理，冲突/失败分片 patch 保留在 log_dir 交由 L0 处理）
 opencode-router swarm \
   --mode write \
   --isolate-worktree \
@@ -124,7 +128,7 @@ opencode-router swarm \
   --tasks-file .swarm-tasks.json \
   --workspace "$PWD"
 
-# L3 Critic 异构强模型对抗评审（严格只读，默认 glm-5.3#max，多模态/回退 kimi-k3.1-pro#high；推荐触发 + 软拦截）
+# L3 Critic 轻量级默认评审（严格只读，默认 glm-5.3#max，多模态/回退 kimi-k3.1-pro#high；推荐触发 + 软拦截）
 opencode-router review --mode spec_review --content-file .spec.md --workspace "$PWD"
 opencode-router review --mode diff_review --content "审查本次重构 Diff" --workspace "$PWD"
 

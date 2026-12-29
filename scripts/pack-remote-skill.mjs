@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Packs the opencode-router Remote Agents skill bundle by syncing source files
- * into remote-skill/opencode-router/.
+ * into remote-skill/opencode-router/ and mirroring the whole bundle into
+ * .agents/skills/opencode-router/ (including SKILL.md).
  *
  * Usage:
  *   node scripts/pack-remote-skill.mjs
@@ -14,40 +15,62 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
+const REMOTE_BUNDLE = 'remote-skill/opencode-router';
+const AGENTS_BUNDLE = '.agents/skills/opencode-router';
 
-const FILES = [
+const RUNTIME_FILES = [
   {
     src: 'scripts/router_core.mjs',
-    dest: 'remote-skill/opencode-router/scripts/router_core.mjs',
+    rel: 'scripts/router_core.mjs',
   },
   {
     src: 'scripts/router_state.mjs',
-    dest: 'remote-skill/opencode-router/scripts/router_state.mjs',
+    rel: 'scripts/router_state.mjs',
   },
   {
     src: 'scripts/router_cli.mjs',
-    dest: 'remote-skill/opencode-router/scripts/router_cli.mjs',
+    rel: 'scripts/router_cli.mjs',
     mode: 0o755,
   },
   {
     src: 'scripts/enforce_routing_hook.mjs',
-    dest: 'remote-skill/opencode-router/scripts/enforce_routing_hook.mjs',
+    rel: 'scripts/enforce_routing_hook.mjs',
     mode: 0o755,
   },
   {
     src: 'router-config.json',
-    dest: 'remote-skill/opencode-router/router-config.json',
+    rel: 'router-config.json',
   },
   {
     src: '.agents/setup-opencode.sh',
-    dest: 'remote-skill/opencode-router/scripts/setup-opencode.sh',
+    rel: 'scripts/setup-opencode.sh',
     mode: 0o755,
   },
   {
     src: 'templates/REMOTE_GEMINI.md',
-    dest: 'remote-skill/opencode-router/references/GEMINI.template.md',
+    rel: 'references/GEMINI.template.md',
   },
 ];
+
+const FILES = [];
+for (const entry of RUNTIME_FILES) {
+  FILES.push({
+    src: entry.src,
+    dest: `${REMOTE_BUNDLE}/${entry.rel}`,
+    mode: entry.mode,
+  });
+  FILES.push({
+    src: entry.src,
+    dest: `${AGENTS_BUNDLE}/${entry.rel}`,
+    mode: entry.mode,
+  });
+}
+// The remote skill's SKILL.md is the source of truth and is mirrored into the
+// installed workspace skill directory as well.
+FILES.push({
+  src: `${REMOTE_BUNDLE}/SKILL.md`,
+  dest: `${AGENTS_BUNDLE}/SKILL.md`,
+});
 
 function readSource(relPath) {
   const abs = path.join(ROOT, relPath);

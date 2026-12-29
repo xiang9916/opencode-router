@@ -186,10 +186,17 @@ export const DEFAULT_CONCURRENCY = {
   write_queue_timeout_sec: 15,
 };
 export const DEFAULT_SYNC_DEADLINE_SEC = 150;
+export const DEFAULT_AUTO_BACKGROUND_ON_SYNC_DEADLINE = true;
+export const DEFAULT_CONFIG = {
+  sync_deadline_sec: DEFAULT_SYNC_DEADLINE_SEC,
+  auto_background_on_sync_deadline: DEFAULT_AUTO_BACKGROUND_ON_SYNC_DEADLINE,
+};
 export const DEFAULT_IDLE_TIMEOUT_SEC = 60;
 export const DEFAULT_PREFER_PAID = false;
 export const DEFAULT_FREE_TIER_COOLDOWN_SEC = 1800;
 export const DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC = 7200;
+export const DEFAULT_CONVERSATION_PAID_TTL_SEC = 86400;
+export const DEFAULT_VARIANT_UNAVAILABLE_TTL_SEC = 1800;
 export const DEFAULT_WARM_SERVER = {
   enabled: true,
   auto_start: true,
@@ -330,6 +337,29 @@ export class AbortError extends Error {
   }
 }
 
+/**
+ * Reads the Linux /proc/<pid>/stat field 22 (process start time) as a string.
+ * Returns null on non-Linux platforms or when the process/stat file is unreadable.
+ */
+export function readProcStartTime(pid) {
+  if (process.platform !== 'linux') return null;
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${Math.floor(n)}/stat`, 'utf8');
+    const closeIdx = raw.lastIndexOf(')');
+    if (closeIdx < 0) return null;
+    const rest = raw.slice(closeIdx + 1).trim();
+    if (!rest) return null;
+    const fields = rest.split(/\s+/);
+    // fields[0] is field 3 (state); field 22 (starttime) is fields[19].
+    const startTime = fields[19];
+    return typeof startTime === 'string' && startTime ? startTime : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createSemaphore(initialLimit = 4) {
   let limit = Math.max(1, Math.floor(Number(initialLimit) || 1));
   let active = 0;
@@ -456,17 +486,24 @@ export function createSemaphore(initialLimit = 4) {
   }
 
   function release(token) {
-    if (token !== undefined && holders.has(token)) {
+    if (token !== undefined) {
+      if (!holders.has(token)) return;
       holders.delete(token);
       if (active > 0) active -= 1;
-    } else if (holders.size > 0) {
+      pump();
+      return;
+    }
+    if (holders.size > 0) {
       const firstKey = holders.keys().next().value;
       holders.delete(firstKey);
       if (active > 0) active -= 1;
-    } else if (active > 0) {
-      active -= 1;
+      pump();
+      return;
     }
-    pump();
+    if (active > 0) {
+      active -= 1;
+      pump();
+    }
   }
 
   async function run(fn, options = {}) {
@@ -1034,6 +1071,7 @@ export function loadConfig(configPath) {
   if (coderFastMulti) coderFast.multi_chain = coderFastMulti;
   else coderFast.multi_chain = DEFAULT_CODER_FAST.multi_chain.map((entry) => ({ ...entry }));
   const envSyncDeadline = parseEnvNonNegative(process.env.OPENCODE_ROUTER_SYNC_DEADLINE_SEC);
+  const envAutoBackground = parseEnvFlag(process.env.OPENCODE_ROUTER_AUTO_BACKGROUND_ON_SYNC_DEADLINE);
   const envIdleTimeout = parseEnvNonNegative(process.env.OPENCODE_ROUTER_IDLE_TIMEOUT_SEC);
   const envPreferPaid = parseEnvFlag(process.env.OPENCODE_ROUTER_PREFER_PAID);
   const envDisableWarm = parseEnvFlag(process.env.OPENCODE_ROUTER_DISABLE_WARM_SERVER);
@@ -1041,6 +1079,12 @@ export function loadConfig(configPath) {
     envSyncDeadline !== undefined
       ? envSyncDeadline
       : clampNonNegativeNumber(parsed.sync_deadline_sec, DEFAULT_SYNC_DEADLINE_SEC);
+  const autoBackgroundOnSyncDeadline =
+    envAutoBackground !== undefined
+      ? envAutoBackground
+      : parsed.auto_background_on_sync_deadline !== undefined
+        ? parsed.auto_background_on_sync_deadline !== false
+        : DEFAULT_AUTO_BACKGROUND_ON_SYNC_DEADLINE;
   const idleTimeoutSec =
     envIdleTimeout !== undefined
       ? envIdleTimeout
@@ -1058,6 +1102,14 @@ export function loadConfig(configPath) {
     60,
     86400,
     DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC,
+  );
+  const conversationPaidTtlSec = clampNonNegativeNumber(
+    parsed.conversation_paid_ttl_sec,
+    DEFAULT_CONVERSATION_PAID_TTL_SEC,
+  );
+  const variantUnavailableTtlSec = clampNonNegativeNumber(
+    parsed.variant_unavailable_ttl_sec,
+    DEFAULT_VARIANT_UNAVAILABLE_TTL_SEC,
   );
   return {
     ...parsed,
@@ -1077,10 +1129,13 @@ export function loadConfig(configPath) {
       ),
     },
     sync_deadline_sec: syncDeadlineSec,
+    auto_background_on_sync_deadline: autoBackgroundOnSyncDeadline,
     idle_timeout_sec: idleTimeoutSec,
     prefer_paid: preferPaid,
     free_tier_cooldown_sec: freeTierCooldownSec,
     free_tier_go_active_cooldown_sec: freeTierGoActiveCooldownSec,
+    conversation_paid_ttl_sec: conversationPaidTtlSec,
+    variant_unavailable_ttl_sec: variantUnavailableTtlSec,
     warm_server: {
       enabled: envDisableWarm === true ? false : warmServerObj.enabled !== false,
       auto_start: warmServerObj.auto_start !== false,
@@ -1148,9 +1203,47 @@ export function loadConfig(configPath) {
   };
 }
 
+export function stripModelVariant(modelSpec) {
+  if (modelSpec === null || modelSpec === undefined) return '';
+  const spec = typeof modelSpec === 'string' ? modelSpec : String(modelSpec);
+  const hashIdx = spec.lastIndexOf('#');
+  return hashIdx === -1 ? spec : spec.slice(0, hashIdx);
+}
+
 export function formatModelSpec(model, variant) {
+  if (variant === undefined) return model;
   const base = typeof model === 'string' ? model : String(model ?? '');
-  return variant && base && !base.includes('#') ? `${base}#${variant}` : model;
+  const stripped = stripModelVariant(base);
+  if (variant === null || variant === '') return stripped;
+  if (typeof variant === 'string' && variant.length > 0) {
+    return `${stripped}#${variant}`;
+  }
+  return stripped;
+}
+
+/**
+ * Resolves a stable conversation key used for conversation-scoped cooldowns.
+ * Priority:
+ *   input.conversation_id -> options.defaultConversationId -> env OPENCODE_ROUTER_CONVERSATION_ID
+ *   -> ANTIGRAVITY_CONVERSATION_ID -> CONVERSATION_ID -> GEMINI_CONVERSATION_ID
+ *   -> JULES_SESSION_ID -> 'global'.
+ */
+export function resolveConversationKey(input = {}, options = {}) {
+  const candidates = [
+    input?.conversation_id,
+    options?.defaultConversationId,
+    process.env.OPENCODE_ROUTER_CONVERSATION_ID,
+    process.env.ANTIGRAVITY_CONVERSATION_ID,
+    process.env.CONVERSATION_ID,
+    process.env.GEMINI_CONVERSATION_ID,
+    process.env.JULES_SESSION_ID,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const normalized = String(candidate).trim();
+    if (normalized) return normalized;
+  }
+  return 'global';
 }
 
 /** Token estimate used by the fallback context-budget check. */
@@ -1849,21 +1942,107 @@ function freeTierCooldownPath(logDir) {
   return path.join(logDir, FREE_TIER_COOLDOWN_FILENAME);
 }
 
-export function readFreeTierCooldown(logDir) {
+function normalizeConversationKey(key) {
+  if (key === undefined || key === null) return 'global';
+  const normalized = String(key).trim();
+  return normalized || 'global';
+}
+
+function writeJsonAtomic(filePath, payload) {
+  const dir = path.dirname(filePath);
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore cleanup failure */
+    }
+    return false;
+  }
+}
+
+function pruneConversationCooldowns(conversations, nowMs) {
+  const pruned = {};
+  if (!conversations || typeof conversations !== 'object' || Array.isArray(conversations)) return pruned;
+  for (const [key, entry] of Object.entries(conversations)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const until = Number(entry.until);
+    if (Number.isFinite(until) && until > nowMs) {
+      pruned[key] = entry;
+    }
+  }
+  return pruned;
+}
+
+function readCooldownRaw(filePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function readFreeTierCooldown(logDir, config = null, options = {}) {
   if (freeTierCooldownDisabled()) return null;
   const filePath = freeTierCooldownPath(logDir);
   if (!filePath) return null;
+  let opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  if (Object.keys(opts).length === 0 && config && typeof config === 'object') {
+    if (config.conversationKey !== undefined || config.conversation_key !== undefined) {
+      opts = config;
+    }
+  }
+  const rawConversationKey = normalizeConversationKey(
+    opts.conversationKey ?? opts.conversation_key ?? config?.conversationKey ?? config?.conversation_key,
+  );
+  const conversationPaidTtlDisabled =
+    config &&
+    config.conversation_paid_ttl_sec !== undefined &&
+    config.conversation_paid_ttl_sec !== null &&
+    Number(config.conversation_paid_ttl_sec) === 0;
+  const conversationKey = conversationPaidTtlDisabled ? 'global' : rawConversationKey;
   try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    const until = Number(parsed?.until);
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (conversationKey !== 'global') {
+      const convMap =
+        parsed?.conversations && typeof parsed.conversations === 'object' && !Array.isArray(parsed.conversations)
+          ? parsed.conversations
+          : {};
+      const entry = convMap[conversationKey];
+      const until = Number(entry?.until);
+      if (!Number.isFinite(until) || until <= 0) return null;
+      return {
+        until,
+        until_iso:
+          typeof entry?.until_iso === 'string' && entry.until_iso
+            ? entry.until_iso
+            : new Date(until).toISOString(),
+        at: typeof entry?.at === 'string' ? entry.at : '',
+        reason: typeof entry?.reason === 'string' ? entry.reason : '',
+        is_go_active: entry?.is_go_active === true,
+        conversation_key: conversationKey,
+      };
+    }
+    let source = parsed;
+    const topUntil = Number(parsed?.until);
+    if (!Number.isFinite(topUntil) || topUntil <= 0) {
+      const globalEntry = parsed?.conversations?.['global'];
+      if (globalEntry && typeof globalEntry === 'object') source = globalEntry;
+    }
+    const until = Number(source?.until);
     if (!Number.isFinite(until) || until <= 0) return null;
     return {
       until,
-      reason: typeof parsed?.reason === 'string' ? parsed.reason : '',
-      duration_ms: Number(parsed?.duration_ms) || 0,
-      retry_after_ms: parsed?.retry_after_ms ?? null,
-      written_at: typeof parsed?.written_at === 'string' ? parsed.written_at : '',
+      reason: typeof source?.reason === 'string' ? source.reason : '',
+      duration_ms: Number(source?.duration_ms) || 0,
+      retry_after_ms: source?.retry_after_ms ?? null,
+      written_at: typeof source?.written_at === 'string' ? source.written_at : '',
     };
   } catch {
     return null;
@@ -1872,19 +2051,118 @@ export function readFreeTierCooldown(logDir) {
 
 export function writeFreeTierCooldown(
   logDir,
-  {
-    now,
-    retryAfterMs = null,
-    reason = '',
-    durationMs: explicitDurationMs = null,
-    defaultCooldownMs = DEFAULT_FREE_TIER_COOLDOWN_MS,
-  } = {},
+  configOrOptions = {},
+  reasonArg = undefined,
+  optionsArg = undefined,
 ) {
   if (freeTierCooldownDisabled()) return null;
   const filePath = freeTierCooldownPath(logDir);
   if (!filePath) return null;
-  const retryNum = Number(retryAfterMs);
+
+  const isNewStyle =
+    typeof reasonArg === 'string' ||
+    (optionsArg &&
+      typeof optionsArg === 'object' &&
+      !Array.isArray(optionsArg) &&
+      Object.keys(optionsArg).length > 0);
+
+  let config = null;
+  let opts = {};
+  if (isNewStyle) {
+    config =
+      configOrOptions && typeof configOrOptions === 'object' && !Array.isArray(configOrOptions)
+        ? configOrOptions
+        : null;
+    opts =
+      optionsArg && typeof optionsArg === 'object' && !Array.isArray(optionsArg) ? { ...optionsArg } : {};
+    if (typeof reasonArg === 'string') opts.reason = reasonArg;
+  } else {
+    opts =
+      configOrOptions && typeof configOrOptions === 'object' && !Array.isArray(configOrOptions)
+        ? { ...configOrOptions }
+        : {};
+    if (reasonArg && typeof reasonArg === 'object' && !Array.isArray(reasonArg)) config = reasonArg;
+  }
+
+  const rawConversationKey = normalizeConversationKey(
+    opts.conversationKey ?? opts.conversation_key ?? config?.conversationKey ?? config?.conversation_key,
+  );
+  const conversationPaidTtlDisabled =
+    config &&
+    config.conversation_paid_ttl_sec !== undefined &&
+    config.conversation_paid_ttl_sec !== null &&
+    Number(config.conversation_paid_ttl_sec) === 0;
+  const conversationKey = conversationPaidTtlDisabled ? 'global' : rawConversationKey;
+  const isGoActive = Boolean(opts.isGoActive ?? opts.is_go_active);
+  const nowNum = Number(opts.now);
+  const nowMs = Number.isFinite(nowNum) ? nowNum : Date.now();
+  const reason = typeof opts.reason === 'string' ? opts.reason : '';
+  const existingRaw = readCooldownRaw(filePath);
+  const prunedConversations = pruneConversationCooldowns(existingRaw.conversations, nowMs);
+
+  if (conversationKey !== 'global') {
+    const configuredTtlSec = Number(config?.conversation_paid_ttl_sec);
+    const ttlSec =
+      Number.isFinite(configuredTtlSec) && configuredTtlSec > 0
+        ? configuredTtlSec
+        : DEFAULT_CONVERSATION_PAID_TTL_SEC;
+    const ttlMs = Math.max(1, Math.floor(ttlSec * 1000));
+    const newUntil = nowMs + ttlMs;
+    const previous = prunedConversations[conversationKey];
+    const existingUntil = Number(previous?.until);
+    const hasExisting = Number.isFinite(existingUntil) && existingUntil > 0;
+    const finalUntil = Math.max(hasExisting ? existingUntil : 0, newUntil);
+    const preserveExisting = hasExisting && existingUntil > newUntil;
+    const entry = {
+      until: finalUntil,
+      until_iso: new Date(finalUntil).toISOString(),
+      at:
+        preserveExisting && typeof previous?.at === 'string'
+          ? previous.at
+          : new Date(nowMs).toISOString(),
+      reason: preserveExisting
+        ? typeof previous?.reason === 'string'
+          ? previous.reason
+          : ''
+        : reason.slice(0, 240),
+      is_go_active: preserveExisting ? previous?.is_go_active === true : isGoActive,
+    };
+    const conversations = pruneConversationCooldowns(
+      { ...prunedConversations, [conversationKey]: entry },
+      nowMs,
+    );
+    const payload = { ...existingRaw, conversations };
+    if (!writeJsonAtomic(filePath, payload)) return null;
+    return { ...payload, ...entry, conversation_key: conversationKey };
+  }
+
+  const retryNum = Number(opts.retryAfterMs);
   const hasRetry = Number.isFinite(retryNum) && retryNum > 0;
+  let explicitDurationMs = opts.durationMs;
+  if (
+    (explicitDurationMs === null || explicitDurationMs === undefined) &&
+    isGoActive &&
+    config?.free_tier_go_active_cooldown_sec !== undefined
+  ) {
+    const goActiveSec = clampNumberRange(
+      config.free_tier_go_active_cooldown_sec,
+      60,
+      86400,
+      DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC,
+    );
+    explicitDurationMs = goActiveSec * 1000;
+  }
+  let defaultCooldownMs = opts.defaultCooldownMs;
+  if (defaultCooldownMs === undefined && config?.free_tier_cooldown_sec !== undefined) {
+    const normalSec = clampNumberRange(
+      config.free_tier_cooldown_sec,
+      60,
+      86400,
+      DEFAULT_FREE_TIER_COOLDOWN_SEC,
+    );
+    defaultCooldownMs = normalSec * 1000;
+  }
+  if (defaultCooldownMs === undefined) defaultCooldownMs = DEFAULT_FREE_TIER_COOLDOWN_MS;
   const explicitNum = Number(explicitDurationMs);
   const defaultNum = Number(defaultCooldownMs);
   const MAX_GO_ACTIVE_COOLDOWN_MS = 86400_000;
@@ -1901,24 +2179,16 @@ export function writeFreeTierCooldown(
   } else {
     durationMs = DEFAULT_FREE_TIER_COOLDOWN_MS;
   }
-  const nowNum = Number(now);
-  const nowMs = Number.isFinite(nowNum) ? nowNum : Date.now();
   const newUntil = nowMs + durationMs;
   let existing = null;
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    const existingUntil = Number(parsed?.until);
-    if (Number.isFinite(existingUntil) && existingUntil > 0) {
-      existing = {
-        until: existingUntil,
-        reason: typeof parsed?.reason === 'string' ? parsed.reason : '',
-        duration_ms: Number(parsed?.duration_ms) || 0,
-        retry_after_ms: parsed?.retry_after_ms ?? null,
-      };
-    }
-  } catch {
-    /* no existing cooldown file */
+  const existingUntilRaw = Number(existingRaw?.until);
+  if (Number.isFinite(existingUntilRaw) && existingUntilRaw > 0) {
+    existing = {
+      until: existingUntilRaw,
+      reason: typeof existingRaw?.reason === 'string' ? existingRaw.reason : '',
+      duration_ms: Number(existingRaw?.duration_ms) || 0,
+      retry_after_ms: existingRaw?.retry_after_ms ?? null,
+    };
   }
   const existingUntil = existing ? existing.until : 0;
   const finalUntil = Math.max(existingUntil || 0, newUntil);
@@ -1938,15 +2208,99 @@ export function writeFreeTierCooldown(
         : null,
     written_at: new Date(nowMs).toISOString(),
   };
-  try {
-    fs.mkdirSync(logDir, { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tmpPath, filePath);
-    return payload;
-  } catch {
-    return null;
+  if (Object.keys(prunedConversations).length > 0) {
+    payload.conversations = prunedConversations;
   }
+  if (!writeJsonAtomic(filePath, payload)) return null;
+  return payload;
+}
+
+export const VARIANT_UNAVAILABLE_CACHE_FILENAME = '.variant-unavailable-cache.json';
+const variantUnavailableMemoryCache = new Map();
+
+function variantUnavailableCachePath(logDir) {
+  if (typeof logDir !== 'string' || !logDir.trim()) return null;
+  return path.join(logDir, VARIANT_UNAVAILABLE_CACHE_FILENAME);
+}
+
+function variantCacheExpiry(value) {
+  if (typeof value === 'number') return value;
+  if (value && typeof value === 'object') {
+    const candidates = [value.until, value.expires_at, value.expires_at_ms, value.until_ms];
+    for (const candidate of candidates) {
+      const n = Number(candidate);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return 0;
+}
+
+function readVariantUnavailableCache(logDir, nowMs) {
+  const filePath = variantUnavailableCachePath(logDir);
+  const memoryKey = filePath || '__memory__';
+  let rawEntries = {};
+  if (filePath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)) {
+          rawEntries = parsed.entries;
+        } else if (parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
+          rawEntries = parsed.models;
+        } else {
+          rawEntries = parsed;
+        }
+      }
+    } catch {
+      const mem = variantUnavailableMemoryCache.get(memoryKey);
+      if (mem && typeof mem === 'object') rawEntries = mem;
+    }
+  } else {
+    const mem = variantUnavailableMemoryCache.get(memoryKey);
+    if (mem && typeof mem === 'object') rawEntries = mem;
+  }
+  const active = {};
+  for (const [spec, value] of Object.entries(rawEntries || {})) {
+    const expiry = variantCacheExpiry(value);
+    if (Number.isFinite(expiry) && expiry > nowMs) active[spec] = expiry;
+  }
+  variantUnavailableMemoryCache.set(memoryKey, active);
+  return active;
+}
+
+function isVariantUnavailableCached(logDir, modelSpec, nowMs, ttlSec) {
+  if (!modelSpec) return false;
+  const configuredTtl = Number(ttlSec);
+  if (Number.isFinite(configuredTtl) && configuredTtl === 0) return false;
+  const entries = readVariantUnavailableCache(logDir, nowMs);
+  return Boolean(entries[modelSpec] && entries[modelSpec] > nowMs);
+}
+
+function recordVariantUnavailableCache(logDir, modelSpec, nowMs, ttlSec) {
+  if (!modelSpec) return;
+  const spec = String(modelSpec);
+  const configuredTtl = Number(ttlSec);
+  if (Number.isFinite(configuredTtl) && configuredTtl === 0) return;
+  const effectiveTtlSec =
+    Number.isFinite(configuredTtl) && configuredTtl > 0
+      ? configuredTtl
+      : DEFAULT_VARIANT_UNAVAILABLE_TTL_SEC;
+  const expiry = nowMs + Math.max(1, Math.floor(effectiveTtlSec * 1000));
+  const filePath = variantUnavailableCachePath(logDir);
+  const memoryKey = filePath || '__memory__';
+  const entries = readVariantUnavailableCache(logDir, nowMs);
+  entries[spec] = expiry;
+  variantUnavailableMemoryCache.set(memoryKey, entries);
+  if (!filePath) return;
+  const payload = {
+    entries: Object.fromEntries(
+      Object.entries(entries).map(([key, until]) => [
+        key,
+        { until, until_iso: new Date(until).toISOString() },
+      ]),
+    ),
+  };
+  writeJsonAtomic(filePath, payload);
 }
 
 function buildReason(category, match, haystack, errText, stderr, stdout, exitCode) {
@@ -2446,6 +2800,8 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
     idleTimeoutSec = 0,
     signal = null,
     onProgress = null,
+    onSpawn = null,
+    onExit = null,
   } = payload;
   const spawnFn = deps.spawn || spawn;
   const nowFn = deps.now || (() => Date.now());
@@ -2499,6 +2855,14 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
       return;
     }
 
+    if (typeof onSpawn === 'function') {
+      try {
+        onSpawn(child?.pid ?? null);
+      } catch {
+        /* non-fatal */
+      }
+    }
+
     const finish = (code) => {
       if (settled) return;
       settled = true;
@@ -2512,6 +2876,13 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
           /* ignore */
         }
         abortHandler = null;
+      }
+      if (typeof onExit === 'function') {
+        try {
+          onExit();
+        } catch {
+          /* non-fatal */
+        }
       }
       let exitCode = code;
       if (aborted) exitCode = 130;
@@ -3494,6 +3865,7 @@ export function createRouter(deps = {}) {
       : deps.execCommand || execShellCommand;
   const nowFn = deps.now || (() => Date.now());
   const configPath = deps.configPath || process.env.OPENCODE_ROUTER_CONFIG || DEFAULT_CONFIG_PATH;
+  const defaultConversationId = deps.defaultConversationId;
   const hasInjectedServerDeps = Boolean(deps.execCommand || deps.runShell || deps.spawn || deps.detectServer);
   const serverDeps = {
     ...(deps.probeUrl ? { probeUrl: deps.probeUrl } : {}),
@@ -3530,7 +3902,7 @@ export function createRouter(deps = {}) {
     };
   }
 
-  function getConfig() {
+  function getConfig(_workspace = process.cwd()) {
     const cfg = loadConfig(configPath);
     stateStore.setLogDir(cfg.log_dir);
     taskSemaphore.setLimit(cfg.concurrency?.max_parallel_tasks || DEFAULT_CONCURRENCY.max_parallel_tasks);
@@ -3602,6 +3974,86 @@ export function createRouter(deps = {}) {
     if (enforce === true) return hasSync ? nowFn() + syncSec * 1000 : null;
     if (!input?.timeout_sec && hasSync) return nowFn() + syncSec * 1000;
     return null;
+  }
+
+  function shouldAutoBackground(input, callOptions, cfg) {
+    const syncSec = Number(cfg?.sync_deadline_sec);
+    return (
+      cfg?.auto_background_on_sync_deadline !== false &&
+      input?.auto_background !== false &&
+      input?.async !== true &&
+      callOptions?.asyncTask !== true &&
+      callOptions?.enforceSyncDeadline !== false &&
+      Number.isFinite(syncSec) &&
+      syncSec > 0
+    );
+  }
+
+  async function maybeAutoBackground({ tool, input, callOptions, cfg, startInfo, run }) {
+    if (!shouldAutoBackground(input, callOptions, cfg)) return null;
+    const signal = callOptions?.signal || input?.signal || null;
+    if (signal?.aborted) {
+      throw new AbortError('Aborted');
+    }
+    const started = startBackgroundTask({ tool, input, callOptions, startInfo, run });
+    const handle = backgroundTasks.get(started?.task_id);
+    if (!handle || !handle.promise) return started;
+    const syncMs = Math.max(1, Math.round(Number(cfg.sync_deadline_sec) * 1000));
+    const sentinel = Symbol('auto-background-timeout');
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(sentinel), syncMs);
+    });
+    let outcome;
+    let abortHandler = null;
+    const abortPromise = signal
+      ? new Promise((_, reject) => {
+          abortHandler = () => {
+            try {
+              handle.controller?.abort();
+            } catch {
+              /* ignore */
+            }
+            reject(new AbortError('Aborted'));
+          };
+          signal.addEventListener('abort', abortHandler, { once: true });
+        })
+      : null;
+    try {
+      outcome = await Promise.race(
+        abortPromise ? [handle.promise, timeoutPromise, abortPromise] : [handle.promise, timeoutPromise],
+      );
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+        try {
+          handle.controller?.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && abortHandler) {
+        try {
+          signal.removeEventListener('abort', abortHandler);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (outcome !== sentinel) return outcome;
+    const progress = handle.progress ?? null;
+    return {
+      status: 'running',
+      auto_backgrounded: true,
+      task_id: started.task_id,
+      tool,
+      session_id: progress?.session_id ?? handle.result?.session_id ?? null,
+      progress,
+      message:
+        'Sync wait budget reached; task automatically promoted to background. Use wait/task/cancel with task_id.',
+    };
   }
 
   function pruneCompletedBackgroundTasks(maxCompleted = 50) {
@@ -3945,7 +4397,31 @@ export function createRouter(deps = {}) {
     idleTimeoutSec = 0,
     onProgress = null,
     deadlineAt = null,
+    taskId = null,
   }) {
+    const recordChildSpawn = (pid) => {
+      if (!taskId) return;
+      const n = Number(pid);
+      if (!Number.isFinite(n) || n <= 0) return;
+      try {
+        stateStore.updateTaskProcess(taskId, {
+          owner_pid: process.pid,
+          child_pid: n,
+          child_pgid: n,
+          child_start_time: readProcStartTime(n),
+        });
+      } catch {
+        /* non-fatal */
+      }
+    };
+    const clearChildPids = () => {
+      if (!taskId) return;
+      try {
+        stateStore.updateTaskProcess(taskId, { child_pid: null, child_pgid: null, child_start_time: null });
+      } catch {
+        /* non-fatal */
+      }
+    };
     const deadlineResult = () => ({
       exitCode: 124,
       stdout: '',
@@ -4013,6 +4489,8 @@ export function createRouter(deps = {}) {
             idleTimeoutSec,
             signal,
             onProgress,
+            onSpawn: recordChildSpawn,
+            onExit: clearChildPids,
           },
           { spawn: spawnImpl, now: nowFn },
         );
@@ -4056,11 +4534,51 @@ export function createRouter(deps = {}) {
     idleTimeoutSec = 0,
     onProgress = null,
     levelOffset = 0,
+    conversationKey = null,
   }) {
     const attempts = [];
     const fallbackReasons = [];
     const estimatedTokens = estimatePromptTokens(prompt);
     const cooldownLogDir = cfg?.log_dir || logDir || null;
+    const effectiveConversationKey = normalizeConversationKey(
+      conversationKey ?? resolveConversationKey({}, { defaultConversationId }),
+    );
+    const variantCacheTtlSec =
+      Number.isFinite(Number(cfg?.variant_unavailable_ttl_sec)) &&
+      Number(cfg?.variant_unavailable_ttl_sec) >= 0
+        ? Number(cfg.variant_unavailable_ttl_sec)
+        : DEFAULT_VARIANT_UNAVAILABLE_TTL_SEC;
+    const recordSkippedTier = ({
+      level: skipLevel,
+      label: skipLabel,
+      tierId: skipTierId,
+      model,
+      reason,
+      attemptReason = reason,
+      fallbackNote = `skipped ${skipLabel}: ${reason}`,
+    }) => {
+      fallbackReasons.push(fallbackNote);
+      attempts.push({
+        level: skipLevel,
+        name: skipLabel,
+        model,
+        skipped: true,
+        reason: attemptReason,
+      });
+      if (taskId) {
+        stateStore.markAttemptEnd(taskId, {
+          tier_id: skipTierId,
+          level: skipLevel,
+          name: skipLabel,
+          phase: mode,
+          model,
+          ok: false,
+          skipped: true,
+          reason: attemptReason,
+          fallback_reasons: fallbackReasons,
+        });
+      }
+    };
     const safeLevelOffset = Number.isFinite(Number(levelOffset)) && Number(levelOffset) > 0
       ? Math.floor(Number(levelOffset))
       : 0;
@@ -4101,33 +4619,21 @@ export function createRouter(deps = {}) {
 
       if (preferPaid && isFreeTier(tier)) {
         const preferReason = 'prefer_paid enabled';
-        fallbackReasons.push(`skipped ${label}: ${preferReason}`);
-        attempts.push({
+        recordSkippedTier({
           level,
-          name: label,
+          label,
+          tierId,
           model: formatModelSpec(tier.model, tier.variant),
-          skipped: true,
           reason: preferReason,
         });
-        if (taskId) {
-          stateStore.markAttemptEnd(taskId, {
-            tier_id: tierId,
-            level,
-            name: label,
-            phase: mode,
-            model: formatModelSpec(tier.model, tier.variant),
-            ok: false,
-            skipped: true,
-            reason: preferReason,
-            fallback_reasons: fallbackReasons,
-          });
-        }
         continue;
       }
 
-      // Free-tier global cooldown: skip free tiers when the workspace recently hit
+      // Free-tier cooldown: skip free tiers when this conversation/workspace recently hit
       // a free-usage limit and a non-free fallback tier is still available.
-      const cooldown = readFreeTierCooldown(cooldownLogDir);
+      const cooldown = readFreeTierCooldown(cooldownLogDir, cfg, {
+        conversationKey: effectiveConversationKey,
+      });
       if (
         isFreeTier(tier) &&
         cooldown &&
@@ -4135,60 +4641,58 @@ export function createRouter(deps = {}) {
         tiers.slice(level + 1).some((t) => !isFreeTier(t))
       ) {
         const cooldownReason = `free tier cooldown active until ${new Date(cooldown.until).toISOString()}${cooldown.reason ? ` (${cooldown.reason})` : ''}`;
-        const spec = formatModelSpec(tier.model, tier.variant);
-        fallbackReasons.push(`skipped ${label}: ${cooldownReason}`);
-        attempts.push({
+        recordSkippedTier({
           level,
-          name: label,
-          model: spec,
-          skipped: true,
+          label,
+          tierId,
+          model: formatModelSpec(tier.model, tier.variant),
           reason: cooldownReason,
         });
-        if (taskId) {
-          stateStore.markAttemptEnd(taskId, {
-            tier_id: tierId,
-            level,
-            name: label,
-            phase: mode,
-            model: spec,
-            ok: false,
-            skipped: true,
-            reason: cooldownReason,
-            fallback_reasons: fallbackReasons,
-          });
-        }
         continue;
       }
 
       // Context-budget pre-check for fallback entries (never for the primary tier).
       if (level > 0 && tier.max_context_hint && estimatedTokens > Number(tier.max_context_hint) * 0.9) {
-        const reason = `skipped ${label}: estimated context exceeds ${tier.max_context_hint} (estimated ${estimatedTokens} tokens)`;
-        fallbackReasons.push(reason);
-        attempts.push({
+        const contextReason = `estimated context exceeds ${tier.max_context_hint}`;
+        recordSkippedTier({
           level: attemptLevel,
-          name: label,
+          label,
+          tierId,
           model: formatModelSpec(tier.model, tier.variant),
-          skipped: true,
-          reason: `estimated context exceeds ${tier.max_context_hint}`,
+          reason: contextReason,
+          fallbackNote: `skipped ${label}: ${contextReason} (estimated ${estimatedTokens} tokens)`,
         });
-        if (taskId) {
-          stateStore.markAttemptEnd(taskId, {
-            tier_id: tierId,
-            level: attemptLevel,
-            name: label,
-            phase: mode,
-            model: formatModelSpec(tier.model, tier.variant),
-            ok: false,
-            skipped: true,
-            reason: `estimated context exceeds ${tier.max_context_hint}`,
-            fallback_reasons: fallbackReasons,
-          });
-        }
         continue;
       }
 
       let variant = tier.variant;
       let variantRetried = false;
+      let attemptTier = tier;
+      const initialSpec = formatModelSpec(tier.model, tier.variant);
+      if (typeof initialSpec === 'string' && initialSpec.includes('#')) {
+        const cacheNow = nowFn();
+        if (isVariantUnavailableCached(cooldownLogDir, initialSpec, cacheNow, variantCacheTtlSec)) {
+          const strippedModel = stripModelVariant(tier.model);
+          const strippedSpec = formatModelSpec(strippedModel, '');
+          if (isVariantUnavailableCached(cooldownLogDir, strippedSpec, cacheNow, variantCacheTtlSec)) {
+            const cachedReason = `model variant unavailable (cached): ${initialSpec}`;
+            recordSkippedTier({
+              level,
+              label,
+              tierId,
+              model: initialSpec,
+              reason: cachedReason,
+            });
+            continue;
+          }
+          fallbackReasons.push(
+            `variant_unavailable cached for ${initialSpec}; using ${strippedSpec} without #variant`,
+          );
+          attemptTier = { ...tier, model: strippedModel, variant: '' };
+          variant = '';
+          variantRetried = true;
+        }
+      }
 
       for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
         if (signal?.aborted) return cancelledReturn();
@@ -4197,9 +4701,9 @@ export function createRouter(deps = {}) {
           remainingSec = (deadlineAt - nowFn()) / 1000;
           if (remainingSec <= 1) return deadlineReturn();
         }
-        const spec = formatModelSpec(tier.model, variant);
+        const spec = formatModelSpec(attemptTier.model, variant);
         const requestedTierFiles = Array.isArray(tier.files) ? tier.files : files;
-        const tierFiles = isTextOnlyModel(tier.model) ? [] : requestedTierFiles;
+        const tierFiles = isTextOnlyModel(attemptTier.model) ? [] : requestedTierFiles;
         const args = buildRunArgs(mode, spec, server, prompt, sessionId, tierFiles);
         const callEnv =
           server?.mode === 'warm-server' && server.password
@@ -4227,6 +4731,7 @@ export function createRouter(deps = {}) {
             idleTimeoutSec,
             onProgress,
             deadlineAt,
+            taskId,
           });
         } catch (err) {
           if (signal?.aborted || err?.code === 'ABORT_ERR') return cancelledReturn();
@@ -4345,7 +4850,7 @@ export function createRouter(deps = {}) {
         if (ok) {
           return {
             ok: true,
-            tier,
+            tier: attemptTier,
             tierLabel: label,
             level: attemptLevel,
             spec,
@@ -4359,7 +4864,7 @@ export function createRouter(deps = {}) {
         }
 
         if (
-          isFreeTier(tier) &&
+          isFreeTier(attemptTier) &&
           isFreeTierLimitError(
             [parsedError, parsed.errorText || '', safeStderr, safeStdout].join('\n'),
           )
@@ -4388,12 +4893,20 @@ export function createRouter(deps = {}) {
             );
             cooldownOpts.defaultCooldownMs = normalSec * 1000;
           }
-          writeFreeTierCooldown(cooldownLogDir, cooldownOpts);
+          if (effectiveConversationKey !== 'global') {
+            writeFreeTierCooldown(cooldownLogDir, cfg, cooldownOpts.reason, {
+              now: cooldownOpts.now,
+              isGoActive: goActive,
+              conversationKey: effectiveConversationKey,
+            });
+          } else {
+            writeFreeTierCooldown(cooldownLogDir, cooldownOpts);
+          }
         }
 
         lastFailure = {
           level: attemptLevel,
-          tier,
+          tier: attemptTier,
           tierLabel: label,
           spec,
           result: res,
@@ -4453,6 +4966,7 @@ export function createRouter(deps = {}) {
               idleTimeoutSec,
               onProgress,
               deadlineAt,
+              taskId,
             });
             if (checkRes?.deadlineExceeded) return deadlineReturn();
             const parsedCheck = parseOpenCodeJsonOutput(checkRes.stdout);
@@ -4551,12 +5065,23 @@ export function createRouter(deps = {}) {
           };
         }
 
-        // Variant unavailable: retry the same model once without the #variant suffix.
-        if (classification.category === 'variant_unavailable' && tier.variant && !variantRetried) {
-          variantRetried = true;
-          variant = '';
-          fallbackReasons.push(`variant_unavailable on ${spec}; retrying ${tier.model} without #variant`);
-          continue;
+        // Variant unavailable: cache the failing spec and retry the same model once
+        // without its #variant suffix (covering both tier.variant and embedded model#variant).
+        if (classification.category === 'variant_unavailable') {
+          recordVariantUnavailableCache(cooldownLogDir, spec, nowFn(), variantCacheTtlSec);
+          const hadVariant =
+            Boolean(tier.variant) ||
+            (typeof tier.model === 'string' && tier.model.includes('#'));
+          if (hadVariant && !variantRetried) {
+            variantRetried = true;
+            const strippedModel = stripModelVariant(tier.model);
+            attemptTier = { ...tier, model: strippedModel, variant: '' };
+            variant = '';
+            fallbackReasons.push(
+              `variant_unavailable on ${spec}; retrying ${strippedModel} without #variant`,
+            );
+            continue;
+          }
         }
 
         if (classification.shouldFallback) {
@@ -4602,6 +5127,7 @@ export function createRouter(deps = {}) {
   async function routeExplore(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
+    const conversationKey = resolveConversationKey(input, { defaultConversationId });
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const question = String(input.question ?? '').trim();
     if (!question) {
@@ -4635,6 +5161,25 @@ export function createRouter(deps = {}) {
         run: (innerInput, innerCallOptions) => routeExplore(innerInput, innerCallOptions),
       });
     }
+
+    const autoBackgroundResult = await maybeAutoBackground({
+      tool: 'route_explore',
+      input,
+      callOptions,
+      cfg,
+      startInfo: (_taskId, startedAtIso) => ({
+        tool: 'route_explore',
+        input: { question },
+        workspace_dir: workspaceDir,
+        initial_tier: 'L1',
+        initial_model: formatModelSpec(cfg.explore.model, cfg.explore.variant),
+        target_paths: normalizeStringList(input.target_paths),
+        log_dir: cfg.log_dir,
+        started_at: startedAtIso,
+      }),
+      run: (innerInput, innerCallOptions) => routeExplore(innerInput, innerCallOptions),
+    });
+    if (autoBackgroundResult) return autoBackgroundResult;
 
     const dispatch = beginDispatch();
     try {
@@ -4673,6 +5218,7 @@ export function createRouter(deps = {}) {
       workspaceDir,
       server,
       cfg,
+      conversationKey,
       taskId: task.id,
       preferPaid,
       deadlineAt,
@@ -4796,6 +5342,7 @@ export function createRouter(deps = {}) {
   async function routeImplement(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
+    const conversationKey = resolveConversationKey(input, { defaultConversationId });
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const spec = String(input.spec ?? '').trim();
     const sessionId = typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
@@ -4851,6 +5398,35 @@ export function createRouter(deps = {}) {
         run: (innerInput, innerCallOptions) => routeImplement(innerInput, innerCallOptions),
       });
     }
+
+    const autoBackgroundResult = await maybeAutoBackground({
+      tool: 'route_implement',
+      input,
+      callOptions,
+      cfg,
+      startInfo: (_taskId, startedAtIso) => {
+        const initialModelTier =
+          profileOverride === 'coder_fast'
+            ? cfg.coder_fast || DEFAULT_CODER_FAST
+            : profileOverride
+              ? resolveProfileConfig(cfg, profileOverride, { ...cfg.coder, name: 'coder' }).tier
+              : cfg.coder;
+        return {
+          tool: 'route_implement',
+          input: { spec: spec || `[continue session ${sessionId}]` },
+          workspace_dir: workspaceDir,
+          initial_tier: 'L2',
+          initial_model: formatModelSpec(initialModelTier.model, initialModelTier.variant),
+          allowed_files: allowedFiles,
+          verify_command: verifyCommand || null,
+          log_dir: cfg.log_dir,
+          started_at: startedAtIso,
+          session_id: sessionId,
+        };
+      },
+      run: (innerInput, innerCallOptions) => routeImplement(innerInput, innerCallOptions),
+    });
+    if (autoBackgroundResult) return autoBackgroundResult;
 
     const dispatch = beginDispatch();
     try {
@@ -4927,6 +5503,7 @@ export function createRouter(deps = {}) {
           workspaceDir,
           server,
           cfg,
+          conversationKey,
           taskId: task.id,
           sessionId,
           progressCheckOnTimeout: true,
@@ -5235,6 +5812,7 @@ export function createRouter(deps = {}) {
   async function routeVerify(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
+    const conversationKey = resolveConversationKey(input, { defaultConversationId });
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const commandOrGoal = String(input.command_or_goal ?? '').trim();
     if (!commandOrGoal) {
@@ -5365,6 +5943,7 @@ export function createRouter(deps = {}) {
       workspaceDir,
       server,
       cfg,
+      conversationKey,
       taskId: task.id,
       preferPaid,
       deadlineAt,
@@ -5414,6 +5993,7 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         cfg,
+        conversationKey,
         taskId: task.id,
         preferPaid,
         deadlineAt,
@@ -5548,6 +6128,7 @@ export function createRouter(deps = {}) {
   async function routeReview(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
+    const conversationKey = resolveConversationKey(input, { defaultConversationId });
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const mode = typeof input.mode === 'string' ? input.mode.trim() : '';
     const content = String(input.content ?? '').trim();
@@ -5618,6 +6199,27 @@ export function createRouter(deps = {}) {
         run: (innerInput, innerCallOptions) => routeReview(innerInput, innerCallOptions),
       });
     }
+
+    const autoBackgroundResult = await maybeAutoBackground({
+      tool: 'route_review',
+      input,
+      callOptions,
+      cfg,
+      startInfo: (_taskId, startedAtIso) => ({
+        tool: 'route_review',
+        input: { mode, content },
+        workspace_dir: workspaceDir,
+        initial_tier: 'L3',
+        initial_model: formatModelSpec(cfg.critic.model, cfg.critic.variant),
+        target_paths: targetPaths,
+        parent_task_id: parentTaskId,
+        review_mode: mode,
+        log_dir: cfg.log_dir,
+        started_at: startedAtIso,
+      }),
+      run: (innerInput, innerCallOptions) => routeReview(innerInput, innerCallOptions),
+    });
+    if (autoBackgroundResult) return autoBackgroundResult;
 
     let diffText = '';
     let untrackedFrontendFiles = [];
@@ -5757,6 +6359,7 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         cfg,
+        conversationKey,
         taskId: task.id,
         files,
         preferPaid,
@@ -5817,6 +6420,7 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         cfg,
+        conversationKey,
         taskId: task.id,
         files: existingAssetFiles,
         preferPaid,
@@ -5873,6 +6477,7 @@ export function createRouter(deps = {}) {
           workspaceDir,
           server,
           cfg,
+          conversationKey,
           taskId: task.id,
           files: [],
           levelOffset: 1,
@@ -5932,6 +6537,7 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         cfg,
+        conversationKey,
         taskId: task.id,
         files: [],
         preferPaid,
@@ -5966,6 +6572,7 @@ export function createRouter(deps = {}) {
           workspaceDir,
           server,
           cfg,
+          conversationKey,
           taskId: task.id,
           files: existingAssetFiles,
           levelOffset: 1,
@@ -6015,6 +6622,7 @@ export function createRouter(deps = {}) {
         workspaceDir,
         server,
         cfg,
+        conversationKey,
         taskId: task.id,
         preferPaid,
         deadlineAt,
@@ -6207,6 +6815,7 @@ export function createRouter(deps = {}) {
   async function routeSwarm(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
+    const conversationKey = resolveConversationKey(input, { defaultConversationId });
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const mode = typeof input.mode === 'string' ? input.mode.trim() : '';
     const sharedSop = String(input.shared_sop ?? '').trim();
@@ -6344,6 +6953,28 @@ export function createRouter(deps = {}) {
       });
     }
 
+    const autoBackgroundResult = await maybeAutoBackground({
+      tool: 'route_swarm',
+      input,
+      callOptions,
+      cfg,
+      startInfo: (_taskId, startedAtIso) => ({
+        tool: 'route_swarm',
+        input: { mode, shared_sop: sharedSop, tasks: normalizedTasks },
+        workspace_dir: workspaceDir,
+        initial_tier: 'Swarm',
+        initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+        batch_id: _taskId,
+        swarm_mode: mode,
+        swarm_profile: profileName,
+        total_shards: normalizedTasks.length,
+        log_dir: cfg.log_dir,
+        started_at: startedAtIso,
+      }),
+      run: (innerInput, innerCallOptions) => routeSwarm(innerInput, innerCallOptions),
+    });
+    if (autoBackgroundResult) return autoBackgroundResult;
+
     const signal = callOptions?.signal || input.signal || null;
     const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
     const preferPaid =
@@ -6458,6 +7089,7 @@ export function createRouter(deps = {}) {
           workspaceDir: execDir,
           server,
           cfg,
+          conversationKey,
           taskId: shardTask.id,
           progressCheckOnTimeout: enableCoderProgressCheck,
           progressCheckTimeoutSec,
@@ -6998,11 +7630,138 @@ export function createRouter(deps = {}) {
     };
   }
 
+  function prepareTaskState(input = {}) {
+    const workspaceDir = resolveWorkspace(input?.workspace_dir);
+    let cfg = null;
+    try {
+      cfg = getConfig(workspaceDir);
+      if (cfg?.log_dir) stateStore.setLogDir(cfg.log_dir);
+    } catch {
+      /* non-fatal: fall back to existing log dir */
+    }
+    stateStore.reloadFromDisk();
+    return { workspaceDir, cfg };
+  }
+
+  function isTaskTerminalStatus(status) {
+    return status !== 'running' && status !== 'pending';
+  }
+
+  function isPidAlive(pid) {
+    const n = Number(pid);
+    if (!Number.isFinite(n) || n <= 0) return false;
+    try {
+      process.kill(n, 0);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'EPERM') return true;
+      return false;
+    }
+  }
+
+  function isProcessGroupAlive(pgid) {
+    const n = Number(pgid);
+    if (!Number.isFinite(n) || n <= 0) return false;
+    try {
+      process.kill(-n, 0);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'EPERM') return true;
+      return false;
+    }
+  }
+
+  function isTaskProcessIdentityValid(pidRaw, expectedStartTime) {
+    const expected =
+      typeof expectedStartTime === 'string'
+        ? expectedStartTime.trim()
+        : expectedStartTime !== null && expectedStartTime !== undefined
+          ? String(expectedStartTime).trim()
+          : '';
+    if (!expected) return true;
+    const pid = Number(pidRaw);
+    if (!Number.isFinite(pid) || pid <= 0) return false;
+    const actual = readProcStartTime(pid);
+    return actual !== null && actual === expected;
+  }
+
+  function signalTaskProcess(pgidRaw, pidRaw, signal, expectedStartTime = null) {
+    const pgid = Number(pgidRaw);
+    const pid = Number(pidRaw);
+    if (!isTaskProcessIdentityValid(pid, expectedStartTime)) return false;
+    let sent = false;
+    if (
+      Number.isFinite(pgid) &&
+      pgid > 0 &&
+      pgid !== process.pid &&
+      Number.isFinite(pid) &&
+      pid > 0 &&
+      pgid === pid
+    ) {
+      try {
+        process.kill(-pgid, signal);
+        sent = true;
+      } catch (err) {
+        if (err && err.code !== 'ESRCH' && err.code !== 'EPERM') {
+          /* ignore */
+        }
+      }
+    }
+    if (Number.isFinite(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, signal);
+        sent = true;
+      } catch (err) {
+        if (err && err.code !== 'ESRCH' && err.code !== 'EPERM') {
+          /* ignore */
+        }
+      }
+    }
+    return sent;
+  }
+
+  function detectAndMarkOrphan(taskId, task) {
+    if (!task || task.status !== 'running') return null;
+    const ownerPid = Number(task.owner_pid);
+    const childPid = Number(task.child_pid);
+    if (
+      !Number.isFinite(ownerPid) ||
+      ownerPid <= 0 ||
+      ownerPid === process.pid ||
+      !Number.isFinite(childPid) ||
+      childPid <= 0
+    ) {
+      return null;
+    }
+    if (isPidAlive(ownerPid) || isPidAlive(childPid)) return null;
+    const message = 'Task process exited unexpectedly (orphan detected)';
+    const startedMs = Date.parse(task.started_at || '');
+    try {
+      stateStore.finishTask(taskId, {
+        status: 'failed',
+        summary: message,
+        error: message,
+        session_id: task.session_id ?? null,
+        modified_files: Array.isArray(task.modified_files) ? task.modified_files : [],
+        progress: task.progress ?? null,
+        tool: task.tool,
+        async: Boolean(task.async),
+        duration_ms: Number.isFinite(startedMs)
+          ? Math.max(0, nowFn() - startedMs)
+          : Number(task.duration_ms) || 0,
+      });
+    } catch {
+      /* non-fatal */
+    }
+    return stateStore.getTask(taskId, { reload: false });
+  }
+
   async function routeWait(input = {}, callOptions = {}) {
     const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
     if (!taskId) {
       return { status: 'not_found', task_id: null, error: 'task_id is required' };
     }
+    prepareTaskState(input);
     const rawWait = Number(input?.wait_sec);
     const waitSec = Number.isFinite(rawWait) ? Math.min(120, Math.max(0, rawWait)) : 30;
     const waitMs = Math.round(waitSec * 1000);
@@ -7010,7 +7769,7 @@ export function createRouter(deps = {}) {
     if (live) {
       if (live.status !== 'running') {
         if (live.result) return live.result;
-        const persisted = stateStore.getTask(taskId, { reload: true });
+        const persisted = stateStore.getTask(taskId, { reload: false });
         if (persisted) return { ...persisted, task_id: persisted.id || taskId };
         return { status: live.status || 'done', task_id: taskId, tool: live.tool };
       }
@@ -7018,27 +7777,103 @@ export function createRouter(deps = {}) {
       if (live.status !== 'running' && live.result) return live.result;
       return buildLiveProgress(live);
     }
-    const persisted = stateStore.getTask(taskId, { reload: true });
-    if (persisted) return { ...persisted, task_id: persisted.id || taskId };
-    return { status: 'not_found', task_id: taskId, error: 'Task not found' };
+    const deadlineMs = Date.now() + waitMs;
+    for (;;) {
+      stateStore.reloadFromDisk();
+      const task = stateStore.getTask(taskId, { reload: false });
+      if (!task) {
+        return { status: 'not_found', task_id: taskId, error: 'Task not found' };
+      }
+      const orphanMarked = detectAndMarkOrphan(taskId, task);
+      if (orphanMarked) return { ...orphanMarked, task_id: orphanMarked.id || taskId };
+      if (isTaskTerminalStatus(task.status)) {
+        return { ...task, task_id: task.id || taskId };
+      }
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        return { ...task, task_id: task.id || taskId };
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(10, remaining))));
+    }
   }
 
   async function routeCancel(input = {}) {
     const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
     if (!taskId) return { status: 'not_found', task_id: null, error: 'task_id is required' };
+    prepareTaskState(input);
     const live = backgroundTasks.get(taskId);
     if (!live) {
-      const persisted = stateStore.getTask(taskId, { reload: true });
+      const persisted = stateStore.getTask(taskId, { reload: false });
       if (!persisted) return { status: 'not_found', task_id: taskId };
-      if (persisted.status === 'running') {
-        return { status: 'not_found', task_id: taskId, error: 'Task is not active in this router process' };
+      if (isTaskTerminalStatus(persisted.status)) {
+        return {
+          status: 'already_finished',
+          task_id: taskId,
+          task_status: persisted.status,
+          session_id: persisted.session_id ?? null,
+          progress: persisted.progress ?? null,
+          modified_files: Array.isArray(persisted.modified_files) ? persisted.modified_files : [],
+        };
       }
+      const childPgid = persisted.child_pgid ?? null;
+      const childPid = persisted.child_pid ?? null;
+      const childStartTime =
+        typeof persisted.child_start_time === 'string' && persisted.child_start_time.trim()
+          ? persisted.child_start_time.trim()
+          : null;
+      const identityMismatch =
+        childStartTime !== null && !isTaskProcessIdentityValid(childPid, childStartTime);
+      const termSent = identityMismatch
+        ? false
+        : signalTaskProcess(childPgid, childPid, 'SIGTERM', childStartTime);
+      if (!identityMismatch && termSent) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (!isTaskProcessIdentityValid(childPid, childStartTime)) {
+          /* PID was reused; refuse SIGKILL. */
+        } else {
+          const groupAlive =
+            Number.isFinite(Number(childPgid)) &&
+            Number(childPgid) > 0 &&
+            Number(childPgid) === Number(childPid) &&
+            isProcessGroupAlive(childPgid);
+          const pidAlive = isPidAlive(childPid);
+          if (groupAlive || pidAlive) {
+            signalTaskProcess(childPgid, childPid, 'SIGKILL', childStartTime);
+          }
+        }
+      }
+      const startedMs = Date.parse(persisted.started_at || '');
+      try {
+        stateStore.finishTask(taskId, {
+          status: 'cancelled',
+          summary: identityMismatch
+            ? 'Cancelled (cross-process); child PID identity mismatch, refused to signal'
+            : 'Cancelled (cross-process)',
+          error: 'Cancelled',
+          cancel_reason: 'cancelled_cross_process',
+          session_id: persisted.session_id ?? null,
+          modified_files: Array.isArray(persisted.modified_files) ? persisted.modified_files : [],
+          progress: persisted.progress ?? null,
+          tool: persisted.tool,
+          async: Boolean(persisted.async),
+          duration_ms: Number.isFinite(startedMs)
+            ? Math.max(0, nowFn() - startedMs)
+            : Number(persisted.duration_ms) || 0,
+        });
+      } catch {
+        /* non-fatal */
+      }
+      const updated = stateStore.getTask(taskId, { reload: false }) || persisted;
       return {
-        status: 'already_finished',
+        status: 'cancelled',
+        cancelled_cross_process: true,
+        settled: true,
         task_id: taskId,
-        session_id: persisted.session_id ?? null,
-        progress: persisted.progress ?? null,
-        modified_files: Array.isArray(persisted.modified_files) ? persisted.modified_files : [],
+        task_status: 'cancelled',
+        cancel_reason: 'cancelled_cross_process',
+        session_id: updated.session_id ?? persisted.session_id ?? null,
+        progress: updated.progress ?? persisted.progress ?? null,
+        modified_files: Array.isArray(updated.modified_files) ? updated.modified_files : [],
       };
     }
     if (live.status !== 'running') {
@@ -7047,6 +7882,7 @@ export function createRouter(deps = {}) {
       return {
         status: 'already_finished',
         task_id: taskId,
+        task_status: result?.status ?? persisted?.status ?? live.status,
         session_id: result?.session_id ?? persisted?.session_id ?? live.progress?.session_id ?? null,
         progress: live.progress ?? result?.progress_check?.progress ?? persisted?.progress ?? null,
         modified_files: Array.isArray(result?.modified_files)
@@ -7097,13 +7933,15 @@ export function createRouter(deps = {}) {
   function routerTask(input = {}) {
     const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
     if (!taskId) return null;
-    const persisted = stateStore.getTask(taskId, { reload: true });
+    prepareTaskState(input);
+    const persisted = stateStore.getTask(taskId, { reload: false });
     const live = backgroundTasks.get(taskId) || null;
     const merged = mergeTaskRecord(taskId, persisted, live);
     return merged || null;
   }
 
   function routerRecentTasks(input = {}) {
+    prepareTaskState(input);
     const opts = input && typeof input === 'object' ? input : {};
     const limitRaw = Number(opts.limit);
     const limit =
@@ -7114,7 +7952,7 @@ export function createRouter(deps = {}) {
       limit,
       status: statusFilter,
       tool: toolFilter,
-      reload: true,
+      reload: false,
     });
     const records = new Map();
     for (const task of persistedList) {

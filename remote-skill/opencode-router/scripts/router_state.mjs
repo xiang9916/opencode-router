@@ -14,6 +14,58 @@ import path from 'node:path';
 
 export const DEFAULT_MAX_TASKS = 100;
 export const STATE_FILENAME = 'dashboard-state.json';
+export const TERMINAL_STATUSES = new Set([
+  'completed',
+  'ok',
+  'failed',
+  'error',
+  'cancelled',
+  'timed_out',
+]);
+
+function sleepSync(ms) {
+  const waitMs = Math.max(1, Math.floor(Number(ms) || 1));
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  } catch {
+    const end = Date.now() + waitMs;
+    while (Date.now() < end) {
+      /* spin fallback */
+    }
+  }
+}
+
+function acquireStateLock(lockPath, { staleMs = 3000, timeoutMs = 1500 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') return false;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          try {
+            fs.rmSync(lockPath, { force: true });
+          } catch {
+            /* ignore */
+          }
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr && statErr.code === 'ENOENT') continue;
+      }
+      if (Date.now() >= deadline) return false;
+      sleepSync(15);
+    }
+  }
+}
 
 function expandHome(input) {
   const s = String(input ?? '');
@@ -24,9 +76,22 @@ function expandHome(input) {
   return s;
 }
 
-function formatModelSpec(model, variant) {
+export function stripModelVariant(modelSpec) {
+  if (modelSpec === null || modelSpec === undefined) return '';
+  const spec = typeof modelSpec === 'string' ? modelSpec : String(modelSpec);
+  const hashIdx = spec.lastIndexOf('#');
+  return hashIdx === -1 ? spec : spec.slice(0, hashIdx);
+}
+
+export function formatModelSpec(model, variant) {
+  if (variant === undefined) return model;
   const base = typeof model === 'string' ? model : String(model ?? '');
-  return variant && base && !base.includes('#') ? `${base}#${variant}` : base;
+  const stripped = stripModelVariant(base);
+  if (variant === null || variant === '') return stripped;
+  if (typeof variant === 'string' && variant.length > 0) {
+    return `${stripped}#${variant}`;
+  }
+  return stripped;
 }
 
 export function generateTaskId(tool = 'task') {
@@ -748,7 +813,12 @@ export function createStateStore(options = {}) {
       for (const diskTask of parsed.tasks) {
         if (!diskTask || typeof diskTask.id !== 'string') continue;
         const existing = tasksMap.get(diskTask.id);
-        if (!existing || (diskTask.updated_at && (!existing.updated_at || diskTask.updated_at > existing.updated_at))) {
+        if (
+          !existing ||
+          !diskTask.updated_at ||
+          !existing.updated_at ||
+          diskTask.updated_at >= existing.updated_at
+        ) {
           tasksMap.set(diskTask.id, diskTask);
         }
       }
@@ -771,12 +841,17 @@ export function createStateStore(options = {}) {
     }
   }
 
-  function saveToDisk(overrideLogDir) {
+  function saveToDisk(overrideLogDir, opts = {}) {
     if (!persist) return;
     const filePath = getStateFilePath(overrideLogDir);
     if (!filePath) return;
+    const force = Boolean(opts?.force);
+    const lockPath = `${filePath}.lock`;
+    let lockAcquired = false;
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      lockAcquired = acquireStateLock(lockPath);
+      if (!lockAcquired) return;
       // Merge tasks persisted by other processes before overwriting so concurrent
       // router processes do not drop each other's task history.
       try {
@@ -791,10 +866,36 @@ export function createStateStore(options = {}) {
                 continue;
               }
               const existing = tasksMap.get(diskTask.id);
+              const diskCancelled = diskTask.status === 'cancelled';
+              const memCancelled = existing?.status === 'cancelled';
+              if (diskCancelled && existing && !memCancelled && !force) {
+                if (
+                  diskTask.updated_at &&
+                  (!existing.updated_at || diskTask.updated_at >= existing.updated_at)
+                ) {
+                  tasksMap.set(diskTask.id, diskTask);
+                } else {
+                  tasksMap.set(diskTask.id, {
+                    ...existing,
+                    status: 'cancelled',
+                    cancel_reason: diskTask.cancel_reason ?? existing.cancel_reason ?? null,
+                    finished_at: diskTask.finished_at ?? existing.finished_at ?? null,
+                    child_pid: null,
+                    child_pgid: null,
+                    child_start_time: null,
+                  });
+                }
+                clearedTaskMarkers.delete(diskTask.id);
+                continue;
+              }
+              if (memCancelled && !diskCancelled && !force) {
+                // Preserve local cancelled state against stale non-cancelled disk data.
+                continue;
+              }
               if (
                 !existing ||
                 (diskTask.updated_at &&
-                  (!existing.updated_at || diskTask.updated_at > existing.updated_at))
+                  (!existing.updated_at || diskTask.updated_at >= existing.updated_at))
               ) {
                 tasksMap.set(diskTask.id, diskTask);
                 clearedTaskMarkers.delete(diskTask.id);
@@ -815,6 +916,14 @@ export function createStateStore(options = {}) {
       fs.renameSync(tmpPath, filePath);
     } catch {
       // non-fatal: never break router execution because of dashboard persistence
+    } finally {
+      if (lockAcquired) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
     }
   }
 
@@ -896,6 +1005,23 @@ export function createStateStore(options = {}) {
       progress: normalizeProgress(info.progress),
       error: typeof info.error === 'string' ? info.error : null,
       async: Boolean(info.async),
+      owner_pid:
+        info.owner_pid !== undefined && info.owner_pid !== null && Number.isFinite(Number(info.owner_pid))
+          ? Number(info.owner_pid)
+          : process.pid,
+      child_pid:
+        info.child_pid !== undefined && info.child_pid !== null && Number.isFinite(Number(info.child_pid))
+          ? Number(info.child_pid)
+          : null,
+      child_pgid:
+        info.child_pgid !== undefined && info.child_pgid !== null && Number.isFinite(Number(info.child_pgid))
+          ? Number(info.child_pgid)
+          : null,
+      child_start_time:
+        typeof info.child_start_time === 'string' && info.child_start_time.trim()
+          ? info.child_start_time.trim()
+          : null,
+      cancel_reason: typeof info.cancel_reason === 'string' ? info.cancel_reason : null,
       log_path: null,
       batch_id: info.batch_id || null,
       shard_id: info.shard_id || null,
@@ -996,9 +1122,17 @@ export function createStateStore(options = {}) {
     return entry;
   }
 
-  function finishTask(taskId, finalInfo = {}) {
-    const task = tasksMap.get(taskId);
+  function finishTask(taskId, finalInfo = {}, opts = {}) {
+    let task = tasksMap.get(taskId);
     if (!task) return null;
+    loadFromDisk();
+    task = tasksMap.get(taskId) || task;
+    const force = Boolean(opts?.force);
+    if (!force && TERMINAL_STATUSES.has(task.status)) {
+      // Preserve terminal status (especially cross-process cancelled) and cancel_reason.
+      emitChange('task_finished', task);
+      return task;
+    }
     const nowIso = finalInfo.finished_at || new Date().toISOString();
     task.status = finalInfo.status || 'ok';
     task.finished_at = nowIso;
@@ -1033,6 +1167,15 @@ export function createStateStore(options = {}) {
     }
     task.log_path = finalInfo.log_path ?? task.log_path;
     task.timed_out = Boolean(finalInfo.timed_out);
+    if (finalInfo.cancel_reason !== undefined) {
+      task.cancel_reason =
+        typeof finalInfo.cancel_reason === 'string' && finalInfo.cancel_reason
+          ? finalInfo.cancel_reason
+          : null;
+    }
+    task.child_pid = null;
+    task.child_pgid = null;
+    task.child_start_time = null;
     if (finalInfo.verdict !== undefined) task.verdict = finalInfo.verdict;
     if (finalInfo.review !== undefined) task.review = finalInfo.review;
     if (finalInfo.succeeded_shards !== undefined) task.succeeded_shards = finalInfo.succeeded_shards;
@@ -1051,9 +1194,10 @@ export function createStateStore(options = {}) {
     }
     task.tokens = agg;
 
-    saveToDisk();
-    emitChange('task_finished', task);
-    return task;
+    saveToDisk(undefined, { force });
+    const settledTask = tasksMap.get(taskId) || task;
+    emitChange('task_finished', settledTask);
+    return settledTask;
   }
 
   function updateTask(taskId, patch = {}) {
@@ -1090,6 +1234,48 @@ export function createStateStore(options = {}) {
     return task;
   }
 
+  function updateTaskProcess(taskId, processInfo = {}) {
+    if (!taskId || !processInfo || typeof processInfo !== 'object') return null;
+    let task = tasksMap.get(taskId);
+    if (!task) {
+      loadFromDisk();
+      task = tasksMap.get(taskId);
+    }
+    if (!task) return null;
+    const normalizePid = (value) => {
+      if (value === null || value === undefined || value === '') return null;
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+    };
+    for (const key of ['owner_pid', 'child_pid', 'child_pgid']) {
+      if (Object.prototype.hasOwnProperty.call(processInfo, key) && processInfo[key] !== undefined) {
+        task[key] = normalizePid(processInfo[key]);
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(processInfo, 'child_start_time') &&
+      processInfo.child_start_time !== undefined
+    ) {
+      const raw = processInfo.child_start_time;
+      task.child_start_time =
+        (typeof raw === 'string' && raw.trim()) || (typeof raw === 'number' && Number.isFinite(raw))
+          ? String(raw).trim()
+          : null;
+    }
+    task.updated_at = new Date().toISOString();
+    saveToDisk();
+    emitChange('task_updated', task);
+    return task;
+  }
+
+  function reloadFromDisk() {
+    loadFromDisk();
+  }
+
+  function ensureFreshState() {
+    loadFromDisk();
+  }
+
   function updateTaskProgress(taskId, progressPatch = {}) {
     const task = tasksMap.get(taskId);
     if (!task) return null;
@@ -1124,14 +1310,14 @@ export function createStateStore(options = {}) {
     });
   }
 
-  function getTask(taskId, { reload = false } = {}) {
+  function getTask(taskId, { reload = true } = {}) {
     if (reload || !tasksMap.has(taskId)) {
       loadFromDisk();
     }
     return tasksMap.get(taskId) || null;
   }
 
-  function listRecentTasks({ limit = 10, status = null, tool = null, reload = false } = {}) {
+  function listRecentTasks({ limit = 10, status = null, tool = null, reload = true } = {}) {
     if (reload) loadFromDisk();
     const clamped = Math.min(100, Math.max(1, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 10));
     const list = [];
@@ -1176,7 +1362,10 @@ export function createStateStore(options = {}) {
     markAttemptEnd,
     finishTask,
     updateTask,
+    updateTaskProcess,
     updateTaskProgress,
+    reloadFromDisk,
+    ensureFreshState,
     clearCompleted,
     getTasks,
     getTask,

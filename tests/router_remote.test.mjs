@@ -8,6 +8,13 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import { buildChildEnv } from '../scripts/router_core.mjs';
+import {
+  estimateEditLines,
+  evaluateHookPayload,
+  extractPatchInfo,
+  isLightweightConfigFile,
+  isLockfile,
+} from '../scripts/enforce_routing_hook.mjs';
 import { parseCliArgs, runCli } from '../scripts/router_cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -451,6 +458,26 @@ test('parseCliArgs and runCli verify support positional and --command/--goal wit
       verified: expectedGoal,
     });
   }
+});
+
+test('standalone CLI verify passes enforceSyncDeadline:false to routeVerify', async () => {
+  let captured = null;
+  const fakeRouter = {
+    async routeVerify(input, options) {
+      captured = { input, options };
+      return { status: 'ok', tool: 'route_verify' };
+    },
+  };
+  const { deps, stdoutText, stderrText } = captureDeps({
+    createRouter: () => fakeRouter,
+  });
+  const code = await runCli(['verify', 'npm test', '--workspace', '/ws'], deps);
+  assert.equal(code, 0);
+  assert.equal(stderrText(), '');
+  assert.ok(captured, 'routeVerify should be called');
+  assert.equal(captured.input.command_or_goal, 'npm test');
+  assert.deepEqual(captured.options, { enforceSyncDeadline: false });
+  assert.deepEqual(JSON.parse(stdoutText()), { status: 'ok', tool: 'route_verify' });
 });
 
 test('status and router_status with --compact emit single-line JSON', async () => {
@@ -1153,4 +1180,406 @@ test('router_cli parses --async, --prefer-paid, --profile coder_fast, --deadline
   assert.equal(calls.implement[0].idle_timeout_sec, 5);
   assert.equal(calls.implement[0].queue_timeout_sec, 2);
   assert.equal(JSON.parse(out.join('')).task_id, 'impl-async-1');
+});
+
+// ---------------------------------------------------------------------------
+// f) enforce_routing_hook.mjs behavior
+// ---------------------------------------------------------------------------
+
+function hookPolicy(overrides = {}) {
+  return {
+    mandatory_delegation: true,
+    max_direct_read_lines: 120,
+    max_direct_edit_lines: 20,
+    max_direct_config_bytes: 51200,
+    max_direct_config_lines: 500,
+    log_dir: '/tmp/opencode-router-remote-test-logs',
+    explore_model: 'opencode/hy4-flash-free#high',
+    coder_model: 'opencode/deepseek-v4.1-flash-free#high',
+    explore_multi_model: 'opencode-go/hy4-flash#high',
+    coder_multi_model: 'opencode-go/deepseek-v4.1-flash#high',
+    swarm_model: 'opencode-go/deepseek-v4.1-flash#high',
+    dashboard: { enabled: true, host: '127.0.0.1', port: 4098 },
+    ...overrides,
+  };
+}
+
+function evalHookPre(toolName, args, cwd, policy, extra = {}) {
+  return evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd,
+      tool_name: toolName,
+      tool_input: args,
+    },
+    { mode: 'local', policy, ...extra },
+  );
+}
+
+test('enforce_routing_hook supports both toolCall and tool_name/tool_input payload schemas', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const codeFile = path.join(cwd, 'app.js');
+  fs.writeFileSync(codeFile, 'const a = 1;\nconst b = 2;\n', 'utf8');
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+  const editArgs = {
+    TargetFile: codeFile,
+    TargetContent: 'const a = 1;',
+    ReplacementContent: 'const a = 2;',
+  };
+
+  const schema1 = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd,
+      toolCall: { name: 'replace_file_content', args: editArgs },
+    },
+    { mode: 'local', policy },
+  );
+  assert.equal(schema1.decision, 'allow');
+
+  const schema2 = evaluateHookPayload(
+    {
+      hookEventName: 'PreToolUse',
+      cwd,
+      tool_name: 'replace_file_content',
+      tool_input: editArgs,
+    },
+    { mode: 'local', policy },
+  );
+  assert.equal(schema2.decision, 'allow');
+
+  const schema2Snake = evaluateHookPayload(
+    {
+      hook_event_name: 'pre_tool_use',
+      cwd,
+      tool_name: 'write_to_file',
+      tool_input: { TargetFile: path.join(cwd, 'brand-new.js'), Content: 'export const x = 1;\n' },
+    },
+    { mode: 'local', policy },
+  );
+  assert.equal(schema2Snake.decision, 'deny');
+
+  const schema2Options = evaluateHookPayload(
+    {
+      cwd,
+      tool_name: 'write_to_file',
+      tool_input: { TargetFile: path.join(cwd, 'brand-new-2.js'), Content: 'export const y = 2;\n' },
+    },
+    { mode: 'local', policy, eventName: 'PreToolUse' },
+  );
+  assert.equal(schema2Options.decision, 'deny');
+});
+
+test('enforce_routing_hook allows small lightweight config files and blocks lockfiles', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+
+  for (const name of ['settings.json', 'config.yaml', 'config.yml', 'Cargo.toml']) {
+    const file = path.join(cwd, name);
+    const content = name.endsWith('.json') ? '{"key": 1}\n' : 'key = 1\n';
+    fs.writeFileSync(file, content, 'utf8');
+    assert.equal(isLightweightConfigFile(file), true, `${name} should be lightweight config`);
+    const res = evalHookPre(
+      'replace_file_content',
+      { TargetFile: file, TargetContent: 'key', ReplacementContent: 'key2' },
+      cwd,
+      policy,
+    );
+    assert.equal(res.decision, 'allow', `${name} small edit should be allowed: ${JSON.stringify(res)}`);
+  }
+  const newYaml = path.join(cwd, 'new-config.yaml');
+  const newConfig = evalHookPre(
+    'write_to_file',
+    { TargetFile: newYaml, Content: 'name: demo\n' },
+    cwd,
+    policy,
+  );
+  assert.equal(newConfig.decision, 'allow');
+
+  for (const name of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'Cargo.lock']) {
+    const file = path.join(cwd, name);
+    fs.writeFileSync(file, '{}\n', 'utf8');
+    assert.equal(isLockfile(file), true, `${name} should be recognized as a lockfile`);
+    const replaceRes = evalHookPre(
+      'replace_file_content',
+      { TargetFile: file, TargetContent: '{}', ReplacementContent: '{}' },
+      cwd,
+      policy,
+    );
+    assert.equal(replaceRes.decision, 'deny', `${name} must be blocked`);
+    assert.match(replaceRes.reason, /Lockfile/i);
+    const writeRes = evalHookPre(
+      'write_to_file',
+      { TargetFile: file, Content: 'x\n' },
+      cwd,
+      policy,
+    );
+    assert.equal(writeRes.decision, 'deny', `${name} write must be blocked`);
+  }
+});
+
+test('enforce_routing_hook blocks additional lockfiles and generic *.lock even for <=20-line in-place edits', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+  const names = [
+    'Gemfile.lock',
+    'Pipfile.lock',
+    'pdm.lock',
+    'deno.lock',
+    'go.sum',
+    '.terraform.lock.hcl',
+    'custom.lock',
+  ];
+  for (const name of names) {
+    const file = path.join(cwd, name);
+    fs.writeFileSync(file, 'old\n', 'utf8');
+    assert.equal(isLockfile(file), true, `${name} should be recognized as a lockfile`);
+    const cases = [
+      ['replace_file_content', { TargetFile: file, TargetContent: 'old', ReplacementContent: 'new' }],
+      ['edit_file', { file_path: file, old_string: 'old', new_string: 'new' }],
+      ['write_to_file', { TargetFile: file, Content: 'new\n' }],
+    ];
+    for (const [toolName, args] of cases) {
+      const res = evalHookPre(toolName, args, cwd, policy);
+      assert.equal(res.decision, 'deny', `${name} must be blocked for ${toolName}: ${JSON.stringify(res)}`);
+      assert.match(res.reason, /Lockfile/i, `${name} denial should mention Lockfile: ${res.reason}`);
+    }
+  }
+});
+
+test('enforce_routing_hook blocks oversized config files by bytes and by line count', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+
+  const bigBytesFile = path.join(cwd, 'big.json');
+  fs.writeFileSync(bigBytesFile, `${JSON.stringify({ data: 'x'.repeat(52000) })}\n`, 'utf8');
+  assert.ok(fs.statSync(bigBytesFile).size > 51200);
+  const bigBytesRes = evalHookPre(
+    'replace_file_content',
+    { TargetFile: bigBytesFile, TargetContent: '"x"', ReplacementContent: '"y"' },
+    cwd,
+    policy,
+  );
+  assert.equal(bigBytesRes.decision, 'deny');
+  assert.match(bigBytesRes.reason, /bytes/i);
+
+  const manyLinesFile = path.join(cwd, 'many.yaml');
+  fs.writeFileSync(
+    manyLinesFile,
+    `${Array.from({ length: 501 }, (_, i) => `key${i}: ${i}`).join('\n')}\n`,
+    'utf8',
+  );
+  const manyLinesRes = evalHookPre(
+    'replace_file_content',
+    { TargetFile: manyLinesFile, TargetContent: 'key0: 0', ReplacementContent: 'key0: 1' },
+    cwd,
+    policy,
+  );
+  assert.equal(manyLinesRes.decision, 'deny');
+  assert.match(manyLinesRes.reason, /lines/i);
+
+  const newBig = path.join(cwd, 'incoming.json');
+  const newBigRes = evalHookPre(
+    'write_to_file',
+    { TargetFile: newBig, Content: JSON.stringify({ payload: 'y'.repeat(52000) }) },
+    cwd,
+    policy,
+  );
+  assert.equal(newBigRes.decision, 'deny');
+  assert.match(newBigRes.reason, /incoming content|bytes/i);
+
+  const newMany = path.join(cwd, 'incoming.yaml');
+  const newManyRes = evalHookPre(
+    'write_to_file',
+    {
+      TargetFile: newMany,
+      Content: Array.from({ length: 501 }, (_, i) => `k${i}: ${i}`).join('\n'),
+    },
+    cwd,
+    policy,
+  );
+  assert.equal(newManyRes.decision, 'deny');
+  assert.match(newManyRes.reason, /incoming content|lines/i);
+});
+
+test('enforce_routing_hook allows small in-place edits (<=20 lines) to existing code files', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+  const codeFile = path.join(cwd, 'app.js');
+  fs.writeFileSync(
+    codeFile,
+    `${Array.from({ length: 60 }, (_, i) => `const line${i} = ${i};`).join('\n')}\n`,
+    'utf8',
+  );
+
+  const replaceRes = evalHookPre(
+    'replace_file_content',
+    {
+      TargetFile: codeFile,
+      TargetContent: 'const line0 = 0;',
+      ReplacementContent: 'const line0 = 42;',
+    },
+    cwd,
+    policy,
+  );
+  assert.equal(replaceRes.decision, 'allow');
+
+  const multiArgs = {
+    TargetFile: codeFile,
+    ReplacementChunks: [
+      {
+        TargetContent: Array.from({ length: 5 }, (_, i) => `const line${i} = ${i};`).join('\n'),
+        ReplacementContent: Array.from({ length: 5 }, (_, i) => `let line${i} = ${i};`).join('\n'),
+      },
+    ],
+  };
+  assert.equal(estimateEditLines('multi_replace_file_content', multiArgs), 5);
+  const multiRes = evalHookPre('multi_replace_file_content', multiArgs, cwd, policy);
+  assert.equal(multiRes.decision, 'allow');
+
+  const editRes = evalHookPre(
+    'edit_file',
+    { file_path: codeFile, old_string: 'const line0 = 0;', new_string: 'const line0 = 7;' },
+    cwd,
+    policy,
+  );
+  assert.equal(editRes.decision, 'allow');
+
+  const patchArgs = {
+    patch: `*** Update File: ${codeFile}\n@@\n-const line0 = 0;\n+const line0 = 1;\n`,
+  };
+  assert.equal(extractPatchInfo(patchArgs).changedLines, 2);
+  const patchRes = evalHookPre('apply_patch', patchArgs, cwd, policy);
+  assert.equal(patchRes.decision, 'allow');
+});
+
+test('enforce_routing_hook blocks large edits (>20 lines) to existing code files', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+  const codeFile = path.join(cwd, 'app.js');
+  fs.writeFileSync(codeFile, 'const baseline = 1;\n', 'utf8');
+  const lines21 = Array.from({ length: 21 }, (_, i) => `const x${i} = ${i};`).join('\n');
+
+  const cases = {
+    replace_file_content: {
+      TargetFile: codeFile,
+      TargetContent: lines21,
+      ReplacementContent: lines21,
+    },
+    multi_replace_file_content: {
+      TargetFile: codeFile,
+      ReplacementChunks: [{ TargetContent: lines21, ReplacementContent: lines21 }],
+    },
+    edit_file: {
+      file_path: codeFile,
+      old_string: lines21,
+      new_string: lines21,
+    },
+    apply_patch: {
+      patch: `*** Update File: ${codeFile}\n${lines21
+        .split('\n')
+        .map((line) => `+${line}`)
+        .join('\n')}\n`,
+    },
+  };
+
+  for (const [toolName, args] of Object.entries(cases)) {
+    const res = evalHookPre(toolName, args, cwd, policy);
+    assert.equal(res.decision, 'deny', `${toolName} should block >20-line edits`);
+    assert.match(
+      res.reason,
+      /max_direct_edit_lines|20 lines|> 20/i,
+      `${toolName} denial should mention the edit limit: ${res.reason}`,
+    );
+  }
+});
+
+test('enforce_routing_hook blocks creating new code files and deleting code files', (t) => {
+  const dir = makeTmpDir(t);
+  const cwd = path.join(dir, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const policy = hookPolicy({ log_dir: path.join(dir, 'logs') });
+  const newCodeFile = path.join(cwd, 'brand-new.js');
+
+  for (const toolName of ['write_to_file', 'create_file']) {
+    const res = evalHookPre(
+      toolName,
+      { TargetFile: newCodeFile, Content: 'export const answer = 42;\n' },
+      cwd,
+      policy,
+    );
+    assert.equal(res.decision, 'deny', `${toolName} must not create code files`);
+    assert.match(res.reason, /blocked|new\/overwritten|must already exist/i);
+  }
+
+  const addPatch = evalHookPre(
+    'apply_patch',
+    { patch: `*** Add File: ${newCodeFile}\n+export const answer = 42;\n` },
+    cwd,
+    policy,
+  );
+  assert.equal(addPatch.decision, 'deny');
+  assert.match(addPatch.reason, /adding or deleting/i);
+
+  const existingCodeFile = path.join(cwd, 'existing.js');
+  fs.writeFileSync(existingCodeFile, 'const a = 1;\n', 'utf8');
+  const deleteRes = evalHookPre('delete_file', { TargetFile: existingCodeFile }, cwd, policy);
+  assert.equal(deleteRes.decision, 'deny');
+
+  const deletePatch = evalHookPre(
+    'apply_patch',
+    { patch: `*** Delete File: ${existingCodeFile}\n` },
+    cwd,
+    policy,
+  );
+  assert.equal(deletePatch.decision, 'deny');
+  assert.match(deletePatch.reason, /adding or deleting/i);
+});
+
+test('local/remote rule parity: AGENTS.md and REMOTE_GEMINI.md document all 7 business rules and pack --check passes', () => {
+  const localRules = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
+  const remoteRules = fs.readFileSync(path.join(ROOT, 'templates', 'REMOTE_GEMINI.md'), 'utf8');
+  const sharedRulePatterns = [
+    ['conversation-scoped free->paid', /Conversation-scoped free→paid switching/i],
+    ['variant-unavailable caching', /Variant-unavailable caching/i],
+    ['moderate hook relaxation', /Moderate Hook relaxation/i],
+    ['moderate hook <=20 lines', /default \*\*20\*\* lines/i],
+    ['moderate hook lightweight config', /lightweight config files/i],
+    ['moderate hook lockfile exclusion', /Lockfiles are NEVER directly editable/i],
+    ['auto-background on sync deadline', /Auto-background on sync deadline/i],
+    ['cross-process wait/cancel', /Cross-process wait\/cancel\/task recovery/i],
+    ['swarm partial-failure preservation', /Swarm partial-failure preservation/i],
+    ['lightweight L3 critic default', /Lightweight L3 Critic review default/i],
+  ];
+
+  for (const [label, doc] of [
+    ['rules/AGENTS.md', localRules],
+    ['templates/REMOTE_GEMINI.md', remoteRules],
+  ]) {
+    for (let i = 1; i <= 7; i++) {
+      assert.match(doc, new RegExp(`^## Rule ${i}:`, 'm'), `${label} missing Rule ${i} heading`);
+    }
+    for (const [ruleLabel, pattern] of sharedRulePatterns) {
+      assert.match(doc, pattern, `${label} missing documented rule: ${ruleLabel}`);
+    }
+  }
+
+  const packResult = spawnSync(process.execPath, [PACK_PATH, '--check'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  });
+  assertSucceeded(packResult, 'pack-remote-skill --check');
+  assert.match(packResult.stdout, /remote-skill bundle is in sync/);
 });

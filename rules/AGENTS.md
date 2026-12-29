@@ -1,43 +1,78 @@
-# OpenCode Hierarchical Router Rules (MANDATORY DELEGATION)
+# OpenCode Hierarchical Router Rules (MANDATORY DELEGATION — Local Mode)
 
-You are L0, the orchestrator. **Hierarchical routing delegation is MANDATORY and technically enforced by this plugin's `PreToolUse` hook (`hooks.json`).**
+The 4-tier hierarchical router is **MANDATORY** in this workspace via the local MCP tools (`route_*`), the `/hierarchical-route` skill, and `hooks.json` (`PreToolUse` enforcement). L0 is strictly the orchestrator (planning, Specs, diff review, final delivery). Local and Remote share the same 7 business rules; only the tool invocation syntax differs.
 
-## 1. Mandatory L1 Exploration (`route_explore`)
+## Rule 1: Mandatory L1 Exploration (`route_explore`)
 
-- **ALL** codebase exploration, file searching, multi-file reading, broad source reading, and build/test log analysis MUST go through `route_explore`.
-- Direct workspace searches (`grep_search`, `find_by_name`) and broad direct file reads (> 120 lines or full-file reads) are **blocked by the `PreToolUse` hook**.
-- Keep exploration questions focused and scoped with `target_paths`. Only inspect targeted line ranges (<= 120 lines) or `log_path` after L1 returns its structured summary.
+- **ALL** codebase exploration, file searching, broad source reading (> 120 lines), and build/test log analysis MUST use `route_explore`:
 
-## 2. Mandatory L2 Implementation (`route_implement`)
+```text
+route_explore(question="<question>", workspace_dir="$PWD", target_paths=["<scope>"])
+```
 
-- **ALL** workspace code and file modifications MUST be delegated through `route_implement` — regardless of change size.
-- Direct workspace edits (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `edit_file`, `create_file`, `apply_patch`, `delete_file`) are **blocked by the `PreToolUse` hook** (only Antigravity artifacts, `*.md` files, and `router-config.json` are exempt).
-- Before every `route_implement` dispatch, L0 MUST author an exact, self-contained Spec with `allowed_files`, interface contracts, edge cases, and `verify_command`.
-- If the 2-round circuit breaker trips, L0 MUST take over root-cause diagnosis, revise the Spec, and only then re-dispatch. Never blindly retry.
-- **L2 timeout progress check-in**: when L2 hits its timeout (default 10min), the router automatically queries the session (2min read-only check-in) and returns `status: "timed_out"`, `session_id`, `progress_check`, and `modified_files`. L0 evaluates whether to continue (`route_implement(session_id=..., timeout_sec=...)`) or stop/take over.
+- Direct workspace searches (`grep_search`, `find_by_name`) and broad/full-file reads in L0 are **blocked by the `PreToolUse` hook**. Use the returned file paths, line ranges, and summary instead; only inspect targeted line ranges (<= 120 lines) or `log_path` when needed.
+- `route_explore` uses `#medium` reasoning. For large files (>100KB logs, JSONL, JSON dumps, DBs, minified bundles), never read sequentially in chunks; use read-only shell/script extraction (`rg`, `head/tail`, `wc`, `jq`, `python3 -c`, `node -e`, etc.).
 
-## 3. Parallel Sharded Swarm (`route_swarm`)
+## Rule 2: Mandatory L2 Implementation (`route_implement`)
 
-- When a locked `shared_sop` needs to be executed across multiple independent files, modules, or audit targets, use `route_swarm` (`mode: "readonly"` or `"write"`) to fan out concurrently (defaulting to paid `coder` profile `opencode-go/deepseek-v4.1-flash#high`; `explore` override is also available).
-- For `mode: "write"`:
-  - With `isolate_worktree: false` (default), every shard MUST declare non-empty, pairwise-disjoint `allowed_files`.
-  - With `isolate_worktree: true`, each shard runs in an isolated git worktree; conflict-free succeeded shards are auto-merged back to the workspace and cleaned up, while conflicted or failed shard patches are preserved in `log_dir` for L0 resolution.
+- **ALL** workspace file modifications beyond the moderate Hook relaxation MUST be delegated. Direct edits are blocked by the `PreToolUse` hook except explicitly allowed cases:
+  - **Moderate Hook relaxation**: direct edits are allowed only for Antigravity artifacts/logs/spec temp files, `*.md`, lightweight config files (`*.json`, `*.yaml`, `*.yml`, `*.toml`, `*.ini`, `*.env.example`), and small in-place edits (`<= max_direct_edit_lines`, default **20** lines) to **existing** regular workspace files via in-place tools only (`replace_file_content`, `multi_replace_file_content`, `edit_file`, `apply_patch`).
+  - **Lockfiles are NEVER directly editable**: `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`, `composer.lock`, `poetry.lock`, `bun.lock`, `bun.lockb`, `npm-shrinkwrap.json`, `shrinkwrap.json`, `flake.lock`, `uv.lock` (case-insensitive).
+  - **Oversized configs are NEVER directly editable**: existing file > `max_direct_config_bytes` (**51200** / 50KB) or > `max_direct_config_lines` (**500** lines), or incoming content for `write_to_file`/`create_file` exceeding those limits, MUST delegate to L2.
+  - **New/overwritten/deleted code files MUST delegate to L2**: `write_to_file`, `create_file`, and `delete_file` on code files (creating brand-new code files, overwriting, or deleting files) are always blocked in L0 even when small.
+- Workflow:
+  1. Author a precise Spec (goals, acceptance criteria, interfaces, edge cases).
+  2. Delegate with an explicit file allowlist and verification command:
 
-## 4. Heterogeneous L3 Critic Adversarial Review (`route_review`)
+```text
+route_implement(spec="<spec>", allowed_files=["<path>"], verify_command="<command>")
+```
 
-- **Recommended trigger + soft-block policy**:
-  - Before finalizing a complex Spec/architecture plan (`mode: "spec_review"`), after multi-file or high-risk code changes (`mode: "diff_review"` or `route_implement(..., review_after_verify: true)`), or before delivering critical analysis docs (`mode: "doc_review"`), L0 SHOULD invoke `route_review` (strictly read-only, default `opencode-go/glm-5.3#max` text-only 600s/200K, multimodal & fallback `opencode-go/kimi-k3.1-pro#high` 600s/262K).
-  - For large diffs or multi-file reviews, `route_review` automatically invokes the heterogeneous **L4 Review Scout** (single concurrency: `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1`; multi concurrency ≥ 2: directly `opencode-go/muse-ember-1.1`, 3min read-only) first to build an independent evidence pack for L3; if L4 times out or fails, L3 gracefully falls back to reading files directly.
-  - Auto-routing: major frontend changes or standalone visual/design reviews → `kimi-k3.1-pro#high`; PDF/auxiliary screenshots → L4 describes for `glm-5.3#max`; Kimi failure → L4 + `glm-5.3#max` (or text-only with unreviewed note if L4 also fails); supports `--multimodal` / `--no-multimodal` / `--attachment`.
-  - When `verdict === "BLOCK"`, L0 MUST prioritize fixing the reported `blocking_issues` or explicitly explain to the user why it is overriding the block; final decision authority remains with L0.
+  3. If the 2-round circuit breaker trips (the same error fails 2 consecutive fix rounds), L2 stops. L0 must take over root-cause diagnosis, revise the Spec, and re-dispatch; never blindly retry.
+  4. If L2 hits its timeout (default 10min), the router automatically asks L2 for a 2min read-only progress report and returns `status: "timed_out"`, `session_id`, `progress_check`, and `modified_files`. L0 evaluates whether to resume via `route_implement(session_id=..., timeout_sec=...)` or stop/take over.
+  5. **Balanced routing (L0 policy)**: routine exploration tries the free tier first (free-limit errors set a global cooldown; `FreeLimitGoActiveError` extends it to 2h). **Conversation-scoped free→paid switching** is cached per conversation via `conversation_paid_ttl_sec` (default **86400**s): once a conversation switches to paid after free-tier exhaustion/failure, subsequent calls in that conversation prefer paid until the TTL expires instead of repeatedly probing exhausted free models. L0 dynamically passes `prefer_paid: true` for complex, multi-file, or latency-sensitive tasks. Small single-file edits / light patches use `profile: "coder_fast"` for lower latency; complex changes use `coder`. **Variant-unavailable caching**: when a model reports `Variant unavailable`, the router retries once without `#variant` and caches variant-unavailable for `variant_unavailable_ttl_sec` (default **1800**s) to avoid repeated failed attempts.
 
-## 5. Mandatory Verification (`route_verify`)
+## Rule 3: Parallel Sharded Swarm (`route_swarm`)
 
-- Route test runs, build checks, and descriptive verification goals through `route_verify` (or `verify_command` inside `route_implement`). Passing shell commands finish in L0's direct shell fast-path with 0 model tokens; failures automatically compress via L1 and escalate to L2 if needed.
+- When a locked SOP applies to multiple independent files or modules, run parallel sharded execution via:
 
-## 6. L0 Responsibilities, Pre-Dispatch Brief & Visual Dashboard
+```text
+route_swarm(mode="readonly", shared_sop="<sop>", tasks_file=".swarm-tasks.json", profile="coder")
+```
 
-- L0 owns planning, architecture trade-offs, Spec authoring, final `git status` / `git diff` review, and user communication (pure conceptual Q&A with no repo edits/scans stays in L0).
-- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before calling `route_explore`, `route_implement`, `route_swarm`, `route_review`, or delegated `route_verify`, ALWAYS output one short line telling the user how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high，多并发直走 opencode-go/hy4-flash#high）`, `派出 1 个 L2 实现子代理（单并发优先 opencode/deepseek-v4.1-flash-free#high，多并发直走 opencode-go/deepseek-v4.1-flash#high）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/glm-5.3#max；多模态 opencode-go/kimi-k3.1-pro#high）`).
-- Never re-read full files already covered by structured summaries.
+- Default Swarm profile is paid `coder` (`opencode-go/deepseek-v4.1-flash#high`); `explore` override is also available.
+- For `mode: "write"`: declare non-empty, pairwise-disjoint `allowed_files` per task, or pass `isolate_worktree: true`.
+- **Swarm partial-failure preservation**: conflict-free succeeded shards are auto-merged back to the workspace and cleaned up, while conflicted or failed shard patches are preserved in `log_dir` for L0 resolution; partial successes are never discarded.
+
+## Rule 4: Heterogeneous L3 Critic Review (`route_review`)
+
+- **Lightweight L3 Critic review default** (recommended trigger + soft-block): before finalizing complex Specs (`mode: "spec_review"`), after multi-file/high-risk changes (`mode: "diff_review"`, or `route_implement(..., review_after_verify: true)`), or before delivering key docs (`mode: "doc_review"`), L0 SHOULD invoke a single lightweight read-only L3 review by default:
+
+```text
+route_review(mode="diff_review", content="<goal>")
+```
+
+- For large diffs / multi-file reviews, `route_review` automatically runs heterogeneous **L4 Review Scout** (single concurrency: `opencode/muse-ember-1.1-free` → `opencode-go/muse-ember-1.1`; multi concurrency ≥ 2: directly `opencode-go/muse-ember-1.1`, 3min read-only) first to extract an independent evidence pack for L3 (gracefully falling back to L3 reading files directly if L4 times out/fails).
+- Default L3 is lightweight text-only `opencode-go/glm-5.3#max` (600s, 200K); auto-routes major frontend changes / standalone visual/design reviews to `opencode-go/kimi-k3.1-pro#high` (600s, 262K), PDF/auxiliary screenshots via L4 description for `glm-5.3#max`, Kimi failure to L4 + `glm-5.3#max` (or text-only with unreviewed note if L4 also fails); supports `multimodal` / `no_multimodal` / `attachment`.
+- When `verdict === "BLOCK"`, prioritize fixing `blocking_issues` or explicitly explain the override rationale to the user; L0 retains final decision authority.
+
+## Rule 5: Mandatory Verification (`route_verify`)
+
+- Run test/build checks or descriptive verification goals through `route_verify(command_or_goal="...")` (or `verify_command` inside `route_implement`). Passing shell commands finish in the direct shell fast path with 0 model tokens; failures compress via L1 and escalate to L2 if needed.
+
+## Rule 6: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
+
+- Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0; never re-read full files already covered by structured summaries.
+- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before calling `route_explore`, `route_implement`, `route_swarm`, `route_review`, or delegated `route_verify`, ALWAYS output one short line telling the user how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）`, `派出 1 个 L2 实现子代理（单并发优先 opencode/deepseek-v4.1-flash-free#high，多并发直走 opencode-go/deepseek-v4.1-flash#high）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/glm-5.3#max；多模态 opencode-go/kimi-k3.1-pro#high）`).
+- Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
+- NEVER let a subagent run `git commit` or `git push`.
+- NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.
 - Use `router_dashboard` (or `router_status`) to view the Local Plugin Dashboard URL (`http://127.0.0.1:4098` by default), which visualizes the live session relationship topology and task inspector.
+
+## Rule 7: Async Task Handles, Recovery, and Reliability Defaults
+
+- Long tasks (multi-file `route_implement`, `route_swarm`, broad exploration/review) should pass `async: true` to return `status: "running"` + `task_id` immediately and avoid ~3-minute MCP client timeouts.
+- **Auto-background on sync deadline**: synchronous calls use a 150s sync deadline (`sync_deadline_sec`, `auto_background_on_sync_deadline: true`) and automatically convert to a background task handle before hitting the client timeout.
+- Poll/wait with `route_wait(task_id, wait_sec)` (default 30s, max 120s; timeout does not cancel the task) and cancel with `route_cancel(task_id)` (reclaims the MCP abort signal and child process group).
+- **Cross-process wait/cancel/task recovery**: after disconnects or across processes, recover results with `router_task(task_id)` or `router_recent_tasks(limit, status, tool)`.
+- Reliability defaults: 60s idle hang timeout, 15s write-lock queue fast-fail (`status: "busy"` with `busy_holders`), 0-token NDJSON real-time progress, and a persistent warm `opencode serve` server.

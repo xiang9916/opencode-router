@@ -8,6 +8,18 @@
  *     wide codebase searches in L0 so all exploration and implementation MUST
  *     go through opencode-router (MCP tools in local mode, CLI in remote mode).
  *
+ * Supports both hook payload schemas:
+ *   - { hookEventName, toolCall: { name, args } }
+ *   - { hook_event_name | hookEventName, tool_name, tool_input }
+ *
+ * Moderate relaxation (configurable via router-config.json):
+ *   - *.md and lightweight config files (*.json, *.yaml, *.yml, *.toml, *.ini,
+ *     *.env.example) are directly editable under size/line limits.
+ *   - Lockfiles and oversized config files are NEVER directly editable.
+ *   - Small in-place edits (<= max_direct_edit_lines, default 20) to existing
+ *     workspace files are allowed; creating brand-new code files, overwriting
+ *     files via write_to_file/create_file, or deleting files still requires L2.
+ *
  * Usage:
  *   node ./scripts/enforce_routing_hook.mjs --mode local
  *   node ./scripts/enforce_routing_hook.mjs --mode remote
@@ -24,6 +36,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DEFAULT_MAX_DIRECT_READ_LINES = 120;
+const DEFAULT_MAX_DIRECT_EDIT_LINES = 20;
+const DEFAULT_MAX_DIRECT_CONFIG_BYTES = 51200;
+const DEFAULT_MAX_DIRECT_CONFIG_LINES = 500;
 const DEFAULT_LOG_DIR = '/tmp/opencode-router-logs';
 
 const EDIT_TOOLS = new Set([
@@ -34,6 +49,13 @@ const EDIT_TOOLS = new Set([
   'create_file',
   'apply_patch',
   'delete_file',
+]);
+
+const IN_PLACE_EDIT_TOOLS = new Set([
+  'replace_file_content',
+  'multi_replace_file_content',
+  'edit_file',
+  'apply_patch',
 ]);
 
 const READ_TOOLS = new Set(['view_file', 'read_file']);
@@ -47,6 +69,35 @@ const ALWAYS_ALLOWED_BASENAMES = new Set([
 ]);
 
 const ALWAYS_ALLOWED_EXTENSIONS = new Set(['.md']);
+
+const LOCKFILES = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'npm-shrinkwrap.json',
+  'shrinkwrap.json',
+  'go.sum',
+  'cargo.lock',
+  'gemfile.lock',
+  'pipfile.lock',
+  'pdm.lock',
+  'deno.lock',
+  'composer.lock',
+  'poetry.lock',
+  'bun.lock',
+  'bun.lockb',
+  'flake.lock',
+  'uv.lock',
+  '.terraform.lock.hcl',
+]);
+
+const LIGHTWEIGHT_CONFIG_EXTENSIONS = new Set([
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+]);
 
 function expandHome(input) {
   const s = String(input ?? '');
@@ -69,11 +120,274 @@ function isInsideDir(targetPath, dirPath) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function countLines(value) {
+  if (value === undefined || value === null) return 0;
+  const s = String(value);
+  if (!s) return 0;
+  return s.replace(/\r?\n$/, '').split(/\r?\n/).length;
+}
+
+function firstDefined(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const key of keys) {
+    if (obj[key] !== undefined && obj[key] !== null) return obj[key];
+  }
+  return undefined;
+}
+
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 function formatModelLabel(section, fallbackModel, fallbackVariant) {
   const model = typeof section?.model === 'string' && section.model.trim() ? section.model.trim() : fallbackModel;
   const variant = typeof section?.variant === 'string' ? section.variant.trim() : fallbackVariant;
   if (!variant || model.includes('#')) return model;
   return `${model}#${variant}`;
+}
+
+export function isLockfile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const base = path.basename(filePath.trim()).toLowerCase();
+  if (LOCKFILES.has(base)) return true;
+  return base.endsWith('.lock') || base.endsWith('.lockb') || base.endsWith('.lock.hcl');
+}
+
+export function isLightweightConfigFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const base = path.basename(filePath.trim()).toLowerCase();
+  if (isLockfile(base)) return false;
+  if (base.endsWith('.env.example')) return true;
+  const ext = path.extname(base);
+  return LIGHTWEIGHT_CONFIG_EXTENSIONS.has(ext);
+}
+
+function extractPatchText(input) {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return '';
+  const raw = firstDefined(input, [
+    'patch',
+    'Patch',
+    'patchText',
+    'patch_text',
+    'input',
+    'Input',
+    'diff',
+    'Diff',
+  ]);
+  return typeof raw === 'string' ? raw : '';
+}
+
+function normalizePatchTarget(raw) {
+  let p = String(raw ?? '').trim();
+  if (!p) return '';
+  // Strip trailing timestamps from unified diff headers.
+  p = p.split('\t')[0].trim();
+  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
+    p = p.slice(1, -1);
+  }
+  if (p === '/dev/null') return '';
+  if (p.startsWith('b/') || p.startsWith('a/')) p = p.slice(2);
+  return p;
+}
+
+/**
+ * Parse an apply_patch / unified diff payload into structured metadata.
+ * Pure function exported for unit testing.
+ */
+export function extractPatchInfo(input) {
+  const text = extractPatchText(input);
+  const addedFiles = [];
+  const updatedFiles = [];
+  const deletedFiles = [];
+  const targetSet = new Set();
+  const addTarget = (raw, action) => {
+    const p = normalizePatchTarget(raw);
+    if (!p) return '';
+    if (!targetSet.has(p)) targetSet.add(p);
+    return p;
+  };
+  let addedLines = 0;
+  let removedLines = 0;
+  let pendingOldPath = '';
+
+  if (text) {
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const starMatch = line.match(/^\*\*\* (Add|Update|Delete) File:\s*(.+?)\s*$/);
+      if (starMatch) {
+        const action = starMatch[1].toLowerCase();
+        const p = addTarget(starMatch[2], action);
+        if (p) {
+          if (action === 'add' && !addedFiles.includes(p)) addedFiles.push(p);
+          else if (action === 'update' && !updatedFiles.includes(p)) updatedFiles.push(p);
+          else if (action === 'delete' && !deletedFiles.includes(p)) deletedFiles.push(p);
+        }
+        pendingOldPath = '';
+        continue;
+      }
+      if (line.startsWith('--- a/')) {
+        pendingOldPath = normalizePatchTarget(line.slice(4));
+        continue;
+      }
+      if (line.startsWith('+++ b/')) {
+        const p = addTarget(line.slice(4), 'update');
+        if (p && !updatedFiles.includes(p)) updatedFiles.push(p);
+        pendingOldPath = '';
+        continue;
+      }
+      if (line.startsWith('+++ /dev/null')) {
+        if (pendingOldPath) {
+          const p = addTarget(pendingOldPath, 'delete');
+          if (p && !deletedFiles.includes(p)) deletedFiles.push(p);
+        }
+        pendingOldPath = '';
+        continue;
+      }
+      if (line.startsWith('+') && !line.startsWith('+++')) {
+        addedLines += 1;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        removedLines += 1;
+      }
+    }
+  }
+
+  const targets = Array.from(targetSet);
+  const changedLines = addedLines + removedLines;
+  return {
+    text,
+    targets,
+    files: targets,
+    targetFiles: targets,
+    paths: targets,
+    fileCount: targets.length,
+    addedFiles,
+    updatedFiles,
+    deletedFiles,
+    addFiles: addedFiles,
+    deleteFiles: deletedFiles,
+    hasAdd: addedFiles.length > 0,
+    hasDelete: deletedFiles.length > 0,
+    addedLines,
+    removedLines,
+    additions: addedLines,
+    deletions: removedLines,
+    changedLines,
+    totalChangedLines: changedLines,
+  };
+}
+
+function estimateInPlaceLines(args) {
+  const targetContent = firstDefined(args, [
+    'TargetContent',
+    'target_content',
+    'targetContent',
+    'old_string',
+    'oldText',
+  ]);
+  const replacementContent = firstDefined(args, [
+    'ReplacementContent',
+    'replacement_content',
+    'replacementContent',
+    'new_string',
+    'newText',
+  ]);
+  if (targetContent !== undefined || replacementContent !== undefined) {
+    return Math.max(countLines(targetContent), countLines(replacementContent));
+  }
+  const startLine = Number(firstDefined(args, ['StartLine', 'start_line', 'startLine']));
+  const endLine = Number(firstDefined(args, ['EndLine', 'end_line', 'endLine']));
+  if (Number.isFinite(startLine) && Number.isFinite(endLine) && startLine >= 1 && endLine >= startLine) {
+    return endLine - startLine + 1;
+  }
+  return null;
+}
+
+/**
+ * Estimate the number of changed/affected lines for an edit tool.
+ * Returns null when the estimate cannot be determined safely.
+ */
+export function estimateEditLines(toolName, maybeArgs = {}) {
+  let tool = toolName;
+  let args = maybeArgs;
+  if (tool && typeof tool === 'object') {
+    args = tool;
+    tool = firstDefined(args, ['toolName', 'tool_name', 'name', 'tool']) || '';
+  }
+  const name = String(tool || '').trim().toLowerCase();
+  if (!args || typeof args !== 'object') return null;
+
+  if (name === 'replace_file_content') {
+    const hasTarget =
+      firstDefined(args, ['TargetContent', 'target_content', 'targetContent']) !== undefined;
+    const hasReplacement =
+      firstDefined(args, ['ReplacementContent', 'replacement_content', 'replacementContent']) !== undefined;
+    if (hasTarget || hasReplacement) {
+      return Math.max(
+        countLines(firstDefined(args, ['TargetContent', 'target_content', 'targetContent'])),
+        countLines(firstDefined(args, ['ReplacementContent', 'replacement_content', 'replacementContent'])),
+      );
+    }
+    const startLine = Number(firstDefined(args, ['StartLine', 'start_line', 'startLine']));
+    const endLine = Number(firstDefined(args, ['EndLine', 'end_line', 'endLine']));
+    if (Number.isFinite(startLine) && Number.isFinite(endLine) && startLine >= 1 && endLine >= startLine) {
+      return endLine - startLine + 1;
+    }
+    return null;
+  }
+
+  if (name === 'multi_replace_file_content') {
+    const chunks = firstDefined(args, [
+      'ReplacementChunks',
+      'replacement_chunks',
+      'replacementChunks',
+      'chunks',
+      'edits',
+    ]);
+    if (!Array.isArray(chunks) || chunks.length === 0) return null;
+    let total = 0;
+    for (const chunk of chunks) {
+      if (!chunk || typeof chunk !== 'object') return null;
+      const lines = estimateInPlaceLines(chunk);
+      if (lines === null || !Number.isFinite(lines)) return null;
+      total += lines;
+    }
+    return total;
+  }
+
+  if (name === 'edit_file') {
+    const oldValue = firstDefined(args, [
+      'old_string',
+      'oldText',
+      'old_str',
+      'oldString',
+      'target',
+      'TargetContent',
+      'target_content',
+      'old_content',
+    ]);
+    const newValue = firstDefined(args, [
+      'new_string',
+      'newText',
+      'new_str',
+      'newString',
+      'replacement',
+      'ReplacementContent',
+      'replacement_content',
+      'new_content',
+    ]);
+    if (oldValue === undefined && newValue === undefined) return null;
+    return Math.max(countLines(oldValue), countLines(newValue));
+  }
+
+  if (name === 'apply_patch') {
+    const text = extractPatchText(args);
+    if (!text) return null;
+    return extractPatchInfo(args).changedLines;
+  }
+
+  return null;
 }
 
 function loadPolicyConfig(configPath) {
@@ -88,6 +402,10 @@ function loadPolicyConfig(configPath) {
       if (!fs.existsSync(resolved)) continue;
       const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
       const rp = parsed?.routing_policy && typeof parsed.routing_policy === 'object' ? parsed.routing_policy : {};
+      const hookPolicy =
+        parsed?.hooks && typeof parsed.hooks === 'object' && parsed.hooks.policy && typeof parsed.hooks.policy === 'object'
+          ? parsed.hooks.policy
+          : {};
       const dash = parsed?.dashboard && typeof parsed.dashboard === 'object' ? parsed.dashboard : {};
       const exploreSection = parsed?.explore && typeof parsed.explore === 'object' ? parsed.explore : {};
       const coderSection = parsed?.coder && typeof parsed.coder === 'object' ? parsed.coder : {};
@@ -113,10 +431,28 @@ function loadPolicyConfig(configPath) {
       const coderMultiEntry = firstChainEntry(coderSection, 'multi_chain');
       return {
         mandatory_delegation: rp.mandatory_delegation !== false,
-        max_direct_read_lines:
-          Number.isFinite(Number(rp.max_direct_read_lines)) && Number(rp.max_direct_read_lines) > 0
-            ? Math.floor(Number(rp.max_direct_read_lines))
-            : DEFAULT_MAX_DIRECT_READ_LINES,
+        max_direct_read_lines: positiveInt(
+          rp.max_direct_read_lines ?? hookPolicy.max_direct_read_lines ?? parsed?.max_direct_read_lines,
+          DEFAULT_MAX_DIRECT_READ_LINES,
+        ),
+        max_direct_edit_lines: positiveInt(
+          rp.max_direct_edit_lines ??
+            hookPolicy.max_direct_edit_lines ??
+            parsed?.max_direct_edit_lines,
+          DEFAULT_MAX_DIRECT_EDIT_LINES,
+        ),
+        max_direct_config_bytes: positiveInt(
+          rp.max_direct_config_bytes ??
+            hookPolicy.max_direct_config_bytes ??
+            parsed?.max_direct_config_bytes,
+          DEFAULT_MAX_DIRECT_CONFIG_BYTES,
+        ),
+        max_direct_config_lines: positiveInt(
+          rp.max_direct_config_lines ??
+            hookPolicy.max_direct_config_lines ??
+            parsed?.max_direct_config_lines,
+          DEFAULT_MAX_DIRECT_CONFIG_LINES,
+        ),
         log_dir: expandHome(parsed?.log_dir || DEFAULT_LOG_DIR),
         explore_model: formatModelLabel(exploreSection, 'opencode/hy4-flash-free', 'high'),
         coder_model: formatModelLabel(coderSection, 'opencode/deepseek-v4.1-flash-free', 'high'),
@@ -141,6 +477,9 @@ function loadPolicyConfig(configPath) {
   return {
     mandatory_delegation: true,
     max_direct_read_lines: DEFAULT_MAX_DIRECT_READ_LINES,
+    max_direct_edit_lines: DEFAULT_MAX_DIRECT_EDIT_LINES,
+    max_direct_config_bytes: DEFAULT_MAX_DIRECT_CONFIG_BYTES,
+    max_direct_config_lines: DEFAULT_MAX_DIRECT_CONFIG_LINES,
     log_dir: DEFAULT_LOG_DIR,
     explore_model: 'opencode/hy4-flash-free#high',
     coder_model: 'opencode/deepseek-v4.1-flash-free#high',
@@ -155,10 +494,18 @@ function extractTargetPath(args, cwd) {
   if (!args || typeof args !== 'object') return '';
   const raw =
     args.TargetFile ??
+    args.TargetFileAbsolutePath ??
     args.AbsolutePath ??
+    args.AbsoluteFilePath ??
     args.file_path ??
     args.filePath ??
+    args.target_file ??
+    args.targetFile ??
+    args.target_path ??
     args.path ??
+    args.Path ??
+    args.filepath ??
+    args.file ??
     args.Path ??
     '';
   return normalizePath(raw, cwd);
@@ -175,7 +522,9 @@ function isSpecOrTempFile(targetPath) {
 
 function isAlwaysAllowedPath(targetPath, payload, policy, isEdit) {
   if (!targetPath) return false;
-  const artifactDir = payload?.artifactDirectoryPath ? normalizePath(payload.artifactDirectoryPath) : '';
+  const artifactRaw =
+    payload?.artifactDirectoryPath ?? payload?.artifact_directory_path ?? payload?.artifactDir ?? '';
+  const artifactDir = artifactRaw ? normalizePath(artifactRaw) : '';
   if (artifactDir && isInsideDir(targetPath, artifactDir)) return true;
   if (policy.log_dir && isInsideDir(targetPath, policy.log_dir)) return true;
   // Allow Antigravity internal brain/artifact paths even if artifactDirectoryPath wasn't passed
@@ -203,6 +552,113 @@ function formatGuidance(mode, action) {
   return 'route_explore (with focused question and target_paths)';
 }
 
+function isExistingRegularFile(targetPath) {
+  try {
+    return fs.existsSync(targetPath) && fs.statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function extractIncomingContent(args, toolName) {
+  if (!args || typeof args !== 'object') return [];
+  const contents = [];
+  const push = (v) => {
+    if (typeof v === 'string') contents.push(v);
+  };
+  if (toolName === 'write_to_file' || toolName === 'create_file') {
+    push(
+      firstDefined(args, [
+        'Content',
+        'content',
+        'CodeContent',
+        'code_content',
+        'codeContent',
+        'file_content',
+        'fileContent',
+        'new_content',
+        'newContent',
+        'text',
+        'Text',
+      ]),
+    );
+  } else if (toolName === 'replace_file_content') {
+    push(firstDefined(args, ['ReplacementContent', 'replacement_content', 'replacementContent']));
+  } else if (toolName === 'multi_replace_file_content') {
+    const chunks = firstDefined(args, [
+      'ReplacementChunks',
+      'replacement_chunks',
+      'replacementChunks',
+      'chunks',
+      'edits',
+    ]);
+    if (Array.isArray(chunks)) {
+      for (const chunk of chunks) {
+        if (chunk && typeof chunk === 'object') {
+          push(firstDefined(chunk, ['ReplacementContent', 'replacement_content', 'replacementContent']));
+        }
+      }
+    }
+  } else if (toolName === 'edit_file') {
+    push(
+      firstDefined(args, [
+        'new_string',
+        'newText',
+        'new_str',
+        'newString',
+        'replacement',
+        'ReplacementContent',
+        'replacement_content',
+        'new_content',
+      ]),
+    );
+  }
+  return contents;
+}
+
+function checkLightweightConfigConstraints(targetPath, args, toolName, limits) {
+  const maxBytes = limits.maxBytes;
+  const maxLines = limits.maxLines;
+  const exists = fs.existsSync(targetPath);
+  if (exists) {
+    if (!isExistingRegularFile(targetPath)) {
+      return `Lightweight config target is not a regular file`;
+    }
+    try {
+      const stat = fs.statSync(targetPath);
+      if (stat.size > maxBytes) {
+        return `existing config is ${stat.size} bytes (> ${maxBytes} bytes limit)`;
+      }
+      const text = fs.readFileSync(targetPath, 'utf8');
+      const lines = countLines(text);
+      if (lines > maxLines) {
+        return `existing config has ${lines} lines (> ${maxLines} lines limit)`;
+      }
+    } catch {
+      return 'unable to inspect existing config file safely';
+    }
+  } else if (toolName !== 'write_to_file' && toolName !== 'create_file') {
+    return 'target config file does not exist on disk';
+  }
+
+  const incoming = extractIncomingContent(args, toolName);
+  for (const content of incoming) {
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > maxBytes) {
+      return `incoming content is ${bytes} bytes (> ${maxBytes} bytes limit)`;
+    }
+    const lines = countLines(content);
+    if (lines > maxLines) {
+      return `incoming content has ${lines} lines (> ${maxLines} lines limit)`;
+    }
+  }
+  return null;
+}
+
+function deny(reason) {
+  return { decision: 'deny', reason };
+}
+
 /**
  * Pure evaluation function for Antigravity hook payloads.
  * Exported for unit testing.
@@ -211,7 +667,16 @@ export function evaluateHookPayload(payload = {}, options = {}) {
   const mode = options.mode === 'remote' ? 'remote' : 'local';
   const env = options.env || process.env;
   const policy = options.policy || loadPolicyConfig(options.configPath);
-  const eventName = String(payload?.hookEventName || options.eventName || '').trim();
+  const rawEventName = String(
+    payload?.hookEventName || payload?.hook_event_name || options.eventName || '',
+  ).trim();
+  const eventKey = rawEventName.replace(/[_\-\s]/g, '').toLowerCase();
+  const eventName =
+    eventKey === 'sessionstart'
+      ? 'SessionStart'
+      : eventKey === 'pretooluse'
+        ? 'PreToolUse'
+        : rawEventName;
 
   if (env?.OPENCODE_ROUTER_BYPASS === '1' || policy.mandatory_delegation === false) {
     if (eventName === 'PreToolUse') return { decision: 'allow' };
@@ -263,21 +728,162 @@ export function evaluateHookPayload(payload = {}, options = {}) {
   }
 
   if (eventName === 'PreToolUse') {
-    const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
-    const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object' ? payload.toolCall.args : {};
-    const cwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') || process.cwd();
+    const toolCall = payload?.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall : null;
+    const toolName = String(
+      toolCall?.name ?? payload?.tool_name ?? payload?.toolName ?? payload?.name ?? '',
+    )
+      .trim()
+      .toLowerCase();
+    let args =
+      toolCall?.args ??
+      payload?.tool_input ??
+      payload?.toolInput ??
+      payload?.arguments ??
+      payload?.args ??
+      {};
+    if (typeof args === 'string') {
+      args = toolName === 'apply_patch' ? { patch: args } : {};
+    }
+    if (!args || typeof args !== 'object') args = {};
+    const cwd =
+      payload?.cwd ||
+      payload?.workspace_dir ||
+      (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') ||
+      (Array.isArray(payload?.workspace_paths) ? payload.workspace_paths[0] : '') ||
+      process.cwd();
+    const maxDirectEditLines = positiveInt(
+      policy.max_direct_edit_lines,
+      DEFAULT_MAX_DIRECT_EDIT_LINES,
+    );
+    const maxDirectConfigBytes = positiveInt(
+      policy.max_direct_config_bytes,
+      DEFAULT_MAX_DIRECT_CONFIG_BYTES,
+    );
+    const maxDirectConfigLines = positiveInt(
+      policy.max_direct_config_lines,
+      DEFAULT_MAX_DIRECT_CONFIG_LINES,
+    );
+    const configLimits = {
+      maxBytes: maxDirectConfigBytes,
+      maxLines: maxDirectConfigLines,
+    };
 
-    // 1. Direct file modifications are strictly blocked in L0 (except artifacts, logs, *.md, router-config.json)
+    // 1. Direct file modifications (strictly blocked except exemptions + moderate relaxation)
     if (EDIT_TOOLS.has(toolName)) {
+      // 1a. apply_patch: parse patch metadata first (args may not carry a TargetFile)
+      if (toolName === 'apply_patch') {
+        const info = extractPatchInfo(args);
+        const resolvedTargets = info.targets.map((t) => normalizePath(t, cwd)).filter(Boolean);
+        if (resolvedTargets.length > 0 && resolvedTargets.every((t) => isAlwaysAllowedPath(t, payload, policy, true))) {
+          return { decision: 'allow' };
+        }
+        if (info.targets.length === 0) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch target could not be identified safely. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        if (info.hasAdd || info.hasDelete) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch adding or deleting files is blocked in L0. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        if (info.fileCount > 1) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch touching ${info.fileCount} files is blocked in L0. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        const targetPath = resolvedTargets[0] || '';
+        if (!targetPath) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch target could not be resolved. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        if (isLockfile(targetPath)) {
+          return deny(
+            `MANDATORY ROUTING POLICY: Lockfile modification (${path.basename(targetPath)}) is blocked in L0. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        if (isLightweightConfigFile(targetPath)) {
+          const configError = checkLightweightConfigConstraints(targetPath, args, toolName, configLimits);
+          if (configError) {
+            return deny(
+              `MANDATORY ROUTING POLICY: Lightweight config (${targetPath}) change blocked: ${configError}. Delegate via ${formatGuidance(mode, 'edit')}.`,
+            );
+          }
+          if (info.changedLines > maxDirectConfigLines) {
+            return deny(
+              `MANDATORY ROUTING POLICY: Lightweight config patch (${info.changedLines} changed lines) exceeds max_direct_config_lines (${maxDirectConfigLines}). Delegate via ${formatGuidance(mode, 'edit')}.`,
+            );
+          }
+          return { decision: 'allow' };
+        }
+        if (!isExistingRegularFile(targetPath)) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch target (${targetPath}) must already exist as a regular file for direct small edits. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        if (info.changedLines > maxDirectEditLines) {
+          return deny(
+            `MANDATORY ROUTING POLICY: apply_patch changes ${info.changedLines} lines (> ${maxDirectEditLines} max_direct_edit_lines). Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        return { decision: 'allow' };
+      }
+
       const targetPath = extractTargetPath(args, cwd);
       if (isAlwaysAllowedPath(targetPath, payload, policy, true)) {
         return { decision: 'allow' };
       }
-      const displayTarget = targetPath || '(workspace file)';
-      return {
-        decision: 'deny',
-        reason: `MANDATORY ROUTING POLICY: Direct file modification (${displayTarget}) is blocked in L0. Author a precise Spec and delegate via ${formatGuidance(mode, 'edit')}.`,
-      };
+      if (!targetPath) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Direct file modification (${toolName}) target could not be identified. Delegate via ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+      if (isLockfile(targetPath)) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Lockfile modification (${path.basename(targetPath)}) is blocked in L0. Delegate via ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+
+      // 1b. Lightweight config files allowed under size/line limits
+      if (isLightweightConfigFile(targetPath)) {
+        if (toolName === 'delete_file') {
+          return deny(
+            `MANDATORY ROUTING POLICY: Deleting config file (${targetPath}) is blocked in L0. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        const configError = checkLightweightConfigConstraints(targetPath, args, toolName, configLimits);
+        if (configError) {
+          return deny(
+            `MANDATORY ROUTING POLICY: Lightweight config (${targetPath}) change blocked: ${configError}. Delegate via ${formatGuidance(mode, 'edit')}.`,
+          );
+        }
+        return { decision: 'allow' };
+      }
+
+      // 1c. Small edits (<= max_direct_edit_lines) to existing regular files, in-place tools only
+      if (!IN_PLACE_EDIT_TOOLS.has(toolName)) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Direct ${toolName} on (${targetPath}) is blocked in L0 (new/overwritten/deleted code files must delegate). Use ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+      if (!isExistingRegularFile(targetPath)) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Direct edit target (${targetPath}) must already exist as a regular file. Delegate via ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+      const estimatedLines = estimateEditLines(toolName, args);
+      if (estimatedLines === null || !Number.isFinite(estimatedLines)) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Could not safely estimate edit size for (${targetPath}). Delegate via ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+      if (estimatedLines > maxDirectEditLines) {
+        return deny(
+          `MANDATORY ROUTING POLICY: Direct edit to (${targetPath}) is ${estimatedLines} lines (> ${maxDirectEditLines} max_direct_edit_lines). Delegate via ${formatGuidance(mode, 'edit')}.`,
+        );
+      }
+      return { decision: 'allow' };
     }
 
     // 2. Broad direct file reading is blocked in L0; narrow targeted line ranges (<= max_direct_read_lines) are allowed
@@ -286,9 +892,11 @@ export function evaluateHookPayload(payload = {}, options = {}) {
       if (isAlwaysAllowedPath(targetPath, payload, policy, false)) {
         return { decision: 'allow' };
       }
-      const startLine = Number(args.StartLine ?? args.start_line ?? args.startLine);
-      const endLine = Number(args.EndLine ?? args.end_line ?? args.endLine);
-      const maxLines = policy.max_direct_read_lines || DEFAULT_MAX_DIRECT_READ_LINES;
+      const startLine = Number(
+        firstDefined(args, ['StartLine', 'start_line', 'startLine']),
+      );
+      const endLine = Number(firstDefined(args, ['EndLine', 'end_line', 'endLine']));
+      const maxLines = positiveInt(policy.max_direct_read_lines, DEFAULT_MAX_DIRECT_READ_LINES);
       if (
         Number.isFinite(startLine) &&
         Number.isFinite(endLine) &&

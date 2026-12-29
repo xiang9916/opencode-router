@@ -169,13 +169,19 @@
   "opencode_server_url": "http://127.0.0.1:4096",
   "log_dir": "/tmp/opencode-router-logs",
   "sync_deadline_sec": 150,
+  "auto_background_on_sync_deadline": true,
   "idle_timeout_sec": 60,
   "prefer_paid": false,
   "free_tier_cooldown_sec": 1800,
   "free_tier_go_active_cooldown_sec": 7200,
+  "conversation_paid_ttl_sec": 86400,
+  "variant_unavailable_ttl_sec": 1800,
   "routing_policy": {
     "mandatory_delegation": true,
-    "max_direct_read_lines": 120
+    "max_direct_read_lines": 120,
+    "max_direct_edit_lines": 20,
+    "max_direct_config_bytes": 51200,
+    "max_direct_config_lines": 500
   },
   "concurrency": {
     "max_parallel_tasks": 4,
