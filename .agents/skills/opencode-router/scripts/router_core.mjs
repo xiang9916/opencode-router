@@ -34,16 +34,16 @@ export const SERVER_PROBE_TIMEOUT_MS = 800;
 export const SERVICE_STATUS_TIMEOUT_MS = 2000;
 export const DEFAULT_EXPLORE = {
   model: 'opencode/hy4-flash-free',
-  variant: 'high',
-  reasoning_effort: 'high',
+  variant: 'medium',
+  reasoning_effort: 'medium',
   timeout_sec: 300,
   max_context_hint: 983040,
   single_chain: [
     {
       name: 'explore_single_1_hy4_free',
       model: 'opencode/hy4-flash-free',
-      variant: 'high',
-      reasoning_effort: 'high',
+      variant: 'medium',
+      reasoning_effort: 'medium',
       timeout_sec: 300,
       max_context_hint: 983040,
       free: true,
@@ -60,8 +60,8 @@ export const DEFAULT_EXPLORE = {
     {
       name: 'explore_single_3_hy4_paid',
       model: 'opencode-go/hy4-flash',
-      variant: 'high',
-      reasoning_effort: 'high',
+      variant: 'medium',
+      reasoning_effort: 'medium',
       timeout_sec: 300,
       max_context_hint: 983040,
       free: false,
@@ -80,8 +80,8 @@ export const DEFAULT_EXPLORE = {
     {
       name: 'explore_multi_1_hy4_paid',
       model: 'opencode-go/hy4-flash',
-      variant: 'high',
-      reasoning_effort: 'high',
+      variant: 'medium',
+      reasoning_effort: 'medium',
       timeout_sec: 300,
       max_context_hint: 983040,
       free: false,
@@ -102,7 +102,9 @@ export const DEFAULT_CODER = {
   variant: 'high',
   reasoning_effort: 'high',
   timeout_sec: 600,
-  progress_check_timeout_sec: 120,
+  progress_check_mode: 'ndjson',
+  progress_check_model: 'opencode-go/hy4-flash#low',
+  progress_check_timeout_sec: 30,
   max_context_hint: 200000,
   max_fix_rounds: 2,
   single_chain: [
@@ -146,12 +148,54 @@ export const DEFAULT_CODER = {
     },
   ],
 };
+export const DEFAULT_CODER_FAST = {
+  model: 'opencode/deepseek-v4.1-flash-free#low',
+  timeout_sec: 180,
+  max_fix_rounds: 2,
+  single_chain: [
+    {
+      name: 'coder_fast_single_1_ds_free',
+      model: 'opencode/deepseek-v4.1-flash-free#low',
+      timeout_sec: 180,
+    },
+    {
+      name: 'coder_fast_single_2_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash#low',
+      timeout_sec: 180,
+    },
+  ],
+  multi_chain: [
+    {
+      name: 'coder_fast_multi_1_ds_paid',
+      model: 'opencode-go/deepseek-v4.1-flash#low',
+      timeout_sec: 180,
+    },
+    {
+      name: 'coder_fast_multi_2_glm_paid',
+      model: 'opencode-go/glm-5.1#low',
+      timeout_sec: 180,
+    },
+  ],
+};
 export const DEFAULT_VERIFY = {
   timeout_sec: 300,
 };
 export const DEFAULT_CONCURRENCY = {
   max_parallel_tasks: 4,
   max_parallel_writes: 2,
+  write_queue_timeout_sec: 15,
+};
+export const DEFAULT_SYNC_DEADLINE_SEC = 150;
+export const DEFAULT_IDLE_TIMEOUT_SEC = 60;
+export const DEFAULT_PREFER_PAID = false;
+export const DEFAULT_FREE_TIER_COOLDOWN_SEC = 1800;
+export const DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC = 7200;
+export const DEFAULT_WARM_SERVER = {
+  enabled: true,
+  auto_start: true,
+  host: '127.0.0.1',
+  port: 4099,
+  startup_timeout_ms: 4000,
 };
 export const DEFAULT_SWARM = {
   default_profile: 'coder',
@@ -257,16 +301,73 @@ export const DEFAULT_DASHBOARD = {
 // Async Semaphore (bounded concurrency)
 // ---------------------------------------------------------------------------
 
+export class SemaphoreTimeoutError extends Error {
+  constructor(message, { holders = [], active = 0, limit = 0, pending = 0, waitedMs = 0 } = {}) {
+    super(message || `Semaphore busy (${active}/${limit})`);
+    this.name = 'SemaphoreTimeoutError';
+    this.code = 'SEMAPHORE_BUSY';
+    this.holders = Array.isArray(holders) ? holders : [];
+    this.active = active;
+    this.limit = limit;
+    this.pending = pending;
+    this.waitedMs = waitedMs;
+  }
+}
+
+export class AbortError extends Error {
+  constructor(message = 'The operation was aborted') {
+    super(message);
+    this.name = 'AbortError';
+    this.code = 'ABORT_ERR';
+  }
+}
+
 export function createSemaphore(initialLimit = 4) {
   let limit = Math.max(1, Math.floor(Number(initialLimit) || 1));
   let active = 0;
+  let tokenCounter = 0;
   const waiters = [];
+  const holders = new Map();
+
+  function holderList() {
+    return [...holders.entries()].map(([token, info]) => ({
+      token,
+      taskId: info.taskId ?? null,
+      label: info.label ?? null,
+      acquiredAt: info.acquiredAt,
+    }));
+  }
+
+  function makeToken() {
+    tokenCounter += 1;
+    return `sem-${tokenCounter}-${Date.now().toString(36)}`;
+  }
+
+  function grant(waiter) {
+    active += 1;
+    holders.set(waiter.token, {
+      taskId: waiter.taskId ?? null,
+      label: waiter.label ?? null,
+      acquiredAt: Date.now(),
+    });
+    if (waiter.signal && waiter.abortHandler) {
+      try {
+        waiter.signal.removeEventListener('abort', waiter.abortHandler);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+      waiter.timer = null;
+    }
+  }
 
   function pump() {
     while (active < limit && waiters.length > 0) {
-      active += 1;
       const next = waiters.shift();
-      next();
+      grant(next);
+      next.resolve(next.token);
     }
   }
 
@@ -278,27 +379,94 @@ export function createSemaphore(initialLimit = 4) {
     }
   }
 
-  function acquire() {
+  function acquire(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const { timeoutMs, signal, taskId = null, label = null } = opts;
+    if (signal?.aborted) {
+      return Promise.reject(new AbortError('Aborted before acquiring semaphore'));
+    }
+    const token = makeToken();
     if (active < limit) {
       active += 1;
-      return Promise.resolve();
+      holders.set(token, { taskId, label, acquiredAt: Date.now() });
+      return Promise.resolve(token);
     }
-    return new Promise((resolve) => {
-      waiters.push(resolve);
+    return new Promise((resolve, reject) => {
+      const queuedAt = Date.now();
+      const waiter = { token, resolve, reject, taskId, label, queuedAt, timer: null, signal, abortHandler: null };
+      waiters.push(waiter);
+
+      const removeWaiter = () => {
+        const idx = waiters.indexOf(waiter);
+        if (idx >= 0) waiters.splice(idx, 1);
+        if (waiter.timer) {
+          clearTimeout(waiter.timer);
+          waiter.timer = null;
+        }
+        if (waiter.signal && waiter.abortHandler) {
+          try {
+            waiter.signal.removeEventListener('abort', waiter.abortHandler);
+          } catch {
+            /* ignore */
+          }
+          waiter.abortHandler = null;
+        }
+      };
+
+      if (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 0) {
+        const waitMs = Math.max(0, Number(timeoutMs));
+        waiter.timer = setTimeout(() => {
+          const idx = waiters.indexOf(waiter);
+          if (idx < 0) return;
+          const waitedMs = Date.now() - queuedAt;
+          removeWaiter();
+          const holderSnapshot = holderList();
+          const pending = waiters.length;
+          reject(
+            new SemaphoreTimeoutError(
+              `Semaphore busy: ${active}/${limit} active, timed out after ${waitedMs}ms`,
+              { holders: holderSnapshot, active, limit, pending, waitedMs },
+            ),
+          );
+        }, waitMs);
+      }
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        waiter.abortHandler = () => {
+          const idx = waiters.indexOf(waiter);
+          if (idx < 0) return;
+          removeWaiter();
+          reject(new AbortError('Aborted while waiting for semaphore'));
+        };
+        if (signal.aborted) {
+          waiter.abortHandler();
+          return;
+        }
+        signal.addEventListener('abort', waiter.abortHandler, { once: true });
+      }
     });
   }
 
-  function release() {
-    if (active > 0) active -= 1;
+  function release(token) {
+    if (token !== undefined && holders.has(token)) {
+      holders.delete(token);
+      if (active > 0) active -= 1;
+    } else if (holders.size > 0) {
+      const firstKey = holders.keys().next().value;
+      holders.delete(firstKey);
+      if (active > 0) active -= 1;
+    } else if (active > 0) {
+      active -= 1;
+    }
     pump();
   }
 
-  async function run(fn) {
-    await acquire();
+  async function run(fn, options = {}) {
+    const token = await acquire(options);
     try {
-      return await fn();
+      return await fn(token);
     } finally {
-      release();
+      release(token);
     }
   }
 
@@ -307,6 +475,7 @@ export function createSemaphore(initialLimit = 4) {
     release,
     run,
     setLimit,
+    getHolders: holderList,
     get active() {
       return active;
     },
@@ -335,6 +504,32 @@ export function expandHome(input) {
 function clampPositiveInt(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function clampNonNegativeNumber(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function clampNumberRange(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function parseEnvFlag(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  const s = String(value).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return undefined;
+}
+
+function parseEnvNonNegative(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 function firstLine(text) {
@@ -427,6 +622,14 @@ export function loadConfig(configPath) {
     parsed.coder && typeof parsed.coder === 'object' && !Array.isArray(parsed.coder)
       ? parsed.coder
       : {};
+  const coderFastObj =
+    parsed.coder_fast && typeof parsed.coder_fast === 'object' && !Array.isArray(parsed.coder_fast)
+      ? parsed.coder_fast
+      : {};
+  const warmServerObj =
+    parsed.warm_server && typeof parsed.warm_server === 'object' && !Array.isArray(parsed.warm_server)
+      ? parsed.warm_server
+      : {};
   const fallbackChain = Array.isArray(parsed.fallback_chain)
     ? parsed.fallback_chain.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
     : [];
@@ -514,10 +717,48 @@ export function loadConfig(configPath) {
     }
     return merged;
   };
+  const filterChain = (list) =>
+    Array.isArray(list)
+      ? list.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)).map((entry) => ({ ...entry }))
+      : null;
+  const coderFast = { ...DEFAULT_CODER_FAST, ...coderFastObj };
+  const coderFastSingle = filterChain(coderFastObj.single_chain);
+  const coderFastMulti = filterChain(coderFastObj.multi_chain);
+  if (coderFastSingle) coderFast.single_chain = coderFastSingle;
+  else coderFast.single_chain = DEFAULT_CODER_FAST.single_chain.map((entry) => ({ ...entry }));
+  if (coderFastMulti) coderFast.multi_chain = coderFastMulti;
+  else coderFast.multi_chain = DEFAULT_CODER_FAST.multi_chain.map((entry) => ({ ...entry }));
+  const envSyncDeadline = parseEnvNonNegative(process.env.OPENCODE_ROUTER_SYNC_DEADLINE_SEC);
+  const envIdleTimeout = parseEnvNonNegative(process.env.OPENCODE_ROUTER_IDLE_TIMEOUT_SEC);
+  const envPreferPaid = parseEnvFlag(process.env.OPENCODE_ROUTER_PREFER_PAID);
+  const envDisableWarm = parseEnvFlag(process.env.OPENCODE_ROUTER_DISABLE_WARM_SERVER);
+  const syncDeadlineSec =
+    envSyncDeadline !== undefined
+      ? envSyncDeadline
+      : clampNonNegativeNumber(parsed.sync_deadline_sec, DEFAULT_SYNC_DEADLINE_SEC);
+  const idleTimeoutSec =
+    envIdleTimeout !== undefined
+      ? envIdleTimeout
+      : clampNonNegativeNumber(parsed.idle_timeout_sec, DEFAULT_IDLE_TIMEOUT_SEC);
+  const preferPaid =
+    envPreferPaid !== undefined
+      ? envPreferPaid
+      : parsed.prefer_paid === true;
+  const freeTierCooldownSec = clampNonNegativeNumber(
+    parsed.free_tier_cooldown_sec,
+    DEFAULT_FREE_TIER_COOLDOWN_SEC,
+  );
+  const freeTierGoActiveCooldownSec = clampNumberRange(
+    parsed.free_tier_go_active_cooldown_sec,
+    60,
+    86400,
+    DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC,
+  );
   return {
     ...parsed,
     explore: mergeRoleWithOptionalChains(DEFAULT_EXPLORE, exploreObj),
     coder: mergeRoleWithOptionalChains(DEFAULT_CODER, coderObj),
+    coder_fast: coderFast,
     verify: {
       timeout_sec: clampPositiveInt(verifyObj.timeout_sec, DEFAULT_VERIFY.timeout_sec),
     },
@@ -525,6 +766,28 @@ export function loadConfig(configPath) {
     concurrency: {
       max_parallel_tasks: maxParallelTasks,
       max_parallel_writes: maxParallelWrites,
+      write_queue_timeout_sec: clampNonNegativeNumber(
+        concurrencyObj.write_queue_timeout_sec,
+        DEFAULT_CONCURRENCY.write_queue_timeout_sec,
+      ),
+    },
+    sync_deadline_sec: syncDeadlineSec,
+    idle_timeout_sec: idleTimeoutSec,
+    prefer_paid: preferPaid,
+    free_tier_cooldown_sec: freeTierCooldownSec,
+    free_tier_go_active_cooldown_sec: freeTierGoActiveCooldownSec,
+    warm_server: {
+      enabled: envDisableWarm === true ? false : warmServerObj.enabled !== false,
+      auto_start: warmServerObj.auto_start !== false,
+      host:
+        typeof warmServerObj.host === 'string' && warmServerObj.host.trim()
+          ? warmServerObj.host.trim()
+          : DEFAULT_WARM_SERVER.host,
+      port: clampPositiveInt(warmServerObj.port, DEFAULT_WARM_SERVER.port),
+      startup_timeout_ms: clampPositiveInt(
+        warmServerObj.startup_timeout_ms,
+        DEFAULT_WARM_SERVER.startup_timeout_ms,
+      ),
     },
     swarm: {
       default_profile: resolvedSwarmDefaultProfile,
@@ -941,6 +1204,290 @@ export function parseOpenCodeJsonOutput(rawStdout) {
 }
 
 // ---------------------------------------------------------------------------
+// Incremental 0-token NDJSON progress tracking
+// ---------------------------------------------------------------------------
+
+const PROGRESS_READ_TOOLS = new Set([
+  'read',
+  'view',
+  'view_file',
+  'grep',
+  'glob',
+  'list_dir',
+  'find_by_name',
+  'read_file',
+  'grep_search',
+]);
+const PROGRESS_EDIT_TOOLS = new Set([
+  'edit',
+  'write',
+  'write_to_file',
+  'replace_file_content',
+  'patch',
+  'apply_patch',
+  'multiedit',
+  'delete',
+  'edit_file',
+  'create_file',
+  'multi_replace_file_content',
+  'delete_file',
+]);
+const PROGRESS_PATH_KEYS = new Set([
+  'filepath',
+  'file_path',
+  'path',
+  'file',
+  'filename',
+  'file_name',
+  'targetfile',
+  'target_file',
+  'targetfilepath',
+  'target_file_path',
+  'directory',
+  'dir',
+  'folder',
+  'absolute_path',
+  'absolutepath',
+]);
+const PROGRESS_FALLBACK_KEYS = new Set(['pattern', 'query', 'glob', 'include']);
+
+function extractProgressPaths(input) {
+  const primary = [];
+  const fallback = [];
+  if (!input || typeof input !== 'object') return [];
+  for (const [key, value] of Object.entries(input)) {
+    const kl = key.toLowerCase();
+    const bucket = PROGRESS_PATH_KEYS.has(kl)
+      ? primary
+      : PROGRESS_FALLBACK_KEYS.has(kl)
+        ? fallback
+        : null;
+    if (!bucket) continue;
+    if (typeof value === 'string' && value.trim()) bucket.push(value.trim());
+    else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim()) bucket.push(item.trim());
+      }
+    }
+  }
+  const patchTextCandidates = ['patch', 'patchText', 'patch_text', 'diff', 'input', 'content'];
+  for (const key of patchTextCandidates) {
+    const val = input[key];
+    if (typeof val !== 'string' || !val.includes('File:')) continue;
+    const re = /(?:\*\*\* (?:Add|Update|Delete) File:\s*|\+\+\+ b\/|--- a\/)([^\r\n]+)/g;
+    let m;
+    while ((m = re.exec(val)) !== null) {
+      const candidate = String(m[1] || '').trim();
+      if (candidate) primary.push(candidate);
+    }
+  }
+  const result = primary.length > 0 ? primary : fallback;
+  const seen = new Set();
+  return result.filter((item) => {
+    if (!item || seen.has(item)) return false;
+    seen.add(item);
+    return true;
+  });
+}
+
+export function createNdjsonProgressTracker() {
+  let buffer = '';
+  let sessionId = null;
+  const filesRead = [];
+  const filesEdited = [];
+  const filesReadSet = new Set();
+  const filesEditedSet = new Set();
+  let lastTool = null;
+  let toolCallsCount = 0;
+  const seenCallIds = new Set();
+  let lastTextRaw = '';
+  let lastEventAt = null;
+
+  const addFile = (list, set, value) => {
+    if (!value || list.length >= 50 || set.has(value)) return;
+    set.add(value);
+    list.push(value);
+  };
+
+  const processEvent = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    lastEventAt = new Date().toISOString();
+    const part = obj.part && typeof obj.part === 'object' && !Array.isArray(obj.part) ? obj.part : null;
+    const sid =
+      obj.sessionID ||
+      obj.session_id ||
+      part?.sessionID ||
+      part?.session_id ||
+      obj.sessionId ||
+      part?.sessionId;
+    if (typeof sid === 'string' && sid) sessionId = sid;
+
+    const evType = String(obj.type ?? '').toLowerCase();
+    const partType = String(part?.type ?? '').toLowerCase();
+    const isToolEvent =
+      evType === 'tool_use' ||
+      evType === 'tool_call' ||
+      evType === 'tool' ||
+      partType === 'tool' ||
+      partType === 'tool_use' ||
+      partType === 'tool-use' ||
+      partType === 'tool_call' ||
+      partType === 'tool-call' ||
+      ((evType === 'tool_result' || partType === 'tool_result') && false);
+
+    if (isToolEvent) {
+      const toolName = String(
+        part?.tool || part?.name || obj.tool || obj.name || part?.toolName || obj.toolName || '',
+      ).trim();
+      if (toolName) {
+        const input =
+          part?.state?.input ??
+          part?.input ??
+          obj.input ??
+          obj.args ??
+          part?.args ??
+          obj.arguments ??
+          {};
+        const status =
+          part?.state?.status ||
+          part?.status ||
+          obj.status ||
+          obj.state?.status ||
+          'unknown';
+        const ts =
+          obj.timestamp ??
+          part?.timestamp ??
+          part?.state?.time?.start ??
+          new Date().toISOString();
+        const paths = extractProgressPaths(input);
+        let target = paths[0] || '';
+        if (!target) {
+          if (typeof part?.state?.title === 'string') target = part.state.title.trim();
+          else if (typeof obj.title === 'string') target = obj.title.trim();
+          else if (input && typeof input === 'object') {
+            const firstVal = Object.values(input).find((v) => typeof v === 'string' && v.trim());
+            if (firstVal) target = firstVal.trim();
+          }
+        }
+        lastTool = { name: toolName, target, status, timestamp: ts };
+
+        const callId =
+          part?.callID || part?.callId || obj.callID || obj.callId || part?.state?.callID || null;
+        if (!callId || !seenCallIds.has(callId)) {
+          if (callId) seenCallIds.add(callId);
+          toolCallsCount += 1;
+        }
+
+        const lowerName = toolName.toLowerCase();
+        if (PROGRESS_READ_TOOLS.has(lowerName)) {
+          for (const p of paths) addFile(filesRead, filesReadSet, p);
+        }
+        if (PROGRESS_EDIT_TOOLS.has(lowerName)) {
+          for (const p of paths) addFile(filesEdited, filesEditedSet, p);
+        }
+      }
+      return;
+    }
+
+    if (
+      evType === 'reasoning' ||
+      evType === 'thinking' ||
+      partType === 'reasoning' ||
+      partType === 'thinking'
+    ) {
+      return;
+    }
+
+    if (evType === 'text' || partType === 'text') {
+      let chunk = null;
+      if (typeof part?.text === 'string') chunk = part.text;
+      else if (typeof obj.text === 'string') chunk = obj.text;
+      else if (typeof obj.content === 'string') chunk = obj.content;
+      if (typeof chunk === 'string' && chunk.length > 0) {
+        const cleaned = stripThinkingTags(chunk);
+        if (cleaned) {
+          lastTextRaw = (lastTextRaw + cleaned).slice(-4000);
+        }
+      }
+    }
+  };
+
+  const processLine = (line) => {
+    const trimmed = String(line ?? '').trim();
+    if (!trimmed || !trimmed.startsWith('{')) return;
+    try {
+      const obj = JSON.parse(trimmed);
+      processEvent(obj);
+    } catch {
+      // Ignore partial or non-JSON lines.
+    }
+  };
+
+  function snapshot() {
+    const trimmed = lastTextRaw.trim();
+    return {
+      session_id: sessionId,
+      files_read: [...filesRead],
+      files_edited: [...filesEdited],
+      last_tool: lastTool ? { ...lastTool } : null,
+      tool_calls_count: toolCallsCount,
+      last_text: trimmed.slice(-400),
+      last_event_at: lastEventAt,
+    };
+  }
+
+  function push(chunk) {
+    if (chunk === null || chunk === undefined) return snapshot();
+    const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    buffer += text;
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 1);
+      processLine(line);
+    }
+    return snapshot();
+  }
+
+  function finish() {
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+    buffer = '';
+    return snapshot();
+  }
+
+  return { push, finish, snapshot };
+}
+
+export function extractNdjsonProgress(stdout) {
+  const tracker = createNdjsonProgressTracker();
+  const text = typeof stdout === 'string' ? stdout : Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? '');
+  tracker.push(text);
+  return tracker.finish();
+}
+
+function formatNdjsonProgressReport(progress) {
+  if (!progress || typeof progress !== 'object') return 'No NDJSON progress captured.';
+  const lines = [];
+  if (progress.session_id) lines.push(`session_id: ${progress.session_id}`);
+  if (progress.tool_calls_count) lines.push(`tool_calls: ${progress.tool_calls_count}`);
+  if (Array.isArray(progress.files_read) && progress.files_read.length > 0) {
+    lines.push(`files_read: ${progress.files_read.join(', ')}`);
+  }
+  if (Array.isArray(progress.files_edited) && progress.files_edited.length > 0) {
+    lines.push(`files_edited: ${progress.files_edited.join(', ')}`);
+  }
+  if (progress.last_tool && progress.last_tool.name) {
+    lines.push(
+      `last_tool: ${progress.last_tool.name}${progress.last_tool.target ? ` -> ${progress.last_tool.target}` : ''} (${progress.last_tool.status || 'unknown'})`,
+    );
+  }
+  if (progress.last_text) lines.push(`last_text: ${progress.last_text}`);
+  return lines.length > 0 ? lines.join('\n') : 'No NDJSON progress captured.';
+}
+
+// ---------------------------------------------------------------------------
 // Error classification
 // ---------------------------------------------------------------------------
 
@@ -982,6 +1529,10 @@ export function isFreeTierLimitError(text) {
   );
 }
 
+export function isGoActiveLimitError(text) {
+  return /FreeLimitGoActiveError|provider\.go-active|OpenCode Go is active/i.test(String(text || ''));
+}
+
 function freeTierCooldownDisabled() {
   const v = process.env.OPENCODE_ROUTER_DISABLE_FREE_COOLDOWN;
   return v === '1' || v === 'true';
@@ -1013,27 +1564,79 @@ export function readFreeTierCooldown(logDir) {
   }
 }
 
-export function writeFreeTierCooldown(logDir, { now, retryAfterMs = null, reason = '' } = {}) {
+export function writeFreeTierCooldown(
+  logDir,
+  {
+    now,
+    retryAfterMs = null,
+    reason = '',
+    durationMs: explicitDurationMs = null,
+    defaultCooldownMs = DEFAULT_FREE_TIER_COOLDOWN_MS,
+  } = {},
+) {
   if (freeTierCooldownDisabled()) return null;
   const filePath = freeTierCooldownPath(logDir);
   if (!filePath) return null;
   const retryNum = Number(retryAfterMs);
   const hasRetry = Number.isFinite(retryNum) && retryNum > 0;
-  const durationMs = hasRetry
-    ? Math.min(MAX_FREE_TIER_COOLDOWN_MS, Math.max(MIN_FREE_TIER_COOLDOWN_MS, Math.floor(retryNum)))
-    : DEFAULT_FREE_TIER_COOLDOWN_MS;
+  const explicitNum = Number(explicitDurationMs);
+  const defaultNum = Number(defaultCooldownMs);
+  const MAX_GO_ACTIVE_COOLDOWN_MS = 86400_000;
+  let durationMs;
+  if (Number.isFinite(explicitNum) && explicitNum > 0) {
+    durationMs = Math.min(
+      MAX_GO_ACTIVE_COOLDOWN_MS,
+      Math.max(MIN_FREE_TIER_COOLDOWN_MS, Math.floor(explicitNum)),
+    );
+  } else if (hasRetry) {
+    durationMs = Math.min(MAX_FREE_TIER_COOLDOWN_MS, Math.max(MIN_FREE_TIER_COOLDOWN_MS, Math.floor(retryNum)));
+  } else if (Number.isFinite(defaultNum) && defaultNum > 0) {
+    durationMs = Math.min(MAX_GO_ACTIVE_COOLDOWN_MS, Math.max(MIN_FREE_TIER_COOLDOWN_MS, Math.floor(defaultNum)));
+  } else {
+    durationMs = DEFAULT_FREE_TIER_COOLDOWN_MS;
+  }
   const nowNum = Number(now);
   const nowMs = Number.isFinite(nowNum) ? nowNum : Date.now();
+  const newUntil = nowMs + durationMs;
+  let existing = null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const existingUntil = Number(parsed?.until);
+    if (Number.isFinite(existingUntil) && existingUntil > 0) {
+      existing = {
+        until: existingUntil,
+        reason: typeof parsed?.reason === 'string' ? parsed.reason : '',
+        duration_ms: Number(parsed?.duration_ms) || 0,
+        retry_after_ms: parsed?.retry_after_ms ?? null,
+      };
+    }
+  } catch {
+    /* no existing cooldown file */
+  }
+  const existingUntil = existing ? existing.until : 0;
+  const finalUntil = Math.max(existingUntil || 0, newUntil);
+  const preserveExisting = existingUntil > newUntil;
   const payload = {
-    until: nowMs + durationMs,
-    reason: typeof reason === 'string' ? reason.slice(0, 240) : '',
-    duration_ms: durationMs,
-    retry_after_ms: hasRetry ? Math.floor(retryNum) : null,
+    until: finalUntil,
+    reason: preserveExisting
+      ? existing.reason
+      : typeof reason === 'string'
+        ? reason.slice(0, 240)
+        : '',
+    duration_ms: preserveExisting ? existing.duration_ms || durationMs : durationMs,
+    retry_after_ms: preserveExisting
+      ? existing.retry_after_ms
+      : hasRetry
+        ? Math.floor(retryNum)
+        : null,
     written_at: new Date(nowMs).toISOString(),
   };
   try {
     fs.mkdirSync(logDir, { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
     return payload;
   } catch {
     return null;
@@ -1063,28 +1666,58 @@ function buildReason(category, match, haystack, errText, stderr, stdout, exitCod
  * Detects fallback-worthy failures.
  * Returns { shouldFallback, category, reason }.
  */
-export function classifyError(exitCode, parsedError, stderr = '', stdout = '') {
-  const errText =
-    typeof parsedError === 'string' ? parsedError : extractErrorMessage(parsedError);
-  const code = Number(exitCode);
+export function classifyError(exitCode, parsedError, stderr = '', stdout = '', execResult = null) {
+  let code = Number(exitCode);
+  let parsedErr = parsedError;
+  let errOut = stderr;
+  let out = stdout;
+  let result = execResult;
+  if (exitCode && typeof exitCode === 'object' && !Array.isArray(exitCode)) {
+    result = exitCode;
+    code = Number(exitCode.exitCode ?? exitCode.exit_code ?? 124);
+    parsedErr = parsedError ?? exitCode.error ?? exitCode.stderr ?? '';
+    if (!stderr) errOut = exitCode.stderr ?? '';
+    if (!stdout) out = exitCode.stdout ?? '';
+  } else if (stderr && typeof stderr === 'object' && !Array.isArray(stderr)) {
+    result = stderr;
+    if (typeof parsedErr === 'string' || parsedErr === null || parsedErr === undefined) {
+      const innerErr = parsedErr ?? stderr.error ?? '';
+      parsedErr = innerErr;
+    }
+    errOut = stderr.stderr ?? '';
+    out = stdout || stderr.stdout || '';
+  }
+  const errText = typeof parsedErr === 'string' ? parsedErr : extractErrorMessage(parsedErr);
+  if (result && (result.idleTimedOut === true || result.idle_timed_out === true)) {
+    return {
+      shouldFallback: true,
+      retryable: true,
+      category: 'idle_timeout',
+      reason: `process idle timeout (exit ${Number.isFinite(code) ? code : '?'})`,
+    };
+  }
+  const stderrText = typeof errOut === 'string' ? errOut : '';
+  const stdoutText = typeof out === 'string' ? out : '';
   if (code === 0 && !errText.trim()) {
     return { shouldFallback: false, category: 'none', reason: 'exit code 0' };
   }
-  const haystack = [errText, stderr || '', stdout || ''].filter((s) => s !== '').join('\n');
+  const haystack = [errText, stderrText || '', stdoutText || ''].filter((s) => s !== '').join('\n');
   for (const rule of ERROR_RULES) {
     const match = rule.re.exec(haystack);
     if (match) {
       return {
         shouldFallback: true,
+        retryable: false,
         category: rule.category,
-        reason: buildReason(rule.category, match, haystack, errText, stderr, stdout, exitCode),
+        reason: buildReason(rule.category, match, haystack, errText, stderrText, stdoutText, code),
       };
     }
   }
   return {
     shouldFallback: false,
+    retryable: false,
     category: 'unknown',
-    reason: buildReason('unknown', null, haystack, errText, stderr, stdout, exitCode),
+    reason: buildReason('unknown', null, haystack, errText, stderrText, stdoutText, code),
   };
 }
 
@@ -1169,15 +1802,27 @@ function killProcessGroup(child) {
 
 /** Default shell executor used for git inspection, verify_command and status probes. */
 export function execShellCommand(command, options = {}) {
-  const { cwd = process.cwd(), timeoutSec = 60, env = {} } = options;
+  const { cwd = process.cwd(), timeoutSec = 60, env = {}, signal = null } = options;
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      stdout: '',
+      stderr: 'Aborted',
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+    });
+  }
   return new Promise((resolve) => {
     const startedAt = Date.now();
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let timer = null;
     let killTimer = null;
+    let abortHandler = null;
     let child; // eslint-disable-line prefer-const
 
     const isWin = process.platform === 'win32';
@@ -1204,6 +1849,7 @@ export function execShellCommand(command, options = {}) {
         stdout: '',
         stderr: `spawn error: ${err?.message || err}`,
         timedOut: false,
+        aborted: false,
         durationMs: Date.now() - startedAt,
       });
       return;
@@ -1214,17 +1860,39 @@ export function execShellCommand(command, options = {}) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (abortHandler && signal) {
+        try {
+          signal.removeEventListener('abort', abortHandler);
+        } catch {
+          /* ignore */
+        }
+        abortHandler = null;
+      }
       let exitCode = code;
-      if (timedOut) exitCode = 124;
+      if (aborted) exitCode = 130;
+      else if (timedOut) exitCode = 124;
       else if (code === null || code === undefined) exitCode = 1;
       resolve({
         exitCode,
         stdout,
         stderr,
         timedOut,
+        aborted,
         durationMs: Date.now() - startedAt,
       });
     };
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      abortHandler = () => {
+        if (settled) return;
+        aborted = true;
+        killProcessGroup(child);
+        killTimer = setTimeout(() => finish(130), 300);
+        if (killTimer.unref) killTimer.unref();
+      };
+      signal.addEventListener('abort', abortHandler, { once: true });
+      if (signal.aborted) abortHandler();
+    }
 
     child.stdout?.on('data', (chunk) => {
       stdout += chunk.toString();
@@ -1269,6 +1937,7 @@ export async function detectHotServer(config, deps = {}) {
   const probe = deps.probeUrl || probeUrl;
   const exec = deps.execCommand || execShellCommand;
   const env = deps.env || {};
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   const customUrl = config?.opencode_server_url;
   if (typeof customUrl === 'string' && customUrl.trim()) {
@@ -1283,6 +1952,41 @@ export async function detectHotServer(config, deps = {}) {
     }
   }
 
+  const warmRaw =
+    config?.warm_server && typeof config.warm_server === 'object' && !Array.isArray(config.warm_server)
+      ? config.warm_server
+      : {};
+  const warmEnabled = warmRaw.enabled !== false;
+  const warmAutoStart = warmRaw.auto_start !== false;
+  const warmHost =
+    typeof warmRaw.host === 'string' && warmRaw.host.trim()
+      ? warmRaw.host.trim()
+      : DEFAULT_WARM_SERVER.host;
+  const warmPort = clampPositiveInt(warmRaw.port, DEFAULT_WARM_SERVER.port);
+  const startupTimeoutMs = clampPositiveInt(
+    warmRaw.startup_timeout_ms,
+    DEFAULT_WARM_SERVER.startup_timeout_ms,
+  );
+  const warmUrl = `http://${warmHost}:${warmPort}`;
+  const warmDisabledByEnv = parseEnvFlag(process.env.OPENCODE_ROUTER_DISABLE_WARM_SERVER) === true;
+  const canAutoStartWarm =
+    warmEnabled &&
+    warmAutoStart &&
+    !warmDisabledByEnv &&
+    (!deps.execCommand || typeof deps.spawnWarmServer === 'function');
+
+  if (warmEnabled && !warmDisabledByEnv) {
+    let reachable = false;
+    try {
+      reachable = Boolean(await probe(warmUrl, SERVER_PROBE_TIMEOUT_MS));
+    } catch {
+      reachable = false;
+    }
+    if (reachable) {
+      return { online: true, url: warmUrl, mode: 'warm-server' };
+    }
+  }
+
   try {
     const res = await exec('opencode service status', {
       timeoutSec: SERVICE_STATUS_TIMEOUT_MS / 1000,
@@ -1294,8 +1998,78 @@ export async function detectHotServer(config, deps = {}) {
       return { online: true, url, mode: 'background-service' };
     }
   } catch {
-    // ignore; fall through to standalone
+    // ignore; continue to warm server auto-start / standalone
   }
+
+  if (canAutoStartWarm) {
+    try {
+      const spawnWarm =
+        typeof deps.spawnWarmServer === 'function' ? deps.spawnWarmServer : deps.spawn || spawn;
+      const child = spawnWarm(
+        'opencode',
+        ['serve', '--hostname', warmHost, '--port', String(warmPort)],
+        {
+          detached: true,
+          stdio: 'ignore',
+          env: buildChildEnv(env),
+        },
+      );
+      try {
+        child?.unref?.();
+      } catch {
+        /* ignore */
+      }
+      try {
+        child?.on?.('error', () => {});
+      } catch {
+        /* ignore */
+      }
+
+      let elapsed = 0;
+      while (elapsed < startupTimeoutMs) {
+        const step = Math.min(150, Math.max(1, startupTimeoutMs - elapsed));
+        await wait(step);
+        elapsed += step;
+        let reachable = false;
+        try {
+          reachable = Boolean(await probe(warmUrl, SERVER_PROBE_TIMEOUT_MS));
+        } catch {
+          reachable = false;
+        }
+        if (reachable) {
+          const logDirRaw =
+            typeof config?.log_dir === 'string' && config.log_dir.trim()
+              ? config.log_dir
+              : DEFAULT_LOG_DIR;
+          const logDir = path.resolve(expandHome(logDirRaw));
+          try {
+            fs.mkdirSync(logDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(logDir, 'warm-server.json'),
+              JSON.stringify(
+                {
+                  url: warmUrl,
+                  host: warmHost,
+                  port: warmPort,
+                  pid: child?.pid ?? null,
+                  started_at: new Date().toISOString(),
+                },
+                null,
+                2,
+              ),
+              'utf8',
+            );
+          } catch {
+            /* non-fatal */
+          }
+          return { online: true, url: warmUrl, mode: 'warm-server' };
+        }
+      }
+    } catch {
+      // warm server auto-start failure is non-fatal
+    }
+  }
+
   return { online: false, url: null, mode: 'standalone' };
 }
 
@@ -1308,19 +2082,45 @@ export async function detectHotServer(config, deps = {}) {
  * SIGKILLs the whole process group.
  */
 export function runOpenCodeProcess(payload = {}, deps = {}) {
-  const { args = [], cwd = process.cwd(), timeoutSec = 300, env = {} } = payload;
+  const {
+    args = [],
+    cwd = process.cwd(),
+    timeoutSec = 300,
+    env = {},
+    idleTimeoutSec = 0,
+    signal = null,
+    onProgress = null,
+  } = payload;
   const spawnFn = deps.spawn || spawn;
   const nowFn = deps.now || (() => Date.now());
+  const tracker = createNdjsonProgressTracker();
+
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      stdout: '',
+      stderr: 'Aborted',
+      timedOut: false,
+      idleTimedOut: false,
+      aborted: true,
+      durationMs: 0,
+      progress: tracker.snapshot(),
+    });
+  }
 
   return new Promise((resolve) => {
     const startedAt = nowFn();
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let idleTimedOut = false;
+    let aborted = false;
     let settled = false;
     let timer = null;
+    let idleTimer = null;
     let killTimer = null;
     let child; // eslint-disable-line prefer-const
+    let abortHandler = null;
 
     try {
       child = spawnFn('opencode', args, {
@@ -1335,7 +2135,10 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
         stdout: '',
         stderr: `Failed to spawn opencode: ${err?.message || err}`,
         timedOut: false,
+        idleTimedOut: false,
+        aborted: false,
         durationMs: Math.max(0, nowFn() - startedAt),
+        progress: tracker.snapshot(),
       });
       return;
     }
@@ -1344,30 +2147,85 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (abortHandler && signal) {
+        try {
+          signal.removeEventListener('abort', abortHandler);
+        } catch {
+          /* ignore */
+        }
+        abortHandler = null;
+      }
       let exitCode = code;
-      if (timedOut) exitCode = 124;
+      if (aborted) exitCode = 130;
+      else if (timedOut) exitCode = 124;
       else if (code === null || code === undefined) exitCode = 1;
+      const finalProgress = tracker.finish();
       resolve({
         exitCode,
         stdout,
         stderr,
         timedOut,
+        idleTimedOut,
+        aborted,
         durationMs: Math.max(0, nowFn() - startedAt),
+        progress: finalProgress,
       });
+    };
+
+    const idleTimeoutMs =
+      Number(idleTimeoutSec) > 0 ? Math.max(10, Math.round(Number(idleTimeoutSec) * 1000)) : 0;
+    const resetIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (idleTimeoutMs <= 0 || settled) return;
+      idleTimer = setTimeout(() => {
+        if (settled) return;
+        idleTimedOut = true;
+        timedOut = true;
+        killProcessGroup(child);
+        killTimer = setTimeout(() => finish(124), 300);
+        if (killTimer.unref) killTimer.unref();
+      }, idleTimeoutMs);
+    };
+
+    abortHandler = () => {
+      if (settled) return;
+      aborted = true;
+      killProcessGroup(child);
+      killTimer = setTimeout(() => finish(130), 300);
+      if (killTimer.unref) killTimer.unref();
     };
 
     child.stdout?.on('data', (chunk) => {
       stdout += chunk.toString();
+      resetIdleTimer();
+      const snapshot = tracker.push(chunk);
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress(snapshot);
+        } catch {
+          /* ignore callback errors */
+        }
+      }
     });
     child.stderr?.on('data', (chunk) => {
       stderr += chunk.toString();
+      resetIdleTimer();
     });
     child.on('error', (err) => {
       stderr += `${stderr ? '\n' : ''}spawn error: ${err?.message || err}`;
       finish(127);
     });
     child.on('close', (code) => finish(code));
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', abortHandler, { once: true });
+      if (signal.aborted) abortHandler();
+    }
 
     const ms = Math.max(10, (Number(timeoutSec) > 0 ? Number(timeoutSec) : 300) * 1000);
     timer = setTimeout(() => {
@@ -1377,6 +2235,8 @@ export function runOpenCodeProcess(payload = {}, deps = {}) {
       killTimer = setTimeout(() => finish(124), 300);
       if (killTimer.unref) killTimer.unref();
     }, ms);
+
+    resetIdleTimer();
   });
 }
 
@@ -1390,17 +2250,34 @@ function toResultText(value) {
 function normalizeExecResult(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
   const timedOut = Boolean(r.timedOut ?? r.timed_out);
+  const idleTimedOut = Boolean(r.idleTimedOut ?? r.idle_timed_out);
+  const aborted = Boolean(r.aborted);
   let exitCode = r.exitCode ?? r.exit_code ?? r.code;
   if (exitCode === null || exitCode === undefined) exitCode = timedOut ? 124 : 0;
   else exitCode = Number(exitCode);
   if (!Number.isFinite(exitCode)) exitCode = timedOut ? 124 : 1;
   const duration = Number(r.durationMs ?? r.duration_ms ?? 0);
+  const stdout = toResultText(r.stdout);
+  const rawProgress = r.progress && typeof r.progress === 'object' && !Array.isArray(r.progress)
+    ? r.progress
+    : null;
+  const progress = rawProgress
+    ? {
+        ...rawProgress,
+        files_read: Array.isArray(rawProgress.files_read) ? [...rawProgress.files_read] : [],
+        files_edited: Array.isArray(rawProgress.files_edited) ? [...rawProgress.files_edited] : [],
+        last_tool: rawProgress.last_tool ? { ...rawProgress.last_tool } : null,
+      }
+    : extractNdjsonProgress(stdout);
   return {
     exitCode,
-    stdout: toResultText(r.stdout),
+    stdout,
     stderr: toResultText(r.stderr),
     timedOut,
+    idleTimedOut,
+    aborted,
     durationMs: Number.isFinite(duration) && duration >= 0 ? duration : 0,
+    progress,
   };
 }
 
@@ -1409,22 +2286,43 @@ function normalizeExecResult(raw) {
  * the whole detached process group. Useful for direct callers/tests too.
  * Signature: runProcess(command, args, options) -> { exitCode, stdout, stderr, timedOut, durationMs }
  */
-export function runProcess(command, args = [], options = {}) {
+export function runProcess(command, args = [], options = {}, deps = {}) {
   if (command && typeof command === 'object' && !Array.isArray(command)) {
     const payload = command;
-    return runProcess(payload.command || 'opencode', payload.args || [], {
-      cwd: payload.cwd,
-      env: payload.env,
-      timeoutMs: payload.timeoutMs,
-      timeoutSec: payload.timeoutSec,
-      detached: payload.detached,
-    });
+    const extraOptions =
+      args && !Array.isArray(args) && typeof args === 'object' ? args : options;
+    const extraDeps =
+      args && !Array.isArray(args) && typeof args === 'object' ? options : deps;
+    return runProcess(
+      payload.command || 'opencode',
+      Array.isArray(payload.args) ? payload.args : [],
+      {
+        cwd: payload.cwd,
+        env: payload.env,
+        timeoutMs: payload.timeoutMs,
+        timeoutSec: payload.timeoutSec,
+        detached: payload.detached,
+        signal: payload.signal,
+        ...(extraOptions && typeof extraOptions === 'object' ? extraOptions : {}),
+      },
+      extraDeps && typeof extraDeps === 'object' ? extraDeps : {},
+    );
   }
 
-  const opts = options && typeof options === 'object' ? options : {};
+  let actualArgs = args;
+  let actualOptions = options;
+  let actualDeps = deps;
+  if (args && !Array.isArray(args) && typeof args === 'object') {
+    actualDeps = options && typeof options === 'object' ? options : deps;
+    actualOptions = args;
+    actualArgs = Array.isArray(actualOptions.args) ? actualOptions.args : [];
+  }
+  const opts = actualOptions && typeof actualOptions === 'object' ? actualOptions : {};
+  const spawnFn = actualDeps?.spawn || opts.spawn || spawn;
   const cwd = opts.cwd || process.cwd();
   const env = buildChildEnv(opts.env || {});
   const stdio = ['ignore', 'pipe', 'pipe'];
+  const signal = opts.signal || null;
   const msRaw = Number(opts.timeoutMs);
   const secRaw = Number(opts.timeoutSec);
   const timeoutMs =
@@ -1435,14 +2333,28 @@ export function runProcess(command, args = [], options = {}) {
         : 0;
   const detached = opts.detached !== undefined ? Boolean(opts.detached) : process.platform !== 'win32';
 
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      stdout: '',
+      stderr: 'Aborted',
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      duration_ms: 0,
+    });
+  }
+
   return new Promise((resolve) => {
     const startedAt = Date.now();
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let timer = null;
     let killTimer = null;
+    let abortHandler = null;
     let child;
 
     const finish = (code) => {
@@ -1450,15 +2362,29 @@ export function runProcess(command, args = [], options = {}) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (abortHandler && signal) {
+        try {
+          signal.removeEventListener('abort', abortHandler);
+        } catch {
+          /* ignore */
+        }
+        abortHandler = null;
+      }
       let exitCode = code;
-      if (timedOut) exitCode = 124;
+      if (aborted) exitCode = 130;
+      else if (timedOut) exitCode = 124;
       else if (exitCode === null || exitCode === undefined) exitCode = 1;
       const durationMs = Math.max(0, Date.now() - startedAt);
-      resolve({ exitCode, stdout, stderr, timedOut, durationMs, duration_ms: durationMs });
+      resolve({ exitCode, stdout, stderr, timedOut, aborted, durationMs, duration_ms: durationMs });
     };
 
     try {
-      child = spawn(String(command), Array.isArray(args) ? args : [], { cwd, env, stdio, detached });
+      child = spawnFn(String(command), Array.isArray(actualArgs) ? actualArgs : [], {
+        cwd,
+        env,
+        stdio,
+        detached,
+      });
     } catch (err) {
       const durationMs = Math.max(0, Date.now() - startedAt);
       resolve({
@@ -1466,11 +2392,20 @@ export function runProcess(command, args = [], options = {}) {
         stdout: '',
         stderr: `spawn error: ${err?.message || err}`,
         timedOut: false,
+        aborted: false,
         durationMs,
         duration_ms: durationMs,
       });
       return;
     }
+
+    abortHandler = () => {
+      if (settled) return;
+      aborted = true;
+      killProcessGroup(child);
+      killTimer = setTimeout(() => finish(130), 300);
+      if (killTimer.unref) killTimer.unref();
+    };
 
     child.stdout?.on('data', (chunk) => {
       stdout += chunk.toString();
@@ -1483,6 +2418,11 @@ export function runProcess(command, args = [], options = {}) {
       finish(127);
     });
     child.on('close', (code) => finish(code));
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', abortHandler, { once: true });
+      if (signal.aborted) abortHandler();
+    }
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -1648,6 +2588,7 @@ function buildExplorePrompt({ workspaceDir, question, targetPaths }) {
     '- Scan only what is needed to answer the question; follow imports only when required.',
     '- Output ONLY: (1) key file paths with line ranges (for example path/to/file.ext:12-48), and (2) a concise summary of the core logic relevant to the question.',
     '- Do NOT dump full file contents. Short snippets (at most 3 lines each) are allowed only when essential.',
+    '- MANDATORY large-file rule: for large files (>100KB logs, JSONL, JSON dumps, SQLite/DB files, minified bundles), NEVER read them sequentially in chunks with read. Instead use read-only shell/script commands (rg, head/tail, wc -l, jq, python3 -c, node -e, sqlite3) to extract only the relevant information.',
     '- Be concise: target under 1200 characters.',
   ].join('\n');
 }
@@ -2162,14 +3103,22 @@ export function createRouter(deps = {}) {
       : deps.execCommand || execShellCommand;
   const nowFn = deps.now || (() => Date.now());
   const configPath = deps.configPath || process.env.OPENCODE_ROUTER_CONFIG || DEFAULT_CONFIG_PATH;
-  const serverDeps = { probeUrl: probeUrlImpl, execCommand: execCommandImpl };
+  const hasInjectedServerDeps = Boolean(deps.execCommand || deps.runShell || deps.spawn || deps.detectServer);
+  const serverDeps = {
+    probeUrl: probeUrlImpl,
+    execCommand: execCommandImpl,
+    ...(deps.spawnWarmServer ? { spawnWarmServer: deps.spawnWarmServer } : {}),
+    ...(!hasInjectedServerDeps ? { spawnWarmServer: spawnImpl } : {}),
+  };
   const stateStore = deps.stateStore || createStateStore({ persist: deps.persistState !== false });
 
   const taskSemaphore = createSemaphore(DEFAULT_CONCURRENCY.max_parallel_tasks);
   const writeSemaphore = createSemaphore(DEFAULT_CONCURRENCY.max_parallel_writes);
+  const backgroundTasks = new Map();
 
   let lastCall = null;
   let inFlightSubagents = 0;
+  let warmServerStartPromise = null;
 
   function beginDispatch(plannedConcurrency = 1) {
     inFlightSubagents += 1;
@@ -2215,17 +3164,232 @@ export function createRouter(deps = {}) {
       }
       return { online: false, url: null, mode: 'standalone' };
     }
-    return detectHotServer(cfg, serverDeps);
+    if (warmServerStartPromise) return warmServerStartPromise;
+    const p = (async () => {
+      try {
+        return await detectHotServer(cfg, serverDeps);
+      } finally {
+        if (warmServerStartPromise === p) warmServerStartPromise = null;
+      }
+    })();
+    warmServerStartPromise = p;
+    return p;
+  }
+
+  function resolveIdleTimeoutSec(input, callOptions, cfg) {
+    const candidates = [
+      input?.idle_timeout_sec,
+      input?.options?.idle_timeout_sec,
+      callOptions?.idle_timeout_sec,
+    ];
+    for (const raw of candidates) {
+      if (raw === undefined || raw === null || raw === '') continue;
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+    const cfgN = Number(cfg?.idle_timeout_sec);
+    return Number.isFinite(cfgN) && cfgN > 0 ? cfgN : 0;
   }
 
   function timestamp() {
     return new Date(nowFn()).toISOString();
   }
 
+  function computeDeadlineAt(input, callOptions, cfg) {
+    const explicit = Number(input?.deadline_sec);
+    if (input?.deadline_sec !== undefined && input?.deadline_sec !== null && input?.deadline_sec !== '' && Number.isFinite(explicit) && explicit > 0) {
+      return nowFn() + explicit * 1000;
+    }
+    const enforce = callOptions?.enforceSyncDeadline;
+    if (enforce === false) return null;
+    const syncSec = Number(cfg?.sync_deadline_sec);
+    const hasSync = Number.isFinite(syncSec) && syncSec > 0;
+    if (enforce === true) return hasSync ? nowFn() + syncSec * 1000 : null;
+    if (!input?.timeout_sec && hasSync) return nowFn() + syncSec * 1000;
+    return null;
+  }
+
+  function pruneCompletedBackgroundTasks(maxCompleted = 50) {
+    const completed = [...backgroundTasks.entries()].filter(
+      ([, handle]) => handle && handle.status !== 'running',
+    );
+    if (completed.length <= maxCompleted) return;
+    completed.sort((a, b) => {
+      const ta = Date.parse(a[1].finished_at || a[1].updated_at || a[1].started_at || '') || 0;
+      const tb = Date.parse(b[1].finished_at || b[1].updated_at || b[1].started_at || '') || 0;
+      return ta - tb;
+    });
+    for (const [id] of completed.slice(0, completed.length - maxCompleted)) {
+      backgroundTasks.delete(id);
+    }
+  }
+
+  function startBackgroundTask({ tool, input, callOptions, startInfo, run }) {
+    const taskId = callOptions?.taskId || generateTaskId(tool);
+    const controller = new AbortController();
+    const startedAtMs = nowFn();
+    const startedAtIso = new Date(startedAtMs).toISOString();
+    const handle = {
+      taskId,
+      tool,
+      startedAt: startedAtMs,
+      started_at: startedAtIso,
+      updated_at: startedAtIso,
+      status: 'running',
+      progress: { status: 'starting', started_at: startedAtIso },
+      controller,
+      signal: controller.signal,
+      result: null,
+      error: null,
+      promise: null,
+      input,
+      async: true,
+    };
+    backgroundTasks.set(taskId, handle);
+    pruneCompletedBackgroundTasks(50);
+
+    let lastProgressPersistAt = null;
+    try {
+      const info = typeof startInfo === 'function' ? startInfo(taskId, startedAtIso) : { ...(startInfo || {}) };
+      stateStore.startTask({
+        ...info,
+        id: taskId,
+        started_at: startedAtIso,
+        async: true,
+        progress: handle.progress,
+      });
+    } catch {
+      /* non-fatal */
+    }
+
+    const onProgress = (progress) => {
+      handle.progress = progress && typeof progress === 'object' ? { ...progress } : progress;
+      handle.updated_at = new Date(nowFn()).toISOString();
+      const nowMs = nowFn();
+      if (lastProgressPersistAt === null || nowMs - lastProgressPersistAt >= 1000) {
+        lastProgressPersistAt = nowMs;
+        try {
+          if (handle.progress && typeof handle.progress === 'object') {
+            stateStore.updateTaskProgress(taskId, handle.progress);
+          }
+        } catch {
+          /* non-fatal */
+        }
+      }
+      if (typeof callOptions?.onProgress === 'function') {
+        try {
+          callOptions.onProgress(handle.progress);
+        } catch {
+          /* non-fatal */
+        }
+      }
+    };
+
+    const innerCallOptions = {
+      ...callOptions,
+      signal: controller.signal,
+      enforceSyncDeadline: false,
+      taskId,
+      onProgress,
+      asyncTask: true,
+    };
+
+    handle.promise = (async () => {
+      try {
+        const res = await run({ ...input, async: false }, innerCallOptions);
+        handle.result = res;
+        handle.status = res?.status || 'ok';
+        handle.finished_at = new Date(nowFn()).toISOString();
+        if (res && res.progress_check && res.progress_check.progress) {
+          handle.progress = res.progress_check.progress;
+        } else if (res && res.progress && typeof res.progress === 'object') {
+          handle.progress = res.progress;
+        }
+        const existing = stateStore.getTask(taskId, { reload: false });
+        const resultStatus = res?.status || 'failed';
+        const isFailure = !['ok', 'passed', 'diagnosed', 'partial'].includes(resultStatus);
+        const summary = res?.summary ?? existing?.summary ?? null;
+        const errorField = res?.error ?? (isFailure ? summary || resultStatus : null);
+        const finishInfo = {
+          status: resultStatus,
+          summary,
+          session_id:
+            res?.session_id ??
+            res?.progress_check?.session_id ??
+            existing?.session_id ??
+            null,
+          modified_files: Array.isArray(res?.modified_files)
+            ? res.modified_files
+            : existing?.modified_files || [],
+          progress: handle.progress ?? null,
+          error: errorField,
+          tool,
+          async: true,
+          duration_ms: Number.isFinite(Number(res?.duration_ms))
+            ? Number(res.duration_ms)
+            : Math.max(0, nowFn() - startedAtMs),
+        };
+        if (res && res.verdict !== undefined) finishInfo.verdict = res.verdict;
+        if (res && res.review !== undefined) finishInfo.review = res.review;
+        if (res && res.timed_out !== undefined) finishInfo.timed_out = Boolean(res.timed_out);
+        if (res && res.log_path !== undefined) finishInfo.log_path = res.log_path;
+        if (res && res.fallback_level !== undefined) finishInfo.fallback_level = res.fallback_level;
+        if (res && res.fallback_reasons !== undefined) finishInfo.fallback_reasons = res.fallback_reasons;
+        if (res && res.model_used !== undefined) finishInfo.model_used = res.model_used;
+        try {
+          stateStore.finishTask(taskId, finishInfo);
+        } catch {
+          /* non-fatal */
+        }
+        pruneCompletedBackgroundTasks(50);
+        return res;
+      } catch (err) {
+        const errorMsg = err?.message || String(err);
+        handle.error = errorMsg;
+        handle.status = 'failed';
+        handle.finished_at = new Date(nowFn()).toISOString();
+        const res = { status: 'failed', error: errorMsg, summary: errorMsg };
+        handle.result = res;
+        try {
+          stateStore.finishTask(taskId, {
+            status: 'failed',
+            summary: errorMsg,
+            session_id: null,
+            modified_files: [],
+            progress: handle.progress || null,
+            error: errorMsg,
+            tool,
+            async: true,
+            duration_ms: Math.max(0, nowFn() - startedAtMs),
+          });
+        } catch {
+          /* non-fatal */
+        }
+        pruneCompletedBackgroundTasks(50);
+        return res;
+      }
+    })();
+
+    return {
+      status: 'running',
+      async: true,
+      task_id: taskId,
+      tool,
+      session_id: null,
+      started_at: startedAtIso,
+    };
+  }
+
   function resolveProfileConfig(cfg, profileName, fallbackCfg) {
     const rawKey = typeof profileName === 'string' ? profileName.trim() : '';
     const key = rawKey === 'worker_light' ? 'coder' : rawKey;
     if (!key) return { name: fallbackCfg.name || 'default', tier: fallbackCfg };
+    if (key === 'coder_fast') {
+      return {
+        name: 'coder_fast',
+        tier: { ...(cfg.coder_fast || DEFAULT_CODER_FAST), name: 'coder_fast' },
+      };
+    }
     const profiles = cfg.swarm?.profiles || {};
     if (profiles[key] && typeof profiles[key] === 'object') {
       return { name: key, tier: { ...profiles[key], name: key } };
@@ -2311,13 +3475,22 @@ export function createRouter(deps = {}) {
     }
     if (kind === 'swarm') {
       const defName = cfg.swarm?.default_profile || 'coder';
+      const requestedName = profileOverride || defName;
+      if (requestedName === 'coder_fast') {
+        const fastChain = chainForRole(cfg.coder_fast || DEFAULT_CODER_FAST);
+        if (fastChain) return fastChain.map(applyTimeoutOverride);
+      }
       const fallbackTier =
         cfg.swarm?.profiles?.[defName] || DEFAULT_SWARM.profiles.coder;
-      const primary = resolveProfileConfig(cfg, profileOverride || defName, {
+      const primary = resolveProfileConfig(cfg, requestedName, {
         ...fallbackTier,
         name: defName,
       }).tier;
       return applyRoleTimeout(primary);
+    }
+    if (profileOverride === 'coder_fast') {
+      const fastChain = chainForRole(cfg.coder_fast || DEFAULT_CODER_FAST);
+      if (fastChain) return fastChain.map(applyTimeoutOverride);
     }
     const roleChain = !profileOverride ? chainForRole(cfg.coder) : null;
     if (roleChain) return roleChain.map(applyTimeoutOverride);
@@ -2345,7 +3518,7 @@ export function createRouter(deps = {}) {
       args.push('--auto');
     }
     args.push('--archived', '--format', 'json');
-    if (server && server.mode === 'custom-server' && server.url) {
+    if (server && (server.mode === 'custom-server' || server.mode === 'warm-server') && server.url) {
       args.push('--server', server.url);
     } else if (!server || server.mode === 'standalone') {
       args.push('--standalone');
@@ -2355,36 +3528,104 @@ export function createRouter(deps = {}) {
     return args;
   }
 
-  async function runSingleOpenCodeCall({ args, workspaceDir, timeoutSec }) {
-    return taskSemaphore.run(async () => {
-      if (runProcessImpl) {
-        try {
-          return normalizeExecResult(
-            await runProcessImpl('opencode', args, {
-              cwd: workspaceDir,
-              env: buildChildEnv({}),
-              timeoutMs: timeoutSec * 1000,
-              timeoutSec,
-              timeout_sec: timeoutSec,
-              stdio: ['ignore', 'pipe', 'pipe'],
-              detached: process.platform !== 'win32',
-            }),
-          );
-        } catch (err) {
-          return {
-            exitCode: 127,
-            stdout: '',
-            stderr: `Failed to spawn opencode: ${err?.message || err}`,
-            timedOut: false,
-            durationMs: 0,
-          };
-        }
-      }
-      return runOpenCodeProcess(
-        { args, cwd: workspaceDir, timeoutSec, env: {} },
-        { spawn: spawnImpl, now: nowFn },
-      );
+  async function runSingleOpenCodeCall({
+    args,
+    workspaceDir,
+    timeoutSec,
+    signal = null,
+    idleTimeoutSec = 0,
+    onProgress = null,
+    deadlineAt = null,
+  }) {
+    const deadlineResult = () => ({
+      exitCode: 124,
+      stdout: '',
+      stderr: 'Sync deadline exceeded',
+      timedOut: true,
+      idleTimedOut: false,
+      aborted: false,
+      deadlineExceeded: true,
+      durationMs: 0,
+      progress: createNdjsonProgressTracker().snapshot(),
     });
+    if (deadlineAt !== null && deadlineAt - nowFn() <= 1000) {
+      return deadlineResult();
+    }
+    const semaphoreOpts = {
+      signal,
+      taskId: null,
+      label: 'opencode-call',
+      ...(deadlineAt !== null ? { timeoutMs: Math.max(1, deadlineAt - nowFn()) } : {}),
+    };
+    try {
+      return await taskSemaphore.run(async () => {
+        let effectiveTimeoutSec = timeoutSec;
+        if (deadlineAt !== null) {
+          const remainingSec = Math.floor((deadlineAt - nowFn()) / 1000);
+          if (remainingSec <= 1) return deadlineResult();
+          effectiveTimeoutSec = Math.min(timeoutSec, remainingSec);
+        }
+        if (runProcessImpl) {
+          try {
+            return normalizeExecResult(
+              await runProcessImpl('opencode', args, {
+                cwd: workspaceDir,
+                env: buildChildEnv({}),
+                timeoutMs: effectiveTimeoutSec * 1000,
+                timeoutSec: effectiveTimeoutSec,
+                timeout_sec: effectiveTimeoutSec,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                detached: process.platform !== 'win32',
+                signal,
+                idleTimeoutSec,
+                idle_timeout_sec: idleTimeoutSec,
+                onProgress,
+              }),
+            );
+          } catch (err) {
+            return {
+              exitCode: 127,
+              stdout: '',
+              stderr: `Failed to spawn opencode: ${err?.message || err}`,
+              timedOut: false,
+              idleTimedOut: false,
+              aborted: false,
+              durationMs: 0,
+              progress: createNdjsonProgressTracker().snapshot(),
+            };
+          }
+        }
+        return runOpenCodeProcess(
+          {
+            args,
+            cwd: workspaceDir,
+            timeoutSec: effectiveTimeoutSec,
+            env: {},
+            idleTimeoutSec,
+            signal,
+            onProgress,
+          },
+          { spawn: spawnImpl, now: nowFn },
+        );
+      }, semaphoreOpts);
+    } catch (err) {
+      if (err?.code === 'SEMAPHORE_BUSY' && deadlineAt !== null) {
+        return deadlineResult();
+      }
+      if (err?.code === 'ABORT_ERR' || signal?.aborted) {
+        return {
+          exitCode: 130,
+          stdout: '',
+          stderr: 'Aborted',
+          timedOut: false,
+          idleTimedOut: false,
+          aborted: true,
+          durationMs: 0,
+          progress: createNdjsonProgressTracker().snapshot(),
+        };
+      }
+      throw err;
+    }
   }
 
   async function runTierSequence({
@@ -2399,6 +3640,11 @@ export function createRouter(deps = {}) {
     sessionId = null,
     progressCheckOnTimeout = false,
     progressCheckTimeoutSec = DEFAULT_CODER.progress_check_timeout_sec,
+    preferPaid = false,
+    deadlineAt = null,
+    signal = null,
+    idleTimeoutSec = 0,
+    onProgress = null,
   }) {
     const attempts = [];
     const fallbackReasons = [];
@@ -2406,10 +3652,63 @@ export function createRouter(deps = {}) {
     const cooldownLogDir = cfg?.log_dir || logDir || null;
     let lastFailure = null;
 
+    const cancelledReturn = () => ({
+      ok: false,
+      failure: lastFailure,
+      attempts,
+      fallbackReasons,
+      estimatedTokens,
+      stoppedEarly: true,
+      cancelled: true,
+      aborted: true,
+      deadlineExceeded: false,
+    });
+    const deadlineReturn = () => ({
+      ok: false,
+      failure: lastFailure,
+      attempts,
+      fallbackReasons,
+      estimatedTokens,
+      stoppedEarly: true,
+      cancelled: false,
+      aborted: false,
+      deadlineExceeded: true,
+      deadlineError: 'Sync deadline exceeded',
+    });
+
     for (let level = 0; level < tiers.length; level++) {
+      if (signal?.aborted) return cancelledReturn();
+      if (deadlineAt !== null && (deadlineAt - nowFn()) / 1000 <= 1) return deadlineReturn();
+
       const tier = tiers[level];
       const label = tier.name || `level_${level}`;
       const tierId = resolveTierNodeId(mode, level);
+
+      if (preferPaid && isFreeTier(tier)) {
+        const preferReason = 'prefer_paid enabled';
+        fallbackReasons.push(`skipped ${label}: ${preferReason}`);
+        attempts.push({
+          level,
+          name: label,
+          model: formatModelSpec(tier.model, tier.variant),
+          skipped: true,
+          reason: preferReason,
+        });
+        if (taskId) {
+          stateStore.markAttemptEnd(taskId, {
+            tier_id: tierId,
+            level,
+            name: label,
+            phase: mode,
+            model: formatModelSpec(tier.model, tier.variant),
+            ok: false,
+            skipped: true,
+            reason: preferReason,
+            fallback_reasons: fallbackReasons,
+          });
+        }
+        continue;
+      }
 
       // Free-tier global cooldown: skip free tiers when the workspace recently hit
       // a free-usage limit and a non-free fallback tier is still available.
@@ -2477,9 +3776,16 @@ export function createRouter(deps = {}) {
       let variantRetried = false;
 
       for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
+        if (signal?.aborted) return cancelledReturn();
+        let remainingSec = null;
+        if (deadlineAt !== null) {
+          remainingSec = (deadlineAt - nowFn()) / 1000;
+          if (remainingSec <= 1) return deadlineReturn();
+        }
         const spec = formatModelSpec(tier.model, variant);
         const args = buildRunArgs(mode, spec, server, prompt, sessionId);
-        const timeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 600;
+        const baseTimeoutSec = Number(tier.timeout_sec) > 0 ? Number(tier.timeout_sec) : 600;
+        const timeoutSec = deadlineAt !== null ? Math.min(baseTimeoutSec, remainingSec) : baseTimeoutSec;
         if (taskId) {
           stateStore.markAttemptStart(taskId, {
             tier_id: tierId,
@@ -2489,13 +3795,70 @@ export function createRouter(deps = {}) {
             model: spec,
           });
         }
-        const res = await runSingleOpenCodeCall({ args, workspaceDir, timeoutSec });
+        let res;
+        try {
+          res = await runSingleOpenCodeCall({
+            args,
+            workspaceDir,
+            timeoutSec,
+            signal,
+            idleTimeoutSec,
+            onProgress,
+            deadlineAt,
+          });
+        } catch (err) {
+          if (signal?.aborted || err?.code === 'ABORT_ERR') return cancelledReturn();
+          throw err;
+        }
+        if (res?.deadlineExceeded) return deadlineReturn();
         const parsed = parseOpenCodeJsonOutput(res.stdout);
+        if (res.aborted || signal?.aborted) {
+          attempts.push({
+            level,
+            name: label,
+            model: spec,
+            args,
+            exit_code: res.exitCode,
+            timed_out: Boolean(res.timedOut),
+            idle_timed_out: Boolean(res.idleTimedOut),
+            aborted: true,
+            duration_ms: res.durationMs,
+            ok: false,
+            classification: 'aborted',
+            reason: 'Aborted',
+            session_id: parsed.sessionID || res.progress?.session_id || null,
+            text_length: parsed.text.length,
+            tokens: parsed.tokens,
+            stdout: res.stdout,
+            stderr: res.stderr,
+          });
+          if (taskId) {
+            stateStore.markAttemptEnd(taskId, {
+              tier_id: tierId,
+              level,
+              name: label,
+              phase: mode,
+              model: spec,
+              ok: false,
+              skipped: false,
+              classification: 'aborted',
+              reason: 'Aborted',
+              duration_ms: res.durationMs,
+              exit_code: res.exitCode,
+              timed_out: false,
+              tokens: parsed.tokens,
+              fallback_reasons: fallbackReasons,
+            });
+          }
+          return cancelledReturn();
+        }
         const parsedError = parsed.errors.length > 0
           ? parsed.errors.join(' | ')
-          : res.timedOut
-            ? `Process timed out after ${timeoutSec}s`
-            : '';
+          : res.idleTimedOut
+            ? `Process idle timeout after ${timeoutSec}s`
+            : res.timedOut
+              ? `Process timed out after ${timeoutSec}s`
+              : '';
         const ok = res.exitCode === 0 && !res.timedOut && parsed.errors.length === 0;
         // Never feed raw reasoning events into classification reasons either:
         // JSON stdout contributes only stripped visible text (error events are
@@ -2504,7 +3867,13 @@ export function createRouter(deps = {}) {
         const safeStderr = stripThinkingTags(res.stderr);
         const classification = ok
           ? { shouldFallback: false, category: 'none', reason: 'exit code 0' }
-          : classifyError(res.timedOut ? 124 : res.exitCode, parsedError, safeStderr, safeStdout);
+          : classifyError(
+              res.timedOut ? 124 : res.exitCode,
+              parsedError,
+              safeStderr,
+              safeStdout,
+              res,
+            );
 
         attempts.push({
           level,
@@ -2513,11 +3882,12 @@ export function createRouter(deps = {}) {
           args,
           exit_code: res.exitCode,
           timed_out: res.timedOut,
+          idle_timed_out: Boolean(res.idleTimedOut),
           duration_ms: res.durationMs,
           ok,
           classification: classification.category,
           reason: classification.reason,
-          session_id: parsed.sessionID,
+          session_id: parsed.sessionID || res.progress?.session_id || null,
           text_length: parsed.text.length,
           tokens: parsed.tokens,
           stdout: res.stdout,
@@ -2541,6 +3911,13 @@ export function createRouter(deps = {}) {
             tokens: parsed.tokens,
             fallback_reasons: fallbackReasons,
           });
+          if (res.progress && typeof res.progress === 'object') {
+            try {
+              stateStore.updateTaskProgress(taskId, res.progress);
+            } catch {
+              /* non-fatal */
+            }
+          }
         }
 
         if (ok) {
@@ -2555,6 +3932,7 @@ export function createRouter(deps = {}) {
             attempts,
             fallbackReasons,
             estimatedTokens,
+            progress: res.progress,
           };
         }
 
@@ -2564,11 +3942,31 @@ export function createRouter(deps = {}) {
             [parsedError, parsed.errorText || '', safeStderr, safeStdout].join('\n'),
           )
         ) {
-          writeFreeTierCooldown(cooldownLogDir, {
+          const failureHaystack = [parsedError, parsed.errorText || '', safeStderr, safeStdout].join('\n');
+          const goActive = isGoActiveLimitError(failureHaystack);
+          const cooldownOpts = {
             now: nowFn(),
             retryAfterMs: parsed.retryAfterMs,
             reason: parsedError || `free tier limit error on ${spec}`,
-          });
+          };
+          if (goActive) {
+            const goActiveSec = clampNumberRange(
+              cfg?.free_tier_go_active_cooldown_sec,
+              60,
+              86400,
+              DEFAULT_FREE_TIER_GO_ACTIVE_COOLDOWN_SEC,
+            );
+            cooldownOpts.durationMs = goActiveSec * 1000;
+          } else if (cfg && cfg.free_tier_cooldown_sec !== undefined) {
+            const normalSec = clampNumberRange(
+              cfg.free_tier_cooldown_sec,
+              60,
+              86400,
+              DEFAULT_FREE_TIER_COOLDOWN_SEC,
+            );
+            cooldownOpts.defaultCooldownMs = normalSec * 1000;
+          }
+          writeFreeTierCooldown(cooldownLogDir, cooldownOpts);
         }
 
         lastFailure = {
@@ -2582,41 +3980,78 @@ export function createRouter(deps = {}) {
           classification,
         };
 
-        // L2 coding timeout: query progress (2-min read-only check-in) and hand back to L0
-        // instead of blindly cascading to fallback tiers.
+        // Idle timeout with budget remaining and more tiers: fall back instead of stopping.
+        const hasMoreTiers = level < tiers.length - 1;
+        const budgetRemains =
+          deadlineAt === null || (deadlineAt - nowFn()) / 1000 > 1;
+        if (res.idleTimedOut && hasMoreTiers && budgetRemains) {
+          fallbackReasons.push(`idle_timeout on ${spec}: ${classification.reason}`);
+          break;
+        }
+
+        // L2 coding timeout: 0-token NDJSON progress by default; LLM check-in only
+        // when explicitly configured and enough sync-deadline budget remains.
         if (res.timedOut && progressCheckOnTimeout) {
-          const checkTimeoutSec =
+          const progressMode = cfg?.coder?.progress_check_mode === 'llm' ? 'llm' : 'ndjson';
+          const configuredCheckTimeout =
             Number(progressCheckTimeoutSec) > 0
               ? Number(progressCheckTimeoutSec)
               : DEFAULT_CODER.progress_check_timeout_sec;
-          const capturedSessionId = parsed.sessionID || (typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null);
+          const capturedSessionId =
+            parsed.sessionID ||
+            res.progress?.session_id ||
+            (typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null);
+          const remainingBudget =
+            deadlineAt === null ? Infinity : (deadlineAt - nowFn()) / 1000;
+          const progressModelSpec =
+            typeof cfg?.coder?.progress_check_model === 'string' &&
+            cfg.coder.progress_check_model.trim()
+              ? cfg.coder.progress_check_model.trim()
+              : DEFAULT_CODER.progress_check_model;
+          const ndjsonProgress =
+            res.progress && typeof res.progress === 'object'
+              ? res.progress
+              : extractNdjsonProgress(res.stdout);
+          const ndjsonReport = formatNdjsonProgressReport(ndjsonProgress);
           let timeoutCheck;
-          if (capturedSessionId) {
+
+          if (progressMode === 'llm' && remainingBudget > 15 && capturedSessionId) {
+            const checkTimeoutSec =
+              deadlineAt !== null
+                ? Math.max(1, Math.min(configuredCheckTimeout, remainingBudget - 1))
+                : configuredCheckTimeout;
             const checkPrompt = buildProgressCheckPrompt({ timeoutSec, workspaceDir });
-            const checkArgs = buildRunArgs('explore', spec, server, checkPrompt, capturedSessionId);
+            const checkArgs = buildRunArgs('explore', progressModelSpec, server, checkPrompt, capturedSessionId);
             const checkRes = await runSingleOpenCodeCall({
               args: checkArgs,
               workspaceDir,
               timeoutSec: checkTimeoutSec,
+              signal,
+              idleTimeoutSec,
+              onProgress,
+              deadlineAt,
             });
+            if (checkRes?.deadlineExceeded) return deadlineReturn();
             const parsedCheck = parseOpenCodeJsonOutput(checkRes.stdout);
             const checkOk = checkRes.exitCode === 0 && !checkRes.timedOut && parsedCheck.errors.length === 0;
             const checkError = checkOk
               ? null
               : checkRes.timedOut
                 ? `Progress check timed out after ${checkTimeoutSec}s`
-                : parsedCheck.errorText || firstLine(stripThinkingTags(checkRes.stderr)) || `exit code ${checkRes.exitCode}`;
+                : parsedCheck.errorText ||
+                  firstLine(stripThinkingTags(checkRes.stderr)) ||
+                  `exit code ${checkRes.exitCode}`;
             attempts.push({
               level,
               name: `${label}_progress_check`,
               phase: 'progress_check',
-              model: spec,
+              model: progressModelSpec,
               args: checkArgs,
               exit_code: checkRes.exitCode,
               timed_out: checkRes.timedOut,
               duration_ms: checkRes.durationMs,
               ok: checkOk,
-              classification: checkOk ? 'none' : (checkRes.timedOut ? 'timeout' : 'progress_check_failed'),
+              classification: checkOk ? 'none' : checkRes.timedOut ? 'timeout' : 'progress_check_failed',
               reason: checkOk ? 'progress reported' : checkError,
               session_id: parsedCheck.sessionID || capturedSessionId,
               text_length: parsedCheck.text.length,
@@ -2626,26 +4061,57 @@ export function createRouter(deps = {}) {
             });
             timeoutCheck = {
               attempted: true,
+              mode: 'llm',
               ok: checkOk,
               timed_out: Boolean(checkRes.timedOut),
               timeout_sec: checkTimeoutSec,
               duration_ms: checkRes.durationMs,
               session_id: parsedCheck.sessionID || capturedSessionId,
-              model_used: spec,
+              model_used: progressModelSpec,
               report: checkOk ? parsedCheck.text.trim() : null,
               error: checkError,
             };
-          } else {
+          } else if (progressMode === 'llm' && !capturedSessionId) {
             timeoutCheck = {
               attempted: false,
+              mode: 'llm',
               ok: false,
               timed_out: false,
-              timeout_sec: checkTimeoutSec,
+              timeout_sec: configuredCheckTimeout,
               duration_ms: 0,
               session_id: null,
-              model_used: spec,
+              model_used: progressModelSpec,
               report: null,
+              progress: ndjsonProgress,
               error: 'No session_id captured before timeout; unable to query L2 progress.',
+            };
+          } else if (progressMode === 'llm' && remainingBudget <= 15) {
+            timeoutCheck = {
+              attempted: false,
+              mode: 'llm',
+              ok: false,
+              timed_out: false,
+              timeout_sec: 0,
+              duration_ms: 0,
+              session_id: capturedSessionId || ndjsonProgress?.session_id || null,
+              model_used: null,
+              report: ndjsonReport,
+              progress: ndjsonProgress,
+              error: 'Skipped LLM progress check: remaining sync deadline budget <= 15s',
+            };
+          } else {
+            timeoutCheck = {
+              attempted: true,
+              mode: 'ndjson',
+              ok: true,
+              timed_out: false,
+              timeout_sec: 0,
+              duration_ms: 0,
+              session_id: capturedSessionId || ndjsonProgress?.session_id || null,
+              model_used: null,
+              report: ndjsonReport,
+              progress: ndjsonProgress,
+              error: null,
             };
           }
           return {
@@ -2658,6 +4124,7 @@ export function createRouter(deps = {}) {
             stoppedOnTimeout: true,
             timeoutCheck,
             timeoutSec,
+            progress: ndjsonProgress,
           };
         }
 
@@ -2682,6 +4149,7 @@ export function createRouter(deps = {}) {
           fallbackReasons,
           estimatedTokens,
           stoppedEarly: true,
+          progress: res.progress,
         };
       }
     }
@@ -2708,7 +4176,7 @@ export function createRouter(deps = {}) {
   // -------------------------------------------------------------------------
   // Tool 1: route_explore
   // -------------------------------------------------------------------------
-  async function routeExplore(input = {}) {
+  async function routeExplore(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
@@ -2726,6 +4194,25 @@ export function createRouter(deps = {}) {
       };
     }
 
+    if (input.async === true) {
+      return startBackgroundTask({
+        tool: 'route_explore',
+        input,
+        callOptions,
+        startInfo: (_taskId, startedAtIso) => ({
+          tool: 'route_explore',
+          input: { question },
+          workspace_dir: workspaceDir,
+          initial_tier: 'L1',
+          initial_model: formatModelSpec(cfg.explore.model, cfg.explore.variant),
+          target_paths: normalizeStringList(input.target_paths),
+          log_dir: cfg.log_dir,
+          started_at: startedAtIso,
+        }),
+        run: (innerInput, innerCallOptions) => routeExplore(innerInput, innerCallOptions),
+      });
+    }
+
     const dispatch = beginDispatch();
     try {
       const targetPaths = normalizeStringList(input.target_paths);
@@ -2738,7 +4225,14 @@ export function createRouter(deps = {}) {
       cfg.max_output_chars,
     );
     const prompt = buildExplorePrompt({ workspaceDir, question, targetPaths });
+    const signal = callOptions?.signal || input.signal || null;
+    const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
+    const preferPaid =
+      input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
+    const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
+    const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
     const task = stateStore.startTask({
+      ...(callOptions?.taskId ? { id: callOptions.taskId } : {}),
       tool: 'route_explore',
       input: { question },
       workspace_dir: workspaceDir,
@@ -2746,6 +4240,7 @@ export function createRouter(deps = {}) {
       initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
       target_paths: targetPaths,
       log_dir: cfg.log_dir,
+      async: Boolean(callOptions?.asyncTask),
     });
     const server = await detectServerNow(cfg);
     const seq = await runTierSequence({
@@ -2756,13 +4251,27 @@ export function createRouter(deps = {}) {
       server,
       cfg,
       taskId: task.id,
+      preferPaid,
+      deadlineAt,
+      signal,
+      idleTimeoutSec,
+      onProgress,
     });
     const durationMs = Math.max(0, nowFn() - startedAt);
 
-    const status = seq.ok ? 'ok' : 'failed';
+    let status = seq.ok ? 'ok' : 'failed';
+    if (!seq.ok && seq.cancelled) status = 'cancelled';
+    const deadlineExceeded = Boolean(seq.deadlineExceeded);
+    const cancelled = Boolean(seq.cancelled);
     const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
     const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
-    const summaryText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+    const summaryText = seq.ok
+      ? seq.parsed.text.trim()
+      : cancelled
+        ? 'Cancelled'
+        : deadlineExceeded
+          ? 'Sync deadline exceeded'
+          : buildFailureSummary(seq.failure, seq.fallbackReasons);
     const sessionId = seq.ok ? seq.parsed.sessionID : null;
     const lastAttempt = [...seq.attempts].reverse().find((a) => !a.skipped);
 
@@ -2782,6 +4291,8 @@ export function createRouter(deps = {}) {
         fallback_level: fallbackLevel,
         fallback_reasons: seq.fallbackReasons,
         session_id: sessionId,
+        deadline_exceeded: deadlineExceeded,
+        cancelled,
       },
       request: prompt,
       attempts: seq.attempts,
@@ -2789,7 +4300,16 @@ export function createRouter(deps = {}) {
       stderr: lastAttempt?.stderr,
     });
     const summary = truncateOutput(summaryText, maxChars, logPath);
-    const timedOut = Boolean(!seq.ok && seq.failure?.result?.timedOut);
+    const timedOut = Boolean(!seq.ok && (seq.failure?.result?.timedOut || deadlineExceeded));
+    const progress = seq.timeoutCheck?.progress ?? seq.progress ?? null;
+    const errorText =
+      status === 'ok'
+        ? null
+        : cancelled
+          ? 'Cancelled'
+          : deadlineExceeded
+            ? 'Sync deadline exceeded'
+            : summaryText;
 
     stateStore.finishTask(task.id, {
       status,
@@ -2797,6 +4317,12 @@ export function createRouter(deps = {}) {
       fallback_level: fallbackLevel,
       fallback_reasons: seq.fallbackReasons,
       summary,
+      session_id: sessionId,
+      modified_files: [],
+      progress,
+      error: errorText,
+      tool: 'route_explore',
+      async: Boolean(callOptions?.asyncTask),
       log_path: logPath,
       duration_ms: durationMs,
       timed_out: timedOut,
@@ -2811,7 +4337,7 @@ export function createRouter(deps = {}) {
       timestamp: timestamp(),
     };
 
-    return {
+    const output = {
       status,
       model_used: modelUsed,
       fallback_level: fallbackLevel,
@@ -2823,7 +4349,19 @@ export function createRouter(deps = {}) {
       duration_ms: durationMs,
       concurrency_mode: dispatch.mode,
       active_concurrency: dispatch.active,
+      progress,
     };
+    if (cancelled) {
+      output.cancelled = true;
+      output.aborted = true;
+      output.error = errorText;
+    }
+    if (deadlineExceeded) {
+      output.deadline_exceeded = true;
+      output.deadlineExceeded = true;
+      output.error = errorText;
+    }
+    return output;
     } finally {
       dispatch.release();
     }
@@ -2832,7 +4370,7 @@ export function createRouter(deps = {}) {
   // -------------------------------------------------------------------------
   // Tool 2: route_implement
   // -------------------------------------------------------------------------
-  async function routeImplement(input = {}) {
+  async function routeImplement(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
@@ -2864,11 +4402,41 @@ export function createRouter(deps = {}) {
       };
     }
 
+    if (input.async === true) {
+      const initialModelTier =
+        profileOverride === 'coder_fast'
+          ? cfg.coder_fast || DEFAULT_CODER_FAST
+          : profileOverride
+            ? resolveProfileConfig(cfg, profileOverride, { ...cfg.coder, name: 'coder' }).tier
+            : cfg.coder;
+      return startBackgroundTask({
+        tool: 'route_implement',
+        input,
+        callOptions,
+        startInfo: (_taskId, startedAtIso) => ({
+          tool: 'route_implement',
+          input: { spec: spec || `[continue session ${sessionId}]` },
+          workspace_dir: workspaceDir,
+          initial_tier: 'L2',
+          initial_model: formatModelSpec(initialModelTier.model, initialModelTier.variant),
+          allowed_files: allowedFiles,
+          verify_command: verifyCommand || null,
+          log_dir: cfg.log_dir,
+          started_at: startedAtIso,
+          session_id: sessionId,
+        }),
+        run: (innerInput, innerCallOptions) => routeImplement(innerInput, innerCallOptions),
+      });
+    }
+
     const dispatch = beginDispatch();
     try {
     const tiers = tierList(cfg, 'implement', profileOverride, timeoutSecOverride);
     const primaryTier = tiers[0] || cfg.coder;
-    const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
+    const maxFixRounds = clampPositiveInt(
+      profileOverride === 'coder_fast' ? cfg.coder_fast?.max_fix_rounds : cfg.coder.max_fix_rounds,
+      2,
+    );
     const progressCheckTimeoutSec = clampPositiveInt(
       cfg.coder.progress_check_timeout_sec,
       DEFAULT_CODER.progress_check_timeout_sec,
@@ -2888,7 +4456,20 @@ export function createRouter(deps = {}) {
           verifyCommand,
           maxFixRounds,
         });
+    const signal = callOptions?.signal || input.signal || null;
+    const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
+    const preferPaid =
+      input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
+    const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
+    const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
+    const rawQueueTimeout =
+      input.queue_timeout_sec !== undefined && input.queue_timeout_sec !== null && input.queue_timeout_sec !== ''
+        ? Number(input.queue_timeout_sec)
+        : cfg.concurrency?.write_queue_timeout_sec ?? DEFAULT_CONCURRENCY.write_queue_timeout_sec;
+    const queueTimeoutMs =
+      (Number.isFinite(rawQueueTimeout) && rawQueueTimeout >= 0 ? rawQueueTimeout : 15) * 1000;
     const task = stateStore.startTask({
+      ...(callOptions?.taskId ? { id: callOptions.taskId } : {}),
       tool: 'route_implement',
       input: { spec: spec || `[continue session ${sessionId}]` },
       workspace_dir: workspaceDir,
@@ -2897,6 +4478,8 @@ export function createRouter(deps = {}) {
       allowed_files: allowedFiles,
       verify_command: verifyCommand || null,
       log_dir: cfg.log_dir,
+      async: Boolean(callOptions?.asyncTask),
+      session_id: sessionId,
     });
     const server = await detectServerNow(cfg);
 
@@ -2912,76 +4495,128 @@ export function createRouter(deps = {}) {
     let verifyStderr = '';
     let verifyDurationMs = null;
 
-    await writeSemaphore.run(async () => {
-      seq = await runTierSequence({
-        tiers,
-        prompt,
-        mode: 'implement',
-        workspaceDir,
-        server,
-        cfg,
-        taskId: task.id,
-        sessionId,
-        progressCheckOnTimeout: true,
-        progressCheckTimeoutSec,
-      });
-
-      status = seq.ok ? 'ok' : (seq.stoppedOnTimeout ? 'timed_out' : 'failed');
-
-      const gitStatus = await execCommandImpl('git status --short', {
-        cwd: workspaceDir,
-        timeoutSec: 15,
-        env: {},
-      });
-      gitStatusRaw = [
-        gitStatus.stdout || '',
-        gitStatus.stderr ? `[stderr]\n${gitStatus.stderr}` : '',
-        `[exit_code] ${gitStatus.exitCode}`,
-      ].filter(Boolean).join('\n');
-      if (gitStatus.exitCode === 0) {
-        modifiedFiles = parseGitStatusShort(gitStatus.stdout);
-      }
-
-      const gitDiff = await execCommandImpl('git diff --stat', {
-        cwd: workspaceDir,
-        timeoutSec: 15,
-        env: {},
-      });
-      gitDiffRaw = [
-        gitDiff.stdout || '',
-        gitDiff.stderr ? `[stderr]\n${gitDiff.stderr}` : '',
-        `[exit_code] ${gitDiff.exitCode}`,
-      ].filter(Boolean).join('\n');
-      if (gitDiff.exitCode === 0) {
-        gitDiffStat = String(gitDiff.stdout || '').trim();
-      }
-
-      if (verifyCommand && !seq.stoppedOnTimeout) {
-        const verifyTimeout = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
-        const vres = await execCommandImpl(verifyCommand, {
-          cwd: workspaceDir,
-          timeoutSec: verifyTimeout,
-          env: {},
+    try {
+      await writeSemaphore.run(async () => {
+        seq = await runTierSequence({
+          tiers,
+          prompt,
+          mode: 'implement',
+          workspaceDir,
+          server,
+          cfg,
+          taskId: task.id,
+          sessionId,
+          progressCheckOnTimeout: true,
+          progressCheckTimeoutSec,
+          preferPaid,
+          deadlineAt,
+          signal,
+          idleTimeoutSec,
+          onProgress,
         });
-        verifyExitCode = vres.timedOut ? 124 : vres.exitCode;
-        verifyStdout = vres.stdout || '';
-        verifyStderr = vres.stderr || '';
-        verifyDurationMs = vres.durationMs ?? null;
-        if (verifyExitCode !== 0) {
-          if (seq.ok) status = 'verify_failed';
-          verifyErrors = extractVerifyErrors(verifyStdout, verifyStderr, 800);
-          if (vres.timedOut) {
-            const timeoutLine = `verify command timed out after ${verifyTimeout}s`;
-            verifyErrors = verifyErrors
-              ? (verifyErrors.toLowerCase().includes('timed out') ? verifyErrors : `${verifyErrors}\n${timeoutLine}`)
-              : timeoutLine;
+
+        if (seq.ok) status = 'ok';
+        else if (seq.cancelled) status = 'cancelled';
+        else if (seq.stoppedOnTimeout) status = 'timed_out';
+        else status = 'failed';
+
+        if (!seq.cancelled && !seq.deadlineExceeded) {
+          const gitStatus = await execCommandImpl('git status --short', {
+            cwd: workspaceDir,
+            timeoutSec: 15,
+            env: {},
+          });
+          gitStatusRaw = [
+            gitStatus.stdout || '',
+            gitStatus.stderr ? `[stderr]\n${gitStatus.stderr}` : '',
+            `[exit_code] ${gitStatus.exitCode}`,
+          ].filter(Boolean).join('\n');
+          if (gitStatus.exitCode === 0) {
+            modifiedFiles = parseGitStatusShort(gitStatus.stdout);
+          }
+
+          const gitDiff = await execCommandImpl('git diff --stat', {
+            cwd: workspaceDir,
+            timeoutSec: 15,
+            env: {},
+          });
+          gitDiffRaw = [
+            gitDiff.stdout || '',
+            gitDiff.stderr ? `[stderr]\n${gitDiff.stderr}` : '',
+            `[exit_code] ${gitDiff.exitCode}`,
+          ].filter(Boolean).join('\n');
+          if (gitDiff.exitCode === 0) {
+            gitDiffStat = String(gitDiff.stdout || '').trim();
           }
         }
+
+        if (verifyCommand && !seq.stoppedOnTimeout && !seq.cancelled && !seq.deadlineExceeded) {
+          const verifyTimeout = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
+          const vres = await execCommandImpl(verifyCommand, {
+            cwd: workspaceDir,
+            timeoutSec: verifyTimeout,
+            env: {},
+            signal,
+          });
+          verifyExitCode = vres.timedOut ? 124 : vres.exitCode;
+          verifyStdout = vres.stdout || '';
+          verifyStderr = vres.stderr || '';
+          verifyDurationMs = vres.durationMs ?? null;
+          if (verifyExitCode !== 0) {
+            if (seq.ok) status = 'verify_failed';
+            verifyErrors = extractVerifyErrors(verifyStdout, verifyStderr, 800);
+            if (vres.timedOut) {
+              const timeoutLine = `verify command timed out after ${verifyTimeout}s`;
+              verifyErrors = verifyErrors
+                ? (verifyErrors.toLowerCase().includes('timed out') ? verifyErrors : `${verifyErrors}\n${timeoutLine}`)
+                : timeoutLine;
+            }
+          }
+        }
+      }, { timeoutMs: queueTimeoutMs, signal, taskId: task.id, label: 'route_implement' });
+    } catch (err) {
+      if (err?.code === 'SEMAPHORE_BUSY' || err?.code === 'ABORT_ERR') {
+        const isAbort = err.code === 'ABORT_ERR';
+        const lockResult = isAbort
+          ? {
+              status: 'cancelled',
+              aborted: true,
+              task_id: task.id,
+              error: err.message,
+            }
+          : {
+              status: 'busy',
+              task_id: task.id,
+              error: err.message,
+              busy_holders: (Array.isArray(err.holders) ? err.holders : [])
+                .map((h) => h.taskId)
+                .filter(Boolean),
+              active_writes: err.active,
+              max_parallel_writes: err.limit,
+              queued_ms: err.waitedMs,
+            };
+        const durationMs = Math.max(0, nowFn() - startedAt);
+        stateStore.finishTask(task.id, {
+          status: lockResult.status,
+          summary: err.message,
+          session_id: sessionId,
+          modified_files: [],
+          progress: null,
+          error: err.message,
+          tool: 'route_implement',
+          async: Boolean(callOptions?.asyncTask),
+          log_path: null,
+          duration_ms: durationMs,
+        });
+        return lockResult;
       }
-    });
+      throw err;
+    }
 
     const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
     const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
+    const cancelled = Boolean(seq.cancelled);
+    const deadlineExceeded = Boolean(seq.deadlineExceeded);
     let summaryText;
     if (seq.ok) {
       summaryText = seq.parsed.text.trim();
@@ -3006,6 +4641,10 @@ export function createRouter(deps = {}) {
         );
       }
       summaryText = lines.join('\n');
+    } else if (seq.cancelled) {
+      summaryText = 'Cancelled';
+    } else if (seq.deadlineExceeded) {
+      summaryText = 'Sync deadline exceeded';
     } else {
       summaryText = buildFailureSummary(seq.failure, seq.fallbackReasons);
     }
@@ -3019,6 +4658,7 @@ export function createRouter(deps = {}) {
         target_paths: modifiedFiles.length > 0 ? modifiedFiles : allowedFiles,
         strictness: 'adversarial',
         parent_task_id: task.id,
+        prefer_paid: input.prefer_paid,
       });
     }
 
@@ -3042,13 +4682,30 @@ export function createRouter(deps = {}) {
       extraSections.push(`## L3 Critic review_after_verify\n${JSON.stringify(reviewResult, null, 2)}`);
     }
 
+    const finalSessionId =
+      sessionId ||
+      seq.timeoutCheck?.session_id ||
+      seq.progress?.session_id ||
+      (seq.ok ? seq.parsed?.sessionID : seq.failure?.parsed?.sessionID) ||
+      null;
+    const progress = seq.timeoutCheck?.progress ?? seq.progress ?? null;
+    const timedOut = Boolean(!seq.ok && (seq.failure?.result?.timedOut || deadlineExceeded));
+    const errorText =
+      status === 'ok'
+        ? null
+        : cancelled
+          ? 'Cancelled'
+          : deadlineExceeded
+            ? 'Sync deadline exceeded'
+            : verifyErrors || summaryText;
+
     const logPath = writeFullLog(cfg.log_dir, 'route_implement', {
       duration_ms: durationMs,
       metadata: {
         task_id: task.id,
         workspace_dir: workspaceDir,
         spec,
-        session_id: sessionId || seq.timeoutCheck?.session_id || (seq.ok ? seq.parsed?.sessionID : seq.failure?.parsed?.sessionID) || null,
+        session_id: finalSessionId,
         timeout_sec_override: timeoutSecOverride,
         profile: profileOverride,
         allowed_files: allowedFiles,
@@ -3057,7 +4714,9 @@ export function createRouter(deps = {}) {
         server,
         estimated_prompt_tokens: seq.estimatedTokens,
         status,
-        timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+        timed_out: timedOut,
+        deadline_exceeded: deadlineExceeded,
+        cancelled,
         progress_check: seq.timeoutCheck || null,
         model_used: modelUsed,
         fallback_level: fallbackLevel,
@@ -3086,9 +4745,14 @@ export function createRouter(deps = {}) {
       verify_exit_code: verifyExitCode,
       verify_errors: verifyErrors,
       summary,
+      session_id: finalSessionId,
+      progress,
+      error: errorText,
+      tool: 'route_implement',
+      async: Boolean(callOptions?.asyncTask),
       log_path: logPath,
       duration_ms: durationMs,
-      timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+      timed_out: timedOut,
       verdict: reviewResult?.verdict ?? null,
       review: reviewResult,
     });
@@ -3110,15 +4774,28 @@ export function createRouter(deps = {}) {
       modified_files: modifiedFiles,
       git_diff_stat: gitDiffStat,
       summary,
+      session_id: finalSessionId,
       verify_exit_code: verifyExitCode,
       verify_errors: verifyErrors,
       log_path: logPath,
       duration_ms: durationMs,
+      progress,
     };
     if (seq.stoppedOnTimeout) {
       output.timed_out = true;
-      output.session_id = seq.timeoutCheck?.session_id ?? null;
       output.progress_check = seq.timeoutCheck;
+    }
+    if (cancelled) {
+      output.status = 'cancelled';
+      output.cancelled = true;
+      output.aborted = true;
+      output.error = errorText;
+    }
+    if (deadlineExceeded) {
+      output.deadline_exceeded = true;
+      output.deadlineExceeded = true;
+      output.timed_out = true;
+      output.error = errorText;
     }
     if (reviewResult) {
       output.review = reviewResult;
@@ -3132,7 +4809,7 @@ export function createRouter(deps = {}) {
   // -------------------------------------------------------------------------
   // Tool 3: route_verify
   // -------------------------------------------------------------------------
-  async function routeVerify(input = {}) {
+  async function routeVerify(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
@@ -3152,12 +4829,19 @@ export function createRouter(deps = {}) {
       };
     }
 
-    const server = await detectServerNow(cfg);
+    let server = null;
     const commandLike = looksLikeShellCommand(commandOrGoal);
     const verifyTimeoutSec = clampPositiveInt(cfg.verify?.timeout_sec, DEFAULT_VERIFY.timeout_sec);
     const maxFixRounds = clampPositiveInt(cfg.coder.max_fix_rounds, 2);
+    const signal = callOptions?.signal || input.signal || null;
+    const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
+    const preferPaid =
+      input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
+    const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
+    const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
 
     const task = stateStore.startTask({
+      ...(callOptions?.taskId ? { id: callOptions.taskId } : {}),
       tool: 'route_verify',
       input: { command_or_goal: commandOrGoal },
       workspace_dir: workspaceDir,
@@ -3165,6 +4849,7 @@ export function createRouter(deps = {}) {
       initial_model: commandLike ? 'Direct Shell' : formatModelSpec(cfg.explore.model, cfg.explore.variant),
       verify_command: commandLike ? commandOrGoal : null,
       log_dir: cfg.log_dir,
+      async: Boolean(callOptions?.asyncTask),
     });
 
     let direct = null;
@@ -3175,6 +4860,7 @@ export function createRouter(deps = {}) {
         cwd: workspaceDir,
         timeoutSec: verifyTimeoutSec,
         env: {},
+        signal,
       });
       exitCode = direct.timedOut ? 124 : direct.exitCode;
 
@@ -3189,7 +4875,7 @@ export function createRouter(deps = {}) {
             command_or_goal: commandOrGoal,
             mode: 'direct-shell',
             exit_code: 0,
-            server,
+            server: null,
             model_used: null,
           },
           request: commandOrGoal,
@@ -3211,6 +4897,12 @@ export function createRouter(deps = {}) {
           verify_exit_code: 0,
           escalated: false,
           summary,
+          session_id: null,
+          modified_files: [],
+          progress: null,
+          error: null,
+          tool: 'route_verify',
+          async: Boolean(callOptions?.asyncTask),
           log_path: logPath,
           duration_ms: durationMs,
         });
@@ -3239,6 +4931,7 @@ export function createRouter(deps = {}) {
 
     const dispatch = beginDispatch();
     try {
+    server = await detectServerNow(cfg);
     // L1: explore tier compresses logs / assesses the goal.
     const evidenceBlock = buildVerifyEvidence({ commandLike, commandOrGoal, exitCode, direct });
     const explorePrompt = buildExploreAnalysisPrompt({ workspaceDir, evidenceBlock });
@@ -3250,6 +4943,11 @@ export function createRouter(deps = {}) {
       server,
       cfg,
       taskId: task.id,
+      preferPaid,
+      deadlineAt,
+      signal,
+      idleTimeoutSec,
+      onProgress,
     });
 
     const combinedAttempts = [...exploreSeq.attempts];
@@ -3269,6 +4967,9 @@ export function createRouter(deps = {}) {
     if (exploreSeq.ok && l1Text && !needsDeepDiagnosis) {
       status = 'diagnosed';
       finalText = l1Text;
+    } else if (exploreSeq.cancelled || exploreSeq.deadlineExceeded) {
+      status = exploreSeq.cancelled ? 'cancelled' : 'failed';
+      finalText = exploreSeq.cancelled ? 'Cancelled' : 'Sync deadline exceeded';
     } else {
       // L2 escalation: explore failed, returned nothing, or requested deep diagnosis.
       escalated = true;
@@ -3291,6 +4992,11 @@ export function createRouter(deps = {}) {
         server,
         cfg,
         taskId: task.id,
+        preferPaid,
+        deadlineAt,
+        signal,
+        idleTimeoutSec,
+        onProgress,
       });
       combinedAttempts.push(...coderSeq.attempts);
       fallbackReasons.push(...coderSeq.fallbackReasons);
@@ -3355,6 +5061,16 @@ export function createRouter(deps = {}) {
       cfg.max_output_chars,
       logPath,
     );
+    const finalSessionId =
+      (exploreSeq.ok ? exploreSeq.parsed?.sessionID : exploreSeq.failure?.parsed?.sessionID) ||
+      exploreSeq.progress?.session_id ||
+      null;
+    const progress =
+      exploreSeq.timeoutCheck?.progress ??
+      exploreSeq.progress ??
+      combinedAttempts.find((a) => a && a.progress)?.progress ??
+      null;
+    const errorText = status === 'passed' || status === 'diagnosed' ? null : summary;
 
     stateStore.finishTask(task.id, {
       status,
@@ -3365,6 +5081,12 @@ export function createRouter(deps = {}) {
       verify_exit_code: exitCode,
       escalated,
       summary,
+      session_id: finalSessionId,
+      modified_files: [],
+      progress,
+      error: errorText,
+      tool: 'route_verify',
+      async: Boolean(callOptions?.asyncTask),
       log_path: logPath,
       duration_ms: durationMs,
     });
@@ -3400,7 +5122,7 @@ export function createRouter(deps = {}) {
   // -------------------------------------------------------------------------
   // Tool 4: route_review (L3 Critic — Heterogeneous Adversarial Reviewer)
   // -------------------------------------------------------------------------
-  async function routeReview(input = {}) {
+  async function routeReview(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
@@ -3449,6 +5171,27 @@ export function createRouter(deps = {}) {
       ? input.parent_task_id.trim()
       : null;
 
+    if (input.async === true) {
+      return startBackgroundTask({
+        tool: 'route_review',
+        input,
+        callOptions,
+        startInfo: (_taskId, startedAtIso) => ({
+          tool: 'route_review',
+          input: { mode, content },
+          workspace_dir: workspaceDir,
+          initial_tier: 'L3',
+          initial_model: formatModelSpec(cfg.critic.model, cfg.critic.variant),
+          target_paths: targetPaths,
+          parent_task_id: parentTaskId,
+          review_mode: mode,
+          log_dir: cfg.log_dir,
+          started_at: startedAtIso,
+        }),
+        run: (innerInput, innerCallOptions) => routeReview(innerInput, innerCallOptions),
+      });
+    }
+
     let diffText = '';
     if (mode === 'diff_review') {
       const safeRef = diffRef && /^[a-zA-Z0-9._/^~:-]+$/.test(diffRef) ? diffRef : '';
@@ -3472,8 +5215,15 @@ export function createRouter(deps = {}) {
 
     const tiers = tierList(cfg, 'critic');
     const primaryTier = tiers[0] || cfg.critic;
+    const signal = callOptions?.signal || input.signal || null;
+    const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
+    const preferPaid =
+      input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
+    const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
+    const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
 
     const task = stateStore.startTask({
+      ...(callOptions?.taskId ? { id: callOptions.taskId } : {}),
       tool: 'route_review',
       input: { mode, content },
       workspace_dir: workspaceDir,
@@ -3483,6 +5233,7 @@ export function createRouter(deps = {}) {
       parent_task_id: parentTaskId,
       review_mode: mode,
       log_dir: cfg.log_dir,
+      async: Boolean(callOptions?.asyncTask),
     });
 
     const server = await detectServerNow(cfg);
@@ -3521,6 +5272,11 @@ export function createRouter(deps = {}) {
         server,
         cfg,
         taskId: task.id,
+        preferPaid,
+        deadlineAt,
+        signal,
+        idleTimeoutSec,
+        onProgress,
       });
       scoutAttempts.push(...scoutSeq.attempts);
       const scoutText = scoutSeq.ok ? scoutSeq.parsed.text.trim() : '';
@@ -3559,14 +5315,27 @@ export function createRouter(deps = {}) {
       server,
       cfg,
       taskId: task.id,
+      preferPaid,
+      deadlineAt,
+      signal,
+      idleTimeoutSec,
+      onProgress,
     });
 
     const combinedAttempts = [...scoutAttempts, ...seq.attempts];
     const durationMs = Math.max(0, nowFn() - startedAt);
-    const status = seq.ok ? 'ok' : 'failed';
+    const cancelled = Boolean(seq.cancelled);
+    const deadlineExceeded = Boolean(seq.deadlineExceeded);
+    const status = seq.ok ? 'ok' : cancelled ? 'cancelled' : 'failed';
     const modelUsed = seq.ok ? seq.spec : (seq.failure?.spec ?? null);
     const fallbackLevel = seq.ok ? seq.level : (seq.failure?.level ?? 0);
-    const rawText = seq.ok ? seq.parsed.text.trim() : buildFailureSummary(seq.failure, seq.fallbackReasons);
+    const rawText = seq.ok
+      ? seq.parsed.text.trim()
+      : cancelled
+        ? 'Cancelled'
+        : deadlineExceeded
+          ? 'Sync deadline exceeded'
+          : buildFailureSummary(seq.failure, seq.fallbackReasons);
     const parsedReview = seq.ok
       ? parseReviewJson(rawText)
       : {
@@ -3615,7 +5384,20 @@ export function createRouter(deps = {}) {
     });
 
     const summary = truncateOutput(parsedReview.summary, cfg.max_output_chars, logPath);
-    const timedOut = Boolean(!seq.ok && seq.failure?.result?.timedOut);
+    const timedOut = Boolean(!seq.ok && (seq.failure?.result?.timedOut || deadlineExceeded));
+    const finalSessionId =
+      (seq.ok ? seq.parsed?.sessionID : seq.failure?.parsed?.sessionID) ||
+      seq.progress?.session_id ||
+      null;
+    const progress = seq.timeoutCheck?.progress ?? seq.progress ?? null;
+    const errorText =
+      status === 'ok'
+        ? null
+        : cancelled
+          ? 'Cancelled'
+          : deadlineExceeded
+            ? 'Sync deadline exceeded'
+            : summary;
 
     stateStore.finishTask(task.id, {
       status,
@@ -3624,6 +5406,12 @@ export function createRouter(deps = {}) {
       fallback_level: fallbackLevel,
       fallback_reasons: seq.fallbackReasons,
       summary,
+      session_id: finalSessionId,
+      modified_files: [],
+      progress,
+      error: errorText,
+      tool: 'route_review',
+      async: Boolean(callOptions?.asyncTask),
       log_path: logPath,
       duration_ms: durationMs,
       timed_out: timedOut,
@@ -3657,10 +5445,22 @@ export function createRouter(deps = {}) {
       parsed_json: parsedReview.parsed,
       log_path: logPath,
       raw_log_path: logPath,
+      session_id: finalSessionId,
+      progress,
       duration_ms: durationMs,
       concurrency_mode: dispatch.mode,
       active_concurrency: dispatch.active,
     };
+    if (cancelled) {
+      output.cancelled = true;
+      output.aborted = true;
+      output.error = errorText;
+    }
+    if (deadlineExceeded) {
+      output.deadline_exceeded = true;
+      output.deadlineExceeded = true;
+      output.error = errorText;
+    }
     if (scoutMeta) {
       output.scout = { ...scoutMeta, concurrency_mode: dispatch.mode, active_concurrency: dispatch.active };
     }
@@ -3673,14 +5473,14 @@ export function createRouter(deps = {}) {
   // -------------------------------------------------------------------------
   // Tool 5: route_swarm (Parallel Sharded Fan-out / Fan-in)
   // -------------------------------------------------------------------------
-  async function routeSwarm(input = {}) {
+  async function routeSwarm(input = {}, callOptions = {}) {
     const startedAt = nowFn();
     const cfg = getConfig();
     const workspaceDir = resolveWorkspace(input.workspace_dir);
     const mode = typeof input.mode === 'string' ? input.mode.trim() : '';
     const sharedSop = String(input.shared_sop ?? '').trim();
     const rawTasks = Array.isArray(input.tasks) ? input.tasks : [];
-    const batchId = generateTaskId('swarm');
+    const batchId = callOptions?.taskId || generateTaskId('swarm');
 
     const profileName =
       typeof input.profile === 'string' && input.profile.trim()
@@ -3791,6 +5591,41 @@ export function createRouter(deps = {}) {
     const tiers = tierList(cfg, 'swarm', profileName, null, Math.max(1, effectiveConcurrency));
     const primaryTier = tiers[0] || DEFAULT_SWARM.profiles.coder;
 
+    if (input.async === true) {
+      return startBackgroundTask({
+        tool: 'route_swarm',
+        input,
+        callOptions,
+        startInfo: (_taskId, startedAtIso) => ({
+          tool: 'route_swarm',
+          input: { mode, shared_sop: sharedSop, tasks: normalizedTasks },
+          workspace_dir: workspaceDir,
+          initial_tier: 'Swarm',
+          initial_model: formatModelSpec(primaryTier.model, primaryTier.variant),
+          batch_id: _taskId,
+          swarm_mode: mode,
+          swarm_profile: profileName,
+          total_shards: normalizedTasks.length,
+          log_dir: cfg.log_dir,
+          started_at: startedAtIso,
+        }),
+        run: (innerInput, innerCallOptions) => routeSwarm(innerInput, innerCallOptions),
+      });
+    }
+
+    const signal = callOptions?.signal || input.signal || null;
+    const deadlineAt = computeDeadlineAt(input, callOptions, cfg);
+    const preferPaid =
+      input.prefer_paid === true ? true : input.prefer_paid === false ? false : Boolean(cfg.prefer_paid);
+    const idleTimeoutSec = resolveIdleTimeoutSec(input, callOptions, cfg);
+    const onProgress = typeof callOptions?.onProgress === 'function' ? callOptions.onProgress : null;
+    const rawQueueTimeout =
+      input.queue_timeout_sec !== undefined && input.queue_timeout_sec !== null && input.queue_timeout_sec !== ''
+        ? Number(input.queue_timeout_sec)
+        : cfg.concurrency?.write_queue_timeout_sec ?? DEFAULT_CONCURRENCY.write_queue_timeout_sec;
+    const queueTimeoutMs =
+      (Number.isFinite(rawQueueTimeout) && rawQueueTimeout >= 0 ? rawQueueTimeout : 15) * 1000;
+
     const batchTask = stateStore.startTask({
       id: batchId,
       tool: 'route_swarm',
@@ -3803,6 +5638,7 @@ export function createRouter(deps = {}) {
       swarm_profile: profileName,
       total_shards: normalizedTasks.length,
       log_dir: cfg.log_dir,
+      async: Boolean(callOptions?.asyncTask),
     });
 
     const server = await detectServerNow(cfg);
@@ -3849,6 +5685,7 @@ export function createRouter(deps = {}) {
         swarm_mode: mode,
         swarm_profile: profileName,
         log_dir: cfg.log_dir,
+        async: Boolean(callOptions?.asyncTask),
       });
 
       const safeShardId = shard.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || `shard_${idx}`;
@@ -3893,15 +5730,26 @@ export function createRouter(deps = {}) {
           taskId: shardTask.id,
           progressCheckOnTimeout: enableCoderProgressCheck,
           progressCheckTimeoutSec,
+          preferPaid,
+          deadlineAt,
+          signal,
+          idleTimeoutSec,
+          onProgress,
         });
 
-        let status = seq.ok ? 'ok' : (seq.stoppedOnTimeout ? 'timed_out' : 'failed');
+        let status = seq.ok
+          ? 'ok'
+          : seq.cancelled
+            ? 'cancelled'
+            : seq.stoppedOnTimeout
+              ? 'timed_out'
+              : 'failed';
         let modifiedFiles = [];
         let gitDiffStat = '';
         let verifyExitCode = null;
         let verifyErrors = '';
 
-        if (mode === 'write') {
+        if (mode === 'write' && !seq.cancelled && !seq.deadlineExceeded) {
           const gs = await execCommandImpl('git status --short', {
             cwd: execDir,
             timeoutSec: 15,
@@ -3959,6 +5807,10 @@ export function createRouter(deps = {}) {
           rawSummary = check.ok && check.report
             ? `Shard timed out after ${seq.timeoutSec}s${sid ? ` (session_id: ${sid})` : ''}. Progress: ${check.report}`
             : `Shard timed out after ${seq.timeoutSec}s and progress check failed: ${check.error || 'unavailable'}.`;
+        } else if (seq.cancelled) {
+          rawSummary = 'Cancelled';
+        } else if (seq.deadlineExceeded) {
+          rawSummary = 'Sync deadline exceeded';
         } else {
           rawSummary = buildFailureSummary(seq.failure, seq.fallbackReasons);
         }
@@ -4001,6 +5853,21 @@ export function createRouter(deps = {}) {
         });
 
         const summary = truncateOutput(rawSummary, perShardSummaryMax, logPath);
+        const shardSessionId =
+          (seq.ok ? seq.parsed?.sessionID : seq.failure?.parsed?.sessionID) ||
+          seq.progress?.session_id ||
+          seq.timeoutCheck?.session_id ||
+          null;
+        const shardProgress = seq.timeoutCheck?.progress ?? seq.progress ?? null;
+        const shardTimedOut = Boolean(!seq.ok && (seq.failure?.result?.timedOut || seq.deadlineExceeded));
+        const shardError =
+          status === 'ok'
+            ? null
+            : seq.cancelled
+              ? 'Cancelled'
+              : seq.deadlineExceeded
+                ? 'Sync deadline exceeded'
+                : summary;
         stateStore.finishTask(shardTask.id, {
           status,
           model_used: modelUsed,
@@ -4011,9 +5878,14 @@ export function createRouter(deps = {}) {
           verify_exit_code: verifyExitCode,
           verify_errors: verifyErrors,
           summary,
+          session_id: shardSessionId,
+          progress: shardProgress,
+          error: shardError,
+          tool: 'route_swarm_shard',
+          async: Boolean(callOptions?.asyncTask),
           log_path: logPath,
           duration_ms: shardDurationMs,
-          timed_out: Boolean(!seq.ok && seq.failure?.result?.timedOut),
+          timed_out: shardTimedOut,
         });
 
         if (status !== 'ok' && failFast) {
@@ -4035,41 +5907,80 @@ export function createRouter(deps = {}) {
           summary,
           log_path: logPath,
           duration_ms: shardDurationMs,
+          session_id: shardSessionId,
+          progress: shardProgress,
         };
         if (seq.stoppedOnTimeout) {
           shardOutput.timed_out = true;
-          shardOutput.session_id = seq.timeoutCheck?.session_id ?? null;
+          shardOutput.session_id = seq.timeoutCheck?.session_id ?? shardSessionId;
           shardOutput.progress_check = seq.timeoutCheck;
+        }
+        if (seq.cancelled) {
+          shardOutput.cancelled = true;
+          shardOutput.aborted = true;
+          shardOutput.error = shardError;
+        }
+        if (seq.deadlineExceeded) {
+          shardOutput.deadline_exceeded = true;
+          shardOutput.error = shardError;
         }
         shardOutputs[idx] = shardOutput;
       };
 
       try {
         if (mode === 'write' && !isolateWorktree) {
-          await writeSemaphore.run(executeBody);
+          await writeSemaphore.run(executeBody, {
+            timeoutMs: queueTimeoutMs,
+            signal,
+            taskId: shardTask.id,
+            label: `route_swarm:${shard.id}`,
+          });
         } else {
           await executeBody();
         }
       } catch (err) {
         const shardDurationMs = Math.max(0, nowFn() - shardStartedAt);
         const errMsg = err?.message || String(err);
-        stateStore.finishTask(shardTask.id, {
-          status: 'failed',
-          summary: errMsg,
-          duration_ms: shardDurationMs,
-        });
-        if (failFast) aborted = true;
-        shardOutputs[idx] = {
+        const isBusy = err?.code === 'SEMAPHORE_BUSY';
+        const isAbort = err?.code === 'ABORT_ERR';
+        const lockStatus = isBusy ? 'busy' : isAbort ? 'cancelled' : 'failed';
+        const lockOutput = {
           id: shard.id,
-          status: 'failed',
+          status: lockStatus,
           model_used: null,
           fallback_level: 0,
           modified_files: [],
           verify_exit_code: null,
           summary: errMsg,
+          error: errMsg,
           log_path: null,
           duration_ms: shardDurationMs,
         };
+        if (isBusy) {
+          lockOutput.task_id = shardTask.id;
+          lockOutput.busy_holders = (Array.isArray(err.holders) ? err.holders : [])
+            .map((h) => h.taskId)
+            .filter(Boolean);
+          lockOutput.active_writes = err.active;
+          lockOutput.max_parallel_writes = err.limit;
+          lockOutput.queued_ms = err.waitedMs;
+        } else if (isAbort) {
+          lockOutput.aborted = true;
+          lockOutput.task_id = shardTask.id;
+        }
+        stateStore.finishTask(shardTask.id, {
+          status: lockStatus,
+          summary: errMsg,
+          error: errMsg,
+          session_id: null,
+          modified_files: [],
+          progress: null,
+          tool: 'route_swarm_shard',
+          async: Boolean(callOptions?.asyncTask),
+          duration_ms: shardDurationMs,
+        });
+        if (failFast) aborted = true;
+        shardOutputs[idx] = lockOutput;
       } finally {
         if (worktreeDir) {
           try {
@@ -4208,12 +6119,28 @@ export function createRouter(deps = {}) {
       extra: JSON.stringify(shardOutputs, null, 2),
     });
 
+    const batchSummary = `Swarm ${mode} (${profileName}): ${succeeded}/${normalizedTasks.length} succeeded, ${failed} failed in ${formatDuration(durationMs)}.`;
+    const batchModifiedFiles = [
+      ...new Set(shardOutputs.flatMap((r) => (r && Array.isArray(r.modified_files) ? r.modified_files : []))),
+    ];
+    const batchSessionId = shardOutputs.map((r) => r?.session_id).find(Boolean) || null;
+    const batchProgress = {
+      succeeded,
+      failed,
+      total: normalizedTasks.length,
+    };
     stateStore.finishTask(batchTask.id, {
       status: batchStatus === 'ok' ? 'ok' : batchStatus === 'partial' ? 'verify_failed' : 'failed',
       model_used: formatModelSpec(primaryTier.model, primaryTier.variant),
       succeeded_shards: succeeded,
       failed_shards: failed,
-      summary: `Swarm ${mode} (${profileName}): ${succeeded}/${normalizedTasks.length} succeeded, ${failed} failed in ${formatDuration(durationMs)}.`,
+      summary: batchSummary,
+      session_id: batchSessionId,
+      modified_files: batchModifiedFiles,
+      progress: batchProgress,
+      error: batchStatus === 'ok' ? null : batchSummary,
+      tool: 'route_swarm',
+      async: Boolean(callOptions?.asyncTask),
       log_path: batchLogPath,
       duration_ms: durationMs,
     });
@@ -4237,8 +6164,268 @@ export function createRouter(deps = {}) {
       failed,
       duration_ms: durationMs,
       log_path: batchLogPath,
+      session_id: batchSessionId,
+      progress: batchProgress,
+      modified_files: batchModifiedFiles,
       results: shardOutputs,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Async task handles: wait / cancel / task / recent tasks / shutdown
+  // -------------------------------------------------------------------------
+
+  function waitForBackgroundSettlement(handle, waitMs, signal = null) {
+    if (!handle || !handle.promise) return Promise.resolve('done');
+    if (waitMs <= 0) return Promise.resolve('timeout');
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let abortHandler = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (abortHandler && signal) {
+          try {
+            signal.removeEventListener('abort', abortHandler);
+          } catch {
+            /* ignore */
+          }
+          abortHandler = null;
+        }
+      };
+      const finish = (reason) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(reason);
+      };
+      timer = setTimeout(() => finish('timeout'), waitMs);
+      if (signal) {
+        if (signal.aborted) {
+          finish('aborted');
+          return;
+        }
+        abortHandler = () => finish('aborted');
+        try {
+          signal.addEventListener('abort', abortHandler, { once: true });
+        } catch {
+          /* ignore */
+        }
+      }
+      handle.promise.then(
+        () => finish('done'),
+        () => finish('done'),
+      );
+    });
+  }
+
+  function buildLiveProgress(handle) {
+    return {
+      status: 'running',
+      async: true,
+      task_id: handle.taskId,
+      tool: handle.tool,
+      session_id: handle.result?.session_id ?? handle.progress?.session_id ?? null,
+      started_at: handle.started_at,
+      progress: handle.progress ?? null,
+      elapsed_ms: Math.max(0, nowFn() - handle.startedAt),
+    };
+  }
+
+  function mergeTaskRecord(taskId, persisted, live) {
+    if (!live) return persisted ? { ...persisted, task_id: persisted.id || taskId } : null;
+    const base = persisted && typeof persisted === 'object' ? { ...persisted } : {};
+    const result = live.result;
+    const liveStatus = live.status === 'running' ? 'running' : result?.status || base.status || live.status;
+    return {
+      ...base,
+      id: taskId,
+      task_id: taskId,
+      tool: live.tool || base.tool || null,
+      status: liveStatus,
+      async: true,
+      started_at: live.started_at || base.started_at || null,
+      updated_at: live.updated_at || base.updated_at || live.finished_at || live.started_at || null,
+      finished_at: live.finished_at || base.finished_at || null,
+      session_id:
+        result?.session_id ??
+        base.session_id ??
+        live.progress?.session_id ??
+        null,
+      progress: live.progress ?? base.progress ?? null,
+      summary: result?.summary ?? base.summary ?? null,
+      modified_files: Array.isArray(result?.modified_files)
+        ? result.modified_files
+        : Array.isArray(base.modified_files)
+          ? base.modified_files
+          : [],
+      error: live.error ?? result?.error ?? base.error ?? null,
+      result: result ?? base.result,
+    };
+  }
+
+  async function routeWait(input = {}, callOptions = {}) {
+    const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
+    if (!taskId) {
+      return { status: 'not_found', task_id: null, error: 'task_id is required' };
+    }
+    const rawWait = Number(input?.wait_sec);
+    const waitSec = Number.isFinite(rawWait) ? Math.min(120, Math.max(0, rawWait)) : 30;
+    const waitMs = Math.round(waitSec * 1000);
+    const live = backgroundTasks.get(taskId);
+    if (live) {
+      if (live.status !== 'running') {
+        if (live.result) return live.result;
+        const persisted = stateStore.getTask(taskId, { reload: true });
+        if (persisted) return { ...persisted, task_id: persisted.id || taskId };
+        return { status: live.status || 'done', task_id: taskId, tool: live.tool };
+      }
+      await waitForBackgroundSettlement(live, waitMs, callOptions?.signal || null);
+      if (live.status !== 'running' && live.result) return live.result;
+      return buildLiveProgress(live);
+    }
+    const persisted = stateStore.getTask(taskId, { reload: true });
+    if (persisted) return { ...persisted, task_id: persisted.id || taskId };
+    return { status: 'not_found', task_id: taskId, error: 'Task not found' };
+  }
+
+  async function routeCancel(input = {}) {
+    const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
+    if (!taskId) return { status: 'not_found', task_id: null, error: 'task_id is required' };
+    const live = backgroundTasks.get(taskId);
+    if (!live) {
+      const persisted = stateStore.getTask(taskId, { reload: true });
+      if (!persisted) return { status: 'not_found', task_id: taskId };
+      if (persisted.status === 'running') {
+        return { status: 'not_found', task_id: taskId, error: 'Task is not active in this router process' };
+      }
+      return {
+        status: 'already_finished',
+        task_id: taskId,
+        session_id: persisted.session_id ?? null,
+        progress: persisted.progress ?? null,
+        modified_files: Array.isArray(persisted.modified_files) ? persisted.modified_files : [],
+      };
+    }
+    if (live.status !== 'running') {
+      const result = live.result;
+      const persisted = stateStore.getTask(taskId, { reload: false });
+      return {
+        status: 'already_finished',
+        task_id: taskId,
+        session_id: result?.session_id ?? persisted?.session_id ?? live.progress?.session_id ?? null,
+        progress: live.progress ?? result?.progress_check?.progress ?? persisted?.progress ?? null,
+        modified_files: Array.isArray(result?.modified_files)
+          ? result.modified_files
+          : Array.isArray(persisted?.modified_files)
+            ? persisted.modified_files
+            : [],
+      };
+    }
+    try {
+      live.controller.abort();
+    } catch {
+      /* ignore */
+    }
+    const settleState = await waitForBackgroundSettlement(live, 1500, null);
+    const result = live.result;
+    const persisted = stateStore.getTask(taskId, { reload: false });
+    const stillRunning = settleState !== 'done' || live.status === 'running';
+    if (stillRunning) {
+      return {
+        status: 'cancelling',
+        settled: false,
+        task_id: taskId,
+        session_id:
+          live.progress?.session_id ?? persisted?.session_id ?? result?.session_id ?? null,
+        progress: live.progress ?? persisted?.progress ?? null,
+        modified_files: [],
+      };
+    }
+    return {
+      status: 'cancelled',
+      settled: true,
+      task_id: taskId,
+      session_id:
+        result?.session_id ??
+        persisted?.session_id ??
+        live.progress?.session_id ??
+        null,
+      progress: live.progress ?? result?.progress_check?.progress ?? result?.progress ?? persisted?.progress ?? null,
+      modified_files: Array.isArray(result?.modified_files)
+        ? result.modified_files
+        : Array.isArray(persisted?.modified_files)
+          ? persisted.modified_files
+          : [],
+    };
+  }
+
+  function routerTask(input = {}) {
+    const taskId = typeof input?.task_id === 'string' && input.task_id.trim() ? input.task_id.trim() : null;
+    if (!taskId) return null;
+    const persisted = stateStore.getTask(taskId, { reload: true });
+    const live = backgroundTasks.get(taskId) || null;
+    const merged = mergeTaskRecord(taskId, persisted, live);
+    return merged || null;
+  }
+
+  function routerRecentTasks(input = {}) {
+    const opts = input && typeof input === 'object' ? input : {};
+    const limitRaw = Number(opts.limit);
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 10;
+    const statusFilter = opts.status || null;
+    const toolFilter = opts.tool || null;
+    const persistedList = stateStore.listRecentTasks({
+      limit,
+      status: statusFilter,
+      tool: toolFilter,
+      reload: true,
+    });
+    const records = new Map();
+    for (const task of persistedList) {
+      if (task && task.id) records.set(task.id, { ...task, task_id: task.id });
+    }
+    for (const [id, live] of backgroundTasks.entries()) {
+      const persisted = records.get(id) || stateStore.getTask(id, { reload: false });
+      const merged = mergeTaskRecord(id, persisted, live);
+      if (!merged) continue;
+      if (statusFilter && merged.status !== statusFilter) continue;
+      if (toolFilter && merged.tool !== toolFilter) continue;
+      records.set(id, merged);
+    }
+    const list = [...records.values()];
+    list.sort((a, b) => {
+      const aTime = Date.parse(a.updated_at || a.started_at || '') || 0;
+      const bTime = Date.parse(b.updated_at || b.started_at || '') || 0;
+      if (bTime !== aTime) return bTime - aTime;
+      return String(b.updated_at || b.started_at || '').localeCompare(String(a.updated_at || a.started_at || ''));
+    });
+    return list.slice(0, limit);
+  }
+
+  async function shutdown() {
+    const active = [...backgroundTasks.values()].filter((h) => h && h.status === 'running');
+    for (const handle of active) {
+      try {
+        handle.controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (active.length > 0) {
+      await Promise.race([
+        Promise.allSettled(active.map((h) => h.promise)),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          if (t.unref) t.unref();
+        }),
+      ]);
+    }
+    return { aborted: active.length };
   }
 
   // -------------------------------------------------------------------------
@@ -4387,6 +6574,11 @@ export function createRouter(deps = {}) {
     routeVerify,
     routeReview,
     routeSwarm,
+    routeWait,
+    routeCancel,
+    routerTask,
+    routerRecentTasks,
+    shutdown,
     routerStatus,
   };
 }

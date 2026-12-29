@@ -727,6 +727,8 @@ export function createStateStore(options = {}) {
 
   /** @type {Map<string, object>} */
   const tasksMap = new Map();
+  /** @type {Map<string, string>} */
+  const clearedTaskMarkers = new Map();
 
   function getStateFilePath(overrideLogDir) {
     const dir = overrideLogDir ? path.resolve(expandHome(overrideLogDir)) : logDir;
@@ -775,6 +777,35 @@ export function createStateStore(options = {}) {
     if (!filePath) return;
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      // Merge tasks persisted by other processes before overwriting so concurrent
+      // router processes do not drop each other's task history.
+      try {
+        if (fs.existsSync(filePath)) {
+          const raw = fs.readFileSync(filePath, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.tasks)) {
+            for (const diskTask of parsed.tasks) {
+              if (!diskTask || typeof diskTask.id !== 'string') continue;
+              const clearedAt = clearedTaskMarkers.get(diskTask.id);
+              if (clearedAt !== undefined && String(diskTask.updated_at || '') <= clearedAt) {
+                continue;
+              }
+              const existing = tasksMap.get(diskTask.id);
+              if (
+                !existing ||
+                (diskTask.updated_at &&
+                  (!existing.updated_at || diskTask.updated_at > existing.updated_at))
+              ) {
+                tasksMap.set(diskTask.id, diskTask);
+                clearedTaskMarkers.delete(diskTask.id);
+              }
+            }
+            trimTasks();
+          }
+        }
+      } catch {
+        // ignore corrupted/concurrently replaced state file
+      }
       const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       const payload = {
         updated_at: new Date().toISOString(),
@@ -803,6 +834,17 @@ export function createStateStore(options = {}) {
         loadFromDisk(resolved);
       }
     }
+  }
+
+  function normalizeSummary(value) {
+    if (value === null || value === undefined) return null;
+    const trimmed = String(value).trim();
+    return trimmed.length > 4000 ? trimmed.slice(0, 4000) : trimmed;
+  }
+
+  function normalizeProgress(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    return { ...value };
   }
 
   function startTask(info = {}) {
@@ -849,7 +891,11 @@ export function createStateStore(options = {}) {
       verify_errors: '',
       escalated: false,
       source: null,
-      summary: '',
+      session_id: typeof info.session_id === 'string' ? info.session_id : null,
+      summary: normalizeSummary(info.summary),
+      progress: normalizeProgress(info.progress),
+      error: typeof info.error === 'string' ? info.error : null,
+      async: Boolean(info.async),
       log_path: null,
       batch_id: info.batch_id || null,
       shard_id: info.shard_id || null,
@@ -868,6 +914,7 @@ export function createStateStore(options = {}) {
     };
 
     tasksMap.set(id, task);
+    clearedTaskMarkers.delete(id);
     trimTasks();
     saveToDisk();
     emitChange('task_started', task);
@@ -966,7 +1013,24 @@ export function createStateStore(options = {}) {
     task.verify_errors = typeof finalInfo.verify_errors === 'string' ? finalInfo.verify_errors : task.verify_errors;
     task.escalated = Boolean(finalInfo.escalated);
     task.source = finalInfo.source ?? task.source;
-    task.summary = typeof finalInfo.summary === 'string' ? finalInfo.summary : task.summary;
+    if (finalInfo.summary !== undefined) {
+      task.summary = normalizeSummary(finalInfo.summary);
+    }
+    if (finalInfo.session_id !== undefined) {
+      task.session_id = typeof finalInfo.session_id === 'string' ? finalInfo.session_id : null;
+    }
+    if (finalInfo.progress !== undefined) {
+      task.progress = normalizeProgress(finalInfo.progress);
+    }
+    if (finalInfo.error !== undefined) {
+      task.error = typeof finalInfo.error === 'string' ? finalInfo.error : null;
+    }
+    if (finalInfo.async !== undefined) {
+      task.async = Boolean(finalInfo.async);
+    }
+    if (typeof finalInfo.tool === 'string' && finalInfo.tool) {
+      task.tool = finalInfo.tool;
+    }
     task.log_path = finalInfo.log_path ?? task.log_path;
     task.timed_out = Boolean(finalInfo.timed_out);
     if (finalInfo.verdict !== undefined) task.verdict = finalInfo.verdict;
@@ -992,9 +1056,58 @@ export function createStateStore(options = {}) {
     return task;
   }
 
+  function updateTask(taskId, patch = {}) {
+    const task = tasksMap.get(taskId);
+    if (!task || !patch || typeof patch !== 'object') return null;
+    const nowIso = new Date().toISOString();
+
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) continue;
+      if (key === 'summary') {
+        task.summary = normalizeSummary(value);
+      } else if (key === 'progress') {
+        task.progress = normalizeProgress(value);
+      } else if (key === 'modified_files') {
+        task.modified_files = Array.isArray(value) ? [...value] : [];
+      } else if (key === 'session_id') {
+        task.session_id = typeof value === 'string' ? value : null;
+      } else if (key === 'error') {
+        task.error = typeof value === 'string' ? value : null;
+      } else if (key === 'async') {
+        task.async = Boolean(value);
+      } else if (key === 'tool') {
+        if (typeof value === 'string' && value) task.tool = value;
+      } else if (key === 'id' || key === 'updated_at') {
+        continue;
+      } else {
+        task[key] = value;
+      }
+    }
+
+    task.updated_at = nowIso;
+    saveToDisk();
+    emitChange('task_updated', task);
+    return task;
+  }
+
+  function updateTaskProgress(taskId, progressPatch = {}) {
+    const task = tasksMap.get(taskId);
+    if (!task) return null;
+    const base = task.progress && typeof task.progress === 'object' ? task.progress : {};
+    return updateTask(taskId, {
+      progress: {
+        ...base,
+        ...(progressPatch && typeof progressPatch === 'object' ? progressPatch : {}),
+        last_event_at:
+          (progressPatch && progressPatch.last_event_at) || new Date().toISOString(),
+      },
+    });
+  }
+
   function clearCompleted() {
     for (const [id, task] of tasksMap.entries()) {
       if (task.status !== 'running') {
+        clearedTaskMarkers.set(id, String(task.updated_at || ''));
         tasksMap.delete(id);
       }
     }
@@ -1011,9 +1124,29 @@ export function createStateStore(options = {}) {
     });
   }
 
-  function getTask(taskId) {
-    loadFromDisk();
+  function getTask(taskId, { reload = false } = {}) {
+    if (reload || !tasksMap.has(taskId)) {
+      loadFromDisk();
+    }
     return tasksMap.get(taskId) || null;
+  }
+
+  function listRecentTasks({ limit = 10, status = null, tool = null, reload = false } = {}) {
+    if (reload) loadFromDisk();
+    const clamped = Math.min(100, Math.max(1, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 10));
+    const list = [];
+    for (const task of tasksMap.values()) {
+      if (status && task.status !== status) continue;
+      if (tool && task.tool !== tool) continue;
+      list.push(task);
+    }
+    list.sort((a, b) => {
+      const aTime = Date.parse(a.updated_at || a.started_at || '') || 0;
+      const bTime = Date.parse(b.updated_at || b.started_at || '') || 0;
+      if (bTime !== aTime) return bTime - aTime;
+      return String(b.updated_at || b.started_at || '').localeCompare(String(a.updated_at || a.started_at || ''));
+    });
+    return list.slice(0, clamped);
   }
 
   function getSnapshot(config = {}, extra = {}) {
@@ -1042,9 +1175,12 @@ export function createStateStore(options = {}) {
     markAttemptStart,
     markAttemptEnd,
     finishTask,
+    updateTask,
+    updateTaskProgress,
     clearCompleted,
     getTasks,
     getTask,
+    listRecentTasks,
     getSnapshot,
   };
 }

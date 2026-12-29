@@ -50,6 +50,7 @@ opencode-router explore --question "<question>" --workspace "$PWD"
 ```
 
 - Direct workspace searches (`grep_search`, `find_by_name`) and full-file reads in L0 are **blocked by `.agents/hooks.json`**. Use the returned file paths, line ranges, and summary instead; only inspect targeted line ranges (<= 120 lines) or `log_path` when needed.
+- `explore` uses `#medium` reasoning. For large files (>100KB logs, JSONL, JSON dumps, DBs, minified bundles), never read sequentially in chunks; use read-only shell/script extraction (`rg`, `head/tail`, `wc`, `jq`, `python3 -c`, `node -e`, etc.).
 
 ## Rule 2: Mandatory L2 Implementation (`opencode-router implement`)
 
@@ -64,6 +65,7 @@ opencode-router implement --spec "<spec>" --allowed-file <path> --verify "<comma
 
   3. If the 2-round circuit breaker trips (the same error fails 2 consecutive fix rounds), L2 stops. L0 must take over root-cause diagnosis, revise the Spec, and re-dispatch; never blindly retry.
   4. If L2 hits its timeout (default 10min), the router automatically asks L2 for a 2min read-only progress report and returns `status: "timed_out"`, `session_id`, `progress_check`, and `modified_files`. L0 evaluates whether to resume via `opencode-router implement --session-id <id> --timeout-sec <sec>` or stop/take over.
+  5. **Balanced routing (L0 policy)**: routine exploration tries the free tier first (free-limit errors set a global cooldown; `FreeLimitGoActiveError` extends it to 2h). L0 dynamically passes `--prefer-paid` (`prefer_paid: true`) for complex, multi-file, or latency-sensitive tasks. Small single-file edits / light patches use `--profile coder_fast` (`profile: "coder_fast"`) for lower latency; complex changes use `coder`.
 
 ## Rule 3: Parallel Sharded Swarm (`opencode-router swarm`)
 
@@ -94,8 +96,15 @@ opencode-router review --mode diff_review --content "<goal>" --workspace "$PWD"
 ## Rule 6: L0 Boundaries, Pre-Dispatch Brief, Verification, and Secret Safety
 
 - Keep only pure conceptual Q&A, architecture trade-offs, Spec authoring, and final review in L0.
-- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#high，多并发直走 opencode-go/hy4-flash#high）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
+- **Pre-dispatch brief (mandatory — EVERY dispatch, even in long conversations)**: Before dispatching any subagent (`opencode-router explore` / `implement` / `swarm` / `review` / delegated `verify`), briefly tell the user in one line how many subagents are being dispatched and which model(s) they use (e.g., `派出 1 个 L1 探索子代理（单并发优先 opencode/hy4-flash-free#medium，多并发直走 opencode-go/hy4-flash#medium）`, `并行派出 4 个 Swarm 分片子代理（coder: opencode-go/deepseek-v4.1-flash#high）`, or `派出 1 个 L3 Critic 对抗评审子代理（opencode-go/kimi-k3.1-pro#high）`).
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.
+
+## Rule 7: Async Task Handles, Recovery, and Reliability Defaults
+
+- Long tasks (multi-file `implement`, `swarm`, broad exploration/review) should pass `--async` (`async: true`) to return `status: "running"` + `task_id` immediately and avoid ~3-minute MCP client timeouts.
+- Poll/wait with `opencode-router wait --task-id <id> --wait-sec <sec>` (default 30s, max 120s; timeout does not cancel the task) and cancel with `opencode-router cancel --task-id <id>` (reclaims the MCP abort signal and child process group).
+- After disconnects or across processes, recover results with `opencode-router task --task-id <id>` or `opencode-router recent-tasks --limit <n> [--status <s>] [--tool <t>]`.
+- Reliability defaults: 150s sync deadline, 60s idle hang timeout, 15s write-lock queue fast-fail (`status: "busy"` with `busy_holders`), 0-token NDJSON real-time progress, and a persistent warm `opencode serve` server.
 <!-- opencode-router:end -->
