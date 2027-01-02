@@ -75,9 +75,16 @@ L0 基于摸底摘要产出可验收的 Spec，必须包含：
 - 只审查最终 `git diff --stat`、关键 diff hunk、评审结论与验证输出，不整文件重读。
 - 确认 `verify_exit_code === 0`；若失败，核对 `verify_errors` 与熔断结论。
 
+## 6. 主控主导动态工作流与作用域黑板（`route_workflow` / `router_blackboard`）
+
+- **调度升级**：单步任务继续直接用 `route_explore` / `route_implement` / `route_verify` / `route_review` / `route_swarm`；多阶段串联任务（并行探索、条件分支 `when`、分批实现、验证+评审闭环与受控返工）优先用 `route_workflow` 一次编排执行，中间过程在内部过滤流转，仅在完成、熔断或需主控拍板（`paused_for_orchestrator`）时返回精简结果。
+- **克制防死循环与原位续跑**：验证修复最多 2 轮、评审 `BLOCK` 自动返工默认最多 1 轮、工作流总返工上限 3 轮；并行分支遇致命阻塞时保留无依赖在跑分支成果并跳过受影响下游，主控通过 `route_workflow(resume=true, workflow_id=..., decisions=[...])` 写入权威裁决并原位续跑。
+- **作用域黑板（严格非调度边界）**：`route_workflow` 与独立 `route_swarm` 均默认创建独立隔离黑板，仅用于四类结构化信息互通（`finding` 发现 / `contract` 契约变更 / `review` 评审 / `blocker` 阻塞告警）。主控可通过 `router_blackboard`（`read` / `write` / `resolve` / `list`）预置全局契约或写入裁决；子代理严禁借黑板调度或拉起新任务；任务终态自动归档为只读。
+
 ## 辅助工具与本地可视化看板
 
-- `router_dashboard`：查看/启停本地插件可视化看板（默认 `http://127.0.0.1:4098`），实时展示**动态会话关联拓扑**（活跃与最近会话的派发、Swarm 扇出、Review 串联、Fallback 接管与同工作区接力关系）及任务详情/日志查看器。
+- `router_dashboard`：查看/启停本地插件可视化看板（默认 `http://127.0.0.1:4098`），以**纯只读、极简克制**界面实时展示**动态会话拓扑**、**工作流阶段推进图**（顺序/并行泳道、状态、返工与耗时）以及选中工作流/Swarm 的**黑板信息流面板**（按 4 类筛选，置顶高亮阻塞告警与契约变更，历史任务支持只读回溯）。
 - `route_verify`：命令直接执行（通过则 0 token）；失败日志或描述性核验交给 L1 压缩，必要时升级 L2。
-- `router_status`：查看 OpenCode 版本、热服务状态、并发上限、L3 Critic、Swarm 档位、强制路由策略、看板地址与 `last_call`。
+- `router_status`：查看 OpenCode 版本、热服务状态、并发上限、工作流与黑板护栏、L3 Critic、Swarm 档位、强制路由策略、看板地址与 `last_call`。
 - `router-config.json` 每次工具调用热加载，修改后下一次调用即生效。
+

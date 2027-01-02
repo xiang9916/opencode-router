@@ -32,6 +32,15 @@
       --amber: #fbbf24;
       --rose: #f87171;
       --blue: #60a5fa;
+      --seg-bg: #0c1322;
+      --seg-active: #1a2942;
+      --tint-rose: rgba(248,113,113,0.08);
+      --tint-amber: rgba(251,191,36,0.08);
+      --tint-cyan: rgba(56,189,248,0.08);
+      --tint-violet: rgba(167,139,250,0.08);
+      --tint-emerald: rgba(52,211,153,0.08);
+      --tint-border: rgba(148,163,184,0.28);
+      --lane-bg: rgba(139,155,180,0.035);
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
     }
@@ -63,6 +72,15 @@
       --amber: #d97706;
       --rose: #dc2626;
       --blue: #2563eb;
+      --seg-bg: #eef2f7;
+      --seg-active: #ffffff;
+      --tint-rose: rgba(220,38,38,0.06);
+      --tint-amber: rgba(217,119,6,0.07);
+      --tint-cyan: rgba(2,132,199,0.07);
+      --tint-violet: rgba(124,58,237,0.06);
+      --tint-emerald: rgba(5,150,105,0.07);
+      --tint-border: rgba(100,116,139,0.25);
+      --lane-bg: rgba(100,116,139,0.035);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -263,6 +281,7 @@
     }
     .legend-line.dashed { border-top-style: dashed; border-color: var(--violet); }
     .legend-line.live { border-color: var(--cyan); }
+    .edge-path.workflow_stage { stroke: var(--cyan); stroke-dasharray: 3 4; opacity: 0.55; }
     .edge-path {
       fill: none;
       stroke-width: 2;
@@ -343,7 +362,7 @@
       gap: 6px;
       flex-wrap: wrap;
     }
-    .tab {
+    .tab, .filter-tab {
       background: transparent;
       color: var(--text-muted);
       border: 1px solid transparent;
@@ -352,8 +371,8 @@
       font-size: 12px;
       cursor: pointer;
     }
-    .tab:hover { color: var(--text); background: var(--bg-card); }
-    .tab.active {
+    .tab:hover, .filter-tab:hover { color: var(--text); background: var(--bg-card); }
+    .tab.active, .filter-tab.active {
       color: var(--cyan);
       background: rgba(56,189,248,0.1);
       border-color: rgba(56,189,248,0.35);
@@ -434,6 +453,7 @@
     .st-ok, .st-passed, .st-diagnosed { color: var(--emerald); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.35); }
     .st-verify_failed, .st-partial { color: var(--amber); background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.38); }
     .st-failed, .st-error, .st-conflict { color: var(--rose); background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.38); }
+    .st-paused_for_orchestrator { color: var(--amber); background: var(--tint-amber); border: 1px solid rgba(251,191,36,0.35); }
 
     .verdict-badge {
       padding: 1px 6px;
@@ -458,6 +478,7 @@
     .tool-verify { color: var(--blue); background: rgba(96,165,250,0.14); }
     .tool-review { color: #f472b6; background: rgba(244,114,182,0.16); }
     .tool-swarm { color: #fb923c; background: rgba(251,146,60,0.16); }
+    .tool-workflow { color: var(--cyan); background: var(--tint-cyan); }
 
     .batch-toggle {
       background: rgba(251,146,60,0.12);
@@ -565,6 +586,602 @@
       font-size: 11px;
       font-family: var(--mono);
     }
+
+    /* Main view segmented switcher */
+    .view-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      background: var(--seg-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .view-switch-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: transparent;
+      color: var(--text-muted);
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 2px 9px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .view-switch-btn:hover { color: var(--text); }
+    .view-switch-btn.active {
+      color: var(--text);
+      background: var(--seg-active);
+      border-color: var(--border-strong);
+    }
+    .view-switch-count {
+      font-variant-numeric: tabular-nums;
+      color: var(--text-dim);
+      font-size: 10px;
+    }
+    .view-switch-btn.active .view-switch-count { color: var(--text-muted); }
+    .view-switch-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--amber);
+      flex: 0 0 auto;
+    }
+
+    /* Task row blackboard + workflow chips */
+    .bb-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .bb-pill.blocker { color: var(--rose); background: var(--tint-rose); border: 1px solid rgba(248,113,113,0.28); }
+    .bb-pill.contract { color: var(--amber); background: var(--tint-amber); border: 1px solid rgba(251,191,36,0.28); }
+    .stage-counter { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+
+    /* Workflow stages view */
+    .workflow-wrap {
+      padding: 14px 16px 16px;
+      overflow-x: auto;
+      background: var(--bg-elev);
+    }
+    .wf-selector-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .wf-selector-pill {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      cursor: pointer;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .wf-selector-pill:hover { color: var(--text); background: var(--bg-hover); }
+    .wf-selector-pill.active {
+      color: var(--cyan);
+      border-color: rgba(56,189,248,0.4);
+      background: var(--tint-cyan);
+    }
+    .wf-header {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 10px;
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .wf-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+      margin-right: 2px;
+    }
+    .wf-stat {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+    }
+    .wf-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .wf-chip.blocker { color: var(--rose); background: var(--tint-rose); border: 1px solid rgba(248,113,113,0.28); }
+    .wf-chip.contract { color: var(--amber); background: var(--tint-amber); border: 1px solid rgba(251,191,36,0.28); }
+    .wf-paused-notice {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 10px;
+      margin-bottom: 12px;
+      border-radius: 7px;
+      border: 1px solid rgba(251,191,36,0.28);
+      border-left: 3px solid var(--amber);
+      background: var(--tint-amber);
+      color: var(--text);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    .wf-paused-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--amber);
+      flex: 0 0 auto;
+    }
+    .wf-flow {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      overflow-x: auto;
+      padding: 4px 2px 8px;
+    }
+    .wf-layer {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    .wf-arrow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--border-strong);
+      font-family: var(--mono);
+      font-size: 17px;
+      flex: 0 0 auto;
+      user-select: none;
+    }
+    .wf-parallel-lane {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 224px;
+      padding: 8px;
+      border: 1px dashed var(--border-strong);
+      border-radius: 9px;
+      background: var(--lane-bg);
+    }
+    .wf-parallel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+    .wf-parallel-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .wf-stage-card {
+      width: 208px;
+      flex: 0 0 auto;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .wf-stage-card:hover { background: var(--bg-hover); }
+    .wf-stage-card.selected { background: var(--tint-cyan); border-color: rgba(56,189,248,0.38); }
+    .wf-stage-card.s-ok { border-left-color: var(--emerald); }
+    .wf-stage-card.s-running { border-left-color: var(--cyan); }
+    .wf-stage-card.s-paused { border-left-color: var(--amber); }
+    .wf-stage-card.s-failed { border-left-color: var(--rose); }
+    .wf-stage-card.s-skipped { border-left-color: var(--text-dim); }
+    .wf-stage-card.s-pending { border-left-color: var(--border-strong); }
+    .wf-stage-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .wf-kind-badge {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text-muted);
+      background: rgba(139,155,180,0.12);
+    }
+    .wf-kind-badge.k-explore { color: var(--violet); background: var(--tint-violet); }
+    .wf-kind-badge.k-implement { color: var(--emerald); background: var(--tint-emerald); }
+    .wf-kind-badge.k-verify { color: var(--blue); background: rgba(96,165,250,0.12); }
+    .wf-kind-badge.k-review { color: #d946ef; background: rgba(217,70,239,0.1); }
+    .wf-kind-badge.k-swarm { color: #f97316; background: rgba(249,115,22,0.1); }
+    .wf-kind-badge.k-parallel { color: var(--cyan); background: var(--tint-cyan); }
+    .wf-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .wf-status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: 0 0 auto;
+    }
+    .wf-status.s-ok { color: var(--emerald); }
+    .wf-status.s-running { color: var(--cyan); }
+    .wf-status.s-paused { color: var(--amber); }
+    .wf-status.s-failed { color: var(--rose); }
+    .wf-status.s-skipped { color: var(--text-dim); }
+    .wf-status.s-pending { color: var(--text-dim); }
+    .wf-stage-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+    .wf-stage-foot {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .wf-dur { color: var(--text-muted); }
+    .wf-rework-badge {
+      color: var(--amber);
+      background: var(--tint-amber);
+      border: 1px solid rgba(251,191,36,0.24);
+      border-radius: 4px;
+      padding: 0 4px;
+      font-weight: 600;
+    }
+    .wf-verdict-badge {
+      border-radius: 4px;
+      padding: 0 4px;
+      font-weight: 700;
+      font-size: 9px;
+    }
+    .wf-verdict-badge.pass { color: var(--emerald); background: var(--tint-emerald); border: 1px solid rgba(52,211,153,0.28); }
+    .wf-verdict-badge.warn { color: var(--amber); background: var(--tint-amber); border: 1px solid rgba(251,191,36,0.28); }
+    .wf-verdict-badge.block { color: var(--rose); background: var(--tint-rose); border: 1px solid rgba(248,113,113,0.28); }
+    .wf-skip-reason {
+      color: var(--text-dim);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .wf-empty { color: var(--text-muted); padding: 28px 12px; text-align: center; }
+
+    /* Inspector tabs */
+    .insp-tabs {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      border-bottom: 1px solid var(--border);
+      margin: -2px 0 0;
+    }
+    .insp-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--text-muted);
+      padding: 5px 10px 7px;
+      font-size: 12px;
+      cursor: pointer;
+      margin-bottom: -1px;
+    }
+    .insp-tab:hover { color: var(--text); }
+    .insp-tab.active {
+      color: var(--text);
+      font-weight: 600;
+      border-bottom-color: var(--cyan);
+    }
+    .insp-tab-dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; }
+    .insp-tab-dot.rose { background: var(--rose); }
+    .insp-tab-dot.amber { background: var(--amber); }
+
+    /* Scoped Blackboard stream */
+    .bb-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .bb-scope-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding-bottom: 9px;
+      border-bottom: 1px solid var(--border);
+    }
+    .bb-scope-id {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      word-break: break-all;
+    }
+    .bb-head-right { display: inline-flex; align-items: center; gap: 7px; }
+    .bb-lifecycle {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .bb-lifecycle.live { color: var(--emerald); background: var(--tint-emerald); border: 1px solid rgba(52,211,153,0.3); }
+    .bb-lifecycle.archived { color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border-strong); }
+    .bb-total {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .bb-alert {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 9px 11px;
+      border: 1px solid rgba(248,113,113,0.22);
+      border-left: 3px solid var(--rose);
+      border-radius: 7px;
+      background: var(--tint-rose);
+    }
+    .bb-alert.contracts {
+      border-color: rgba(251,191,36,0.24);
+      border-left-color: var(--amber);
+      background: var(--tint-amber);
+    }
+    .bb-alert-title {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--rose);
+    }
+    .bb-alert.contracts .bb-alert-title { color: var(--amber); }
+    .bb-pin-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding-top: 8px;
+      border-top: 1px solid var(--tint-border);
+    }
+    .bb-pin-item:first-of-type { padding-top: 0; border-top: none; }
+    .bb-pin-top {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .bb-pin-title { font-size: 12px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+    .bb-pin-content {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .bb-pin-meta {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--text-dim);
+      overflow-wrap: anywhere;
+    }
+    .bb-sev {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .bb-sev.fatal { color: var(--rose); background: rgba(248,113,113,0.14); border: 1px solid rgba(248,113,113,0.32); }
+    .bb-sev.warning { color: var(--amber); background: var(--tint-amber); border: 1px solid rgba(251,191,36,0.3); }
+    .bb-sev.info { color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border); }
+    .bb-l0-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      color: var(--blue);
+      background: rgba(96,165,250,0.12);
+      border: 1px solid rgba(96,165,250,0.3);
+    }
+    .bb-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+    .bb-ref {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+      overflow-wrap: anywhere;
+    }
+    .bb-filter-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .bb-filter-pill {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-family: var(--mono);
+      font-size: 10px;
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+    }
+    .bb-filter-pill:hover { color: var(--text); background: var(--bg-hover); }
+    .bb-filter-pill.active {
+      color: var(--cyan);
+      border-color: rgba(56,189,248,0.4);
+      background: var(--tint-cyan);
+    }
+    .bb-stage-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px 2px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(251,191,36,0.3);
+      background: var(--tint-amber);
+      color: var(--amber);
+      font-family: var(--mono);
+      font-size: 10px;
+      max-width: 100%;
+    }
+    .bb-chip-clear {
+      background: transparent;
+      border: none;
+      color: inherit;
+      cursor: pointer;
+      font-size: 12px;
+      line-height: 1;
+      padding: 0 2px;
+    }
+    .bb-feed { display: flex; flex-direction: column; gap: 8px; }
+    .bb-entry {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--text-dim);
+      border-radius: 7px;
+      padding: 8px 10px;
+    }
+    .bb-entry.t-blocker { border-left-color: var(--rose); }
+    .bb-entry.t-contract { border-left-color: var(--amber); }
+    .bb-entry.t-review { border-left-color: var(--violet); }
+    .bb-entry.t-finding { border-left-color: var(--cyan); }
+    .bb-entry-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .bb-seq { color: var(--text-dim); }
+    .bb-type-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-weight: 600;
+      font-size: 9.5px;
+    }
+    .bb-type-pill.t-finding { color: var(--cyan); background: var(--tint-cyan); }
+    .bb-type-pill.t-contract { color: var(--amber); background: var(--tint-amber); }
+    .bb-type-pill.t-review { color: var(--violet); background: var(--tint-violet); }
+    .bb-type-pill.t-blocker { color: var(--rose); background: var(--tint-rose); }
+    .bb-mini-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 4px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+    }
+    .bb-mini-pill.fatal { color: var(--rose); background: var(--tint-rose); border: 1px solid rgba(248,113,113,0.28); }
+    .bb-mini-pill.l0 { color: var(--blue); background: rgba(96,165,250,0.12); border: 1px solid rgba(96,165,250,0.28); }
+    .bb-mini-pill.resolved { color: var(--text-muted); background: var(--bg-elev); border: 1px solid var(--border); }
+    .bb-entry-byline {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 160px;
+    }
+    .bb-time { margin-left: auto; color: var(--text-dim); }
+    .bb-entry-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .bb-entry-content {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .bb-empty {
+      color: var(--text-dim);
+      font-size: 11.5px;
+      padding: 8px 2px;
+    }
+    @media (max-width: 720px) {
+      .panel-title { flex-wrap: wrap; }
+    }
   </style>
 </head>
 <body>
@@ -624,6 +1241,10 @@
           <span>Live Session Topology</span>
           <span class="panel-hint" id="topoStatsHint"></span>
           <span id="nodeFilterBadge"></span>
+          <span class="view-switch" role="tablist" aria-label="Main view">
+            <button class="view-switch-btn active" data-main-view="topology" role="tab">Session Topology</button>
+            <button class="view-switch-btn" data-main-view="workflow" role="tab">Workflow Stages<span class="view-switch-count" id="workflowCountBadge"></span><span class="view-switch-dot" id="workflowPauseDot" style="display:none"></span></button>
+          </span>
         </div>
         <div class="topo-legend">
           <span class="legend-item"><span class="legend-line live"></span>Live flow</span>
@@ -634,6 +1255,7 @@
       <div class="topo-wrap" id="topoWrap">
         <svg class="topo-svg" id="topoSvg" viewBox="0 0 1120 260" preserveAspectRatio="xMidYMid meet"></svg>
       </div>
+      <div class="workflow-wrap" id="workflowWrap" style="display:none"></div>
     </section>
 
     <section class="workspace-split">
@@ -650,6 +1272,7 @@
             <button class="tab" data-filter="implement">Implement (L2)</button>
             <button class="tab" data-filter="review">Review (L3)</button>
             <button class="tab" data-filter="swarm">Swarm</button>
+            <button class="filter-tab" data-filter="workflow">Workflow</button>
             <button class="tab" data-filter="verify">Verify</button>
             <button class="tab" data-filter="issues">Fallback / Failed</button>
           </div>
@@ -679,6 +1302,13 @@
       selectedTaskId: null,
       collapsedBatches: new Set(),
       loadedLogs: new Map(),
+      mainView: 'topology',
+      mainViewPinnedByUser: false,
+      inspectorTab: 'overview',
+      blackboardFilter: 'all',
+      blackboardStageFilter: null,
+      blackboardCache: new Map(),
+      selectedWorkflowId: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -688,7 +1318,8 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function fmtMs(ms) {
@@ -719,7 +1350,7 @@
     }
 
     function kindColor(kind) {
-      if (kind === 'orchestrator') return '#38bdf8';
+      if (kind === 'orchestrator' || kind === 'workflow') return 'var(--cyan)';
       if (kind === 'explore') return '#a78bfa';
       if (kind === 'implement') return '#34d399';
       if (kind === 'review') return '#f472b6';
@@ -918,16 +1549,20 @@
             <div style="font-size:13.5px;font-weight:600;color:var(--text);margin-bottom:6px">No active or recent delegation sessions</div>
             <div>When L0 dispatches L1 Explore, L2 Coder, Swarm shards, or L3 Critic reviews, their live session relationships will render here automatically.</div>
           </div>
+          <svg class="topo-svg" id="topoSvg" preserveAspectRatio="xMinYMid meet" style="display:none"></svg>
         `;
         return;
       }
 
       statsHint.textContent = `· ${graph.active_count || 0} live · ${graph.recent_count || 0} recent`;
 
+      const staleEmpty = wrap.querySelector('.empty-state');
+      if (staleEmpty) staleEmpty.remove();
       if (!$('topoSvg')) {
-        wrap.innerHTML = '<svg class="topo-svg" id="topoSvg" preserveAspectRatio="xMinYMid meet"></svg>';
+        wrap.insertAdjacentHTML('beforeend', '<svg class="topo-svg" id="topoSvg" preserveAspectRatio="xMinYMid meet"></svg>');
       }
       const svg = $('topoSvg');
+      svg.style.display = '';
 
       const { pos, width, height } = computeSessionLayout(graph);
       svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -1125,6 +1760,340 @@
       }
     }
 
+    function truncateText(value, maxLen = 240) {
+      const text = String(value ?? '');
+      if (text.length <= maxLen) return text;
+      return `${text.slice(0, Math.max(0, maxLen - 1))}…`;
+    }
+
+    function getWorkflowTasks(snap = state.snapshot) {
+      const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+      return tasks.filter((t) => t.tool === 'route_workflow');
+    }
+
+    function getFocusedWorkflowTask(snap = state.snapshot) {
+      const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+      const workflowTasks = tasks.filter((t) => t.tool === 'route_workflow');
+      if (workflowTasks.length === 0) return null;
+
+      const selected = tasks.find((t) => t.id === state.selectedTaskId) || null;
+      if (selected && selected.tool === 'route_workflow') return selected;
+
+      if (selected && selected.workflow_id) {
+        const match = workflowTasks.find(
+          (t) => t.id === selected.workflow_id || t.workflow_id === selected.workflow_id,
+        );
+        if (match) return match;
+      }
+
+      if (state.selectedWorkflowId) {
+        const manual = workflowTasks.find(
+          (t) => t.id === state.selectedWorkflowId || t.workflow_id === state.selectedWorkflowId,
+        );
+        if (manual) return manual;
+      }
+
+      const sorted = [...workflowTasks].sort((a, b) =>
+        String(b.started_at || '').localeCompare(String(a.started_at || '')),
+      );
+      const active = sorted.find(
+        (t) =>
+          t.status === 'running' ||
+          t.status === 'paused_for_orchestrator' ||
+          t.workflow_state?.status === 'paused_for_orchestrator',
+      );
+      if (active) return active;
+      const completed = sorted.find((t) => t.status !== 'running' && t.status !== 'paused_for_orchestrator');
+      return completed || sorted[0] || null;
+    }
+
+    function computeStageLayers(stages) {
+      const list = Array.isArray(stages) ? stages : [];
+      const idOf = (stage, idx) =>
+        String(stage?.id ?? stage?.stage_id ?? stage?.name ?? `stage-${idx}`);
+      const byId = new Map();
+      list.forEach((stage, idx) => {
+        if (stage && typeof stage === 'object') {
+          byId.set(idOf(stage, idx), idx);
+          if (stage.id !== undefined && stage.id !== null) byId.set(String(stage.id), idx);
+          if (stage.stage_id !== undefined && stage.stage_id !== null) byId.set(String(stage.stage_id), idx);
+          if (stage.name !== undefined && stage.name !== null) byId.set(String(stage.name), idx);
+        }
+      });
+      const colByIdx = new Map();
+      const visiting = new Set();
+
+      const resolveCol = (idx, depth = 0) => {
+        if (colByIdx.has(idx)) return colByIdx.get(idx);
+        if (depth > list.length + 4 || visiting.has(idx)) return 0;
+        visiting.add(idx);
+        const stage = list[idx] || {};
+        const deps = Array.isArray(stage.depends_on)
+          ? stage.depends_on
+          : Array.isArray(stage.dependsOn)
+            ? stage.dependsOn
+            : [];
+        let col = 0;
+        for (const dep of deps) {
+          const depIdx = byId.get(String(dep));
+          if (depIdx === undefined || depIdx === idx) continue;
+          col = Math.max(col, resolveCol(depIdx, depth + 1) + 1);
+        }
+        visiting.delete(idx);
+        colByIdx.set(idx, col);
+        return col;
+      };
+
+      list.forEach((_stage, idx) => resolveCol(idx));
+      const layerMap = new Map();
+      list.forEach((stage, idx) => {
+        const col = colByIdx.get(idx) ?? 0;
+        if (!layerMap.has(col)) layerMap.set(col, []);
+        layerMap.get(col).push(stage);
+      });
+      return [...layerMap.keys()]
+        .sort((a, b) => a - b)
+        .map((col) => layerMap.get(col));
+    }
+
+    function normalizeStageStatus(status) {
+      const raw = String(status ?? '').trim().toLowerCase();
+      if (['ok', 'completed', 'complete', 'done', 'passed', 'pass', 'success', 'succeeded', 'approved'].includes(raw)) {
+        return 'ok';
+      }
+      if (['running', 'active', 'in_progress', 'executing', 'in-progress'].includes(raw)) return 'running';
+      if (['paused', 'paused_for_orchestrator', 'waiting', 'awaiting_orchestrator', 'blocked_on_l0'].includes(raw)) {
+        return 'paused';
+      }
+      if (['failed', 'error', 'blocked', 'block', 'rejected', 'verify_failed'].includes(raw)) return 'failed';
+      if (['skipped', 'skip'].includes(raw)) return 'skipped';
+      return 'pending';
+    }
+
+    function stageVerdictInfo(verdict) {
+      const raw = String(verdict ?? '').trim().toUpperCase();
+      if (!raw) return null;
+      if (raw === 'APPROVE' || raw === 'PASS' || raw === 'PASSED' || raw === 'OK' || raw === 'APPROVED') {
+        return { cls: 'pass', label: 'PASS' };
+      }
+      if (raw === 'CHANGES_REQUESTED' || raw === 'WARN' || raw === 'WARNING' || raw === 'REVISE') {
+        return { cls: 'warn', label: 'WARN' };
+      }
+      if (raw === 'BLOCK' || raw === 'BLOCKED' || raw === 'FAIL' || raw === 'FAILED' || raw === 'REJECT') {
+        return { cls: 'block', label: 'BLOCK' };
+      }
+      return { cls: 'warn', label: raw.slice(0, 6) };
+    }
+
+    function renderWorkflowStageCard(stage, wf) {
+      const stageObj = stage && typeof stage === 'object' ? stage : {};
+      const stageId = String(stageObj.id ?? stageObj.stage_id ?? stageObj.name ?? '');
+      const stageName = String(stageObj.name ?? stageObj.id ?? stageObj.stage_id ?? 'stage');
+      const rawKind = String(stageObj.kind ?? stageObj.type ?? stageObj.stage_kind ?? 'stage').toLowerCase();
+      const kind = rawKind || 'stage';
+      const safeKind = ['explore', 'implement', 'verify', 'review', 'swarm', 'parallel', 'workflow', 'stage'].includes(kind)
+        ? kind
+        : 'stage';
+      const statusRaw = stageObj.status ?? 'pending';
+      const statusNorm = normalizeStageStatus(statusRaw);
+      const hasDuration =
+        stageObj.duration_ms !== undefined &&
+        stageObj.duration_ms !== null &&
+        Number.isFinite(Number(stageObj.duration_ms));
+      const durationText = hasDuration ? fmtMs(stageObj.duration_ms) : '—';
+      const rawRework =
+        stageObj.rework_count ?? stageObj.reworks ?? (stageObj.rework === true ? 1 : stageObj.rework);
+      const reworks = Number.isFinite(Number(rawRework)) ? Math.max(0, Math.floor(Number(rawRework))) : 0;
+      const verdictInfo = stageVerdictInfo(stageObj.verdict);
+      const skipReason = String(stageObj.skip_reason ?? '');
+      const childTaskId = String(stageObj.child_task_id ?? '');
+      const isSelected = Boolean(childTaskId && state.selectedTaskId === childTaskId);
+
+      return `
+        <div class="wf-stage-card s-${statusNorm}${isSelected ? ' selected' : ''}" data-stage-id="${esc(stageId)}" data-task-id="${esc(childTaskId)}">
+          <div class="wf-stage-top">
+            <span class="wf-kind-badge k-${safeKind}">${esc(kind)}</span>
+            <span class="wf-status s-${statusNorm}"><span class="wf-status-dot"></span>${esc(statusNorm)}</span>
+          </div>
+          <div class="wf-stage-name" title="${esc(stageName)}">${esc(stageName)}</div>
+          <div class="wf-stage-foot">
+            <span class="wf-dur">${esc(durationText)}</span>
+            ${reworks > 0 ? `<span class="wf-rework-badge" title="Rework count">↻${esc(reworks)}</span>` : ''}
+            ${verdictInfo ? `<span class="wf-verdict-badge ${verdictInfo.cls}">${esc(verdictInfo.label)}</span>` : ''}
+            ${statusNorm === 'skipped' && skipReason ? `<span class="wf-skip-reason" title="${esc(skipReason)}">${esc(truncateText(skipReason, 44))}</span>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWorkflowLayer(layer, wf) {
+      const stages = Array.isArray(layer) ? layer : [];
+      const cards = [];
+      let hasParallelStage = false;
+      for (const stage of stages) {
+        if (
+          stage &&
+          stage.kind === 'parallel' &&
+          Array.isArray(stage.branches) &&
+          stage.branches.length > 0
+        ) {
+          hasParallelStage = true;
+          stage.branches.forEach((branch, idx) => {
+            const branchObj = branch && typeof branch === 'object' ? branch : {};
+            const baseId = String(stage.id ?? stage.stage_id ?? stage.name ?? 'parallel');
+            cards.push({
+              ...branchObj,
+              id: branchObj.id ?? branchObj.stage_id ?? `${baseId}-branch-${idx + 1}`,
+              kind: branchObj.kind ?? branchObj.type ?? stage.branch_kind ?? 'stage',
+            });
+          });
+        } else if (stage && typeof stage === 'object') {
+          cards.push(stage);
+        }
+      }
+
+      if (cards.length === 0) return '';
+      if (stages.length <= 1 && !hasParallelStage) {
+        return `<div class="wf-layer">${renderWorkflowStageCard(cards[0], wf)}</div>`;
+      }
+
+      return `
+        <div class="wf-layer">
+          <div class="wf-parallel-lane">
+            <div class="wf-parallel-head"><span>PARALLEL · ${esc(cards.length)}</span></div>
+            <div class="wf-parallel-cards">
+              ${cards.map((card) => renderWorkflowStageCard(card, wf)).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWorkflowView(snap) {
+      const host = $('workflowWrap');
+      if (!host) return;
+      const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+      const workflowTasks = getWorkflowTasks(snap);
+      const wf = getFocusedWorkflowTask(snap);
+
+      if (!wf) {
+        host.innerHTML = `
+          <div class="wf-empty">
+            <div style="font-weight:600;color:var(--text);margin-bottom:4px">No workflow sessions yet</div>
+            <div>Workflow stages, parallel branches, and status progress will appear here when a route_workflow run starts.</div>
+          </div>
+        `;
+        return;
+      }
+
+      const ws = wf.workflow_state && typeof wf.workflow_state === 'object' ? wf.workflow_state : {};
+      const stages = Array.isArray(ws.stages) ? ws.stages : [];
+      const wfTitle = ws.title || wf.title || ws.workflow_id || wf.workflow_id || wf.id;
+      const wfStatus = ws.status || wf.status || 'unknown';
+      const duration = wf.duration_ms ?? 0;
+      const totalReworks = Number(ws.total_reworks ?? wf.total_reworks ?? 0) || 0;
+      const rawMax = ws.max_total_reworks ?? ws.max_reworks ?? null;
+      const maxReworks = rawMax === null || rawMax === undefined || rawMax === '' ? null : Number(rawMax);
+      const maxReworksText = maxReworks !== null && Number.isFinite(maxReworks) ? String(maxReworks) : '∞';
+      const bbSummary = wf.blackboard_summary && typeof wf.blackboard_summary === 'object' ? wf.blackboard_summary : {};
+      const openBlockers = Number(bbSummary.open_blockers) || 0;
+      const contractCount = Number(bbSummary.contract_count) || 0;
+
+      const recentWorkflows = [...workflowTasks].sort((a, b) =>
+        String(b.started_at || '').localeCompare(String(a.started_at || '')),
+      );
+      const selectorHtml =
+        workflowTasks.length > 1
+          ? `
+            <div class="wf-selector-bar">
+              ${recentWorkflows
+                .slice(0, 5)
+                .map((item) => {
+                  const itemTitle = item.workflow_state?.title || item.title || item.workflow_id || item.id;
+                  const active = item.id === wf.id ? ' active' : '';
+                  return `<button class="wf-selector-pill${active}" data-workflow-pick="${esc(item.id)}" title="${esc(itemTitle)}">${esc(itemTitle)}</button>`;
+                })
+                .join('')}
+            </div>
+          `
+          : '';
+
+      const pauseNotice =
+        wfStatus === 'paused_for_orchestrator' && ws.pause_reason
+          ? `<div class="wf-paused-notice"><span class="wf-paused-dot"></span><span>Paused for L0 decision: ${esc(ws.pause_reason)}</span></div>`
+          : '';
+
+      const layers = computeStageLayers(stages);
+      const flowHtml =
+        layers.length > 0
+          ? `<div class="wf-flow">${layers
+              .map(
+                (layer, idx) =>
+                  `${idx > 0 ? '<div class="wf-arrow" aria-hidden="true">→</div>' : ''}${renderWorkflowLayer(layer, wf)}`,
+              )
+              .join('')}</div>`
+          : '<div class="wf-empty">No stages recorded in this workflow yet.</div>';
+
+      host.innerHTML = `
+        ${selectorHtml}
+        <div class="wf-header">
+          <span class="wf-title">${esc(wfTitle)}</span>
+          ${statusBadge(wfStatus)}
+          <span class="wf-stat" title="Workflow duration">${esc(fmtMs(duration))}</span>
+          <span class="wf-stat" title="Reworks used / max">Reworks ${esc(totalReworks)}/${esc(maxReworksText)}</span>
+          ${openBlockers > 0 ? `<span class="wf-chip blocker">${esc(openBlockers)} blocker</span>` : ''}
+          ${contractCount > 0 ? `<span class="wf-chip contract">${esc(contractCount)} contract</span>` : ''}
+        </div>
+        ${pauseNotice}
+        ${flowHtml}
+      `;
+
+      host.querySelectorAll('[data-workflow-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.getAttribute('data-workflow-pick');
+          const target = tasks.find((t) => t.id === id) || workflowTasks.find((t) => t.workflow_id === id);
+          if (!target) return;
+          state.selectedWorkflowId = target.workflow_id || target.id;
+          state.selectedTaskId = target.id;
+          renderAll();
+        });
+      });
+
+      host.querySelectorAll('.wf-stage-card').forEach((card) => {
+        card.addEventListener('click', () => {
+          const stageId = card.getAttribute('data-stage-id');
+          const childTaskId = card.getAttribute('data-task-id');
+          if (childTaskId) state.selectedTaskId = childTaskId;
+          else state.selectedTaskId = wf.id;
+          if (state.inspectorTab === 'blackboard' && stageId) {
+            state.blackboardStageFilter = stageId;
+          }
+          renderAll();
+        });
+      });
+    }
+
+    function updateMainViewUi(snap) {
+      const workflowTasks = getWorkflowTasks(snap);
+      const hasPaused = workflowTasks.some(
+        (t) => t.status === 'paused_for_orchestrator' || t.workflow_state?.status === 'paused_for_orchestrator',
+      );
+      const isWorkflow = state.mainView === 'workflow';
+
+      document.querySelectorAll('[data-main-view]').forEach((btn) => {
+        const active = btn.getAttribute('data-main-view') === state.mainView;
+        btn.classList.toggle('active', active);
+      });
+      const badge = $('workflowCountBadge');
+      if (badge) badge.textContent = workflowTasks.length > 0 ? String(workflowTasks.length) : '';
+      const dot = $('workflowPauseDot');
+      if (dot) dot.style.display = hasPaused ? '' : 'none';
+      const topoWrap = $('topoWrap');
+      if (topoWrap) topoWrap.style.display = isWorkflow ? 'none' : '';
+      const wfWrap = $('workflowWrap');
+      if (wfWrap) wfWrap.style.display = isWorkflow ? '' : 'none';
+    }
+
     function getFilteredTasks() {
       const tasks = state.snapshot?.tasks || [];
       const q = state.search.trim().toLowerCase();
@@ -1134,6 +2103,7 @@
         if (state.filter === 'implement' && t.tool !== 'route_implement') return false;
         if (state.filter === 'review' && t.tool !== 'route_review') return false;
         if (state.filter === 'swarm' && t.tool !== 'route_swarm' && t.tool !== 'route_swarm_shard') return false;
+        if (state.filter === 'workflow' && t.tool !== 'route_workflow') return false;
         if (state.filter === 'verify' && t.tool !== 'route_verify') return false;
         if (state.filter === 'issues' && !(t.fallback_level > 0 || t.status === 'failed' || t.status === 'verify_failed' || t.verdict === 'BLOCK')) return false;
 
@@ -1164,6 +2134,7 @@
       if (tool === 'route_review') return '<span class="tool-tag tool-review">L3 critic</span>';
       if (tool === 'route_swarm') return '<span class="tool-tag tool-swarm">swarm batch</span>';
       if (tool === 'route_swarm_shard') return '<span class="tool-tag tool-swarm">shard</span>';
+      if (tool === 'route_workflow') return '<span class="tool-tag tool-workflow">WORKFLOW</span>';
       if (tool === 'route_verify') return '<span class="tool-tag tool-verify">verify</span>';
       return `<span class="tool-tag">${esc(tool)}</span>`;
     }
@@ -1177,6 +2148,9 @@
       const label = String(status || 'unknown').toUpperCase();
       if (status === 'running') {
         return `<span class="badge st-running"><span class="spinner"></span>RUNNING</span>`;
+      }
+      if (status === 'paused_for_orchestrator') {
+        return `<span class="badge st-paused_for_orchestrator">PAUSED · L0</span>`;
       }
       return `<span class="badge st-${esc(status)}">${esc(label)}</span>`;
     }
@@ -1193,6 +2167,23 @@
       const toggleBtn = t.tool === 'route_swarm' && shardCount > 0
         ? `<button class="batch-toggle" data-batch-toggle="${esc(t.batch_id || t.id)}">${collapsed ? `▸ ${shardCount} shards` : `▾ ${shardCount} shards`}</button>`
         : '';
+      const wfStages = Array.isArray(t.workflow_state?.stages) ? t.workflow_state.stages : [];
+      let stageCounterHtml = '';
+      if (t.tool === 'route_workflow' && wfStages.length > 0) {
+        const doneCount = wfStages.filter((s) => {
+          const st = normalizeStageStatus(s?.status);
+          return st === 'ok' || st === 'skipped';
+        }).length;
+        stageCounterHtml = `<span class="stage-counter">${esc(doneCount)}/${esc(wfStages.length)} stages</span>`;
+      }
+      const bbSummary = t.blackboard_summary && typeof t.blackboard_summary === 'object' ? t.blackboard_summary : null;
+      const isWorkflowOrSwarm =
+        t.tool === 'route_workflow' || t.tool === 'route_swarm' || t.tool === 'route_swarm_shard';
+      const openBlockers = Number(bbSummary?.open_blockers) || 0;
+      const contractCount = Number(bbSummary?.contract_count) || 0;
+      const bbPills = isWorkflowOrSwarm && bbSummary
+        ? `${openBlockers > 0 ? `<span class="bb-pill blocker" title="Open blockers">! ${esc(openBlockers)} blocker</span>` : ''}${contractCount > 0 ? `<span class="bb-pill contract" title="Contract changes">◆ ${esc(contractCount)} contract</span>` : ''}`
+        : '';
 
       return `
         <div class="task-row ${isShard ? 'shard-row' : ''} ${isSelected ? 'selected' : ''}" data-id="${esc(t.id)}">
@@ -1204,6 +2195,8 @@
               ${toggleBtn}
               ${verdictBadge(t.verdict || t.review?.verdict)}
               <span class="route-pill ${t.fallback_level > 0 ? 'fb' : ''}">${esc(routeStr)}</span>
+              ${stageCounterHtml}
+              ${bbPills}
               ${t.model_used || t.current_model ? `<span>${esc((t.model_used || t.current_model).replace(/^opencode(-go)?\//, ''))}</span>` : ''}
               ${modCount > 0 ? `<span>${modCount} file${modCount === 1 ? '' : 's'}</span>` : ''}
               ${t.verify_exit_code !== null && t.verify_exit_code !== undefined ? `<span>verify:${t.verify_exit_code}</span>` : ''}
@@ -1275,8 +2268,12 @@
       list.querySelectorAll('.task-row').forEach((row) => {
         row.addEventListener('click', () => {
           const id = row.getAttribute('data-id');
+          const clicked = (state.snapshot?.tasks || []).find((t) => t.id === id) || null;
           state.selectedTaskId = id;
           state.highlightedNodeId = id;
+          if (clicked && clicked.tool === 'route_workflow' && !state.mainViewPinnedByUser) {
+            state.mainView = 'workflow';
+          }
           renderAll();
         });
       });
@@ -1293,14 +2290,61 @@
         return;
       }
 
+      const scopeId = task.blackboard_id || task.blackboard_summary?.scope_id || null;
+      const cachedBb = scopeId ? state.blackboardCache.get(scopeId) : null;
+      const bbSummary = task.blackboard_summary && typeof task.blackboard_summary === 'object' ? task.blackboard_summary : {};
+      const bbTotalRaw =
+        bbSummary.total_entries ??
+        cachedBb?.data?.summary?.total_entries ??
+        (Array.isArray(cachedBb?.data?.entries) ? cachedBb.data.entries.length : 0);
+      const bbTotal = Number(bbTotalRaw) || 0;
+      const bbOpenBlockers =
+        Number(bbSummary.open_blockers ?? cachedBb?.data?.summary?.open_blockers ?? 0) || 0;
+      const bbContractCount =
+        Number(bbSummary.contract_count ?? cachedBb?.data?.summary?.contract_count ?? 0) || 0;
+      const activeInspectorTab = scopeId ? state.inspectorTab : 'overview';
+      const tabDot =
+        bbOpenBlockers > 0
+          ? '<span class="insp-tab-dot rose"></span>'
+          : bbContractCount > 0
+            ? '<span class="insp-tab-dot amber"></span>'
+            : '';
+      const tabsHtml = scopeId
+        ? `
+          <div class="insp-tabs" role="tablist">
+            <button class="insp-tab${activeInspectorTab === 'overview' ? ' active' : ''}" data-insp-tab="overview">Overview</button>
+            <button class="insp-tab${activeInspectorTab === 'blackboard' ? ' active' : ''}" data-insp-tab="blackboard">Blackboard (${esc(bbTotal)})${tabDot}</button>
+          </div>
+        `
+        : '';
+
+      if (activeInspectorTab === 'blackboard' && scopeId) {
+        host.innerHTML = `${tabsHtml}${renderBlackboardPanel(task, scopeId)}`;
+        bindInspectorTabs(host, task, scopeId);
+        bindBlackboardEvents(host);
+        return;
+      }
+
       const attempts = Array.isArray(task.attempts) ? task.attempts : [];
       const cachedLog = state.loadedLogs.get(task.id);
       const reviewObj = task.review && typeof task.review === 'object' ? task.review : null;
       const verdict = task.verdict || reviewObj?.verdict || null;
       const blockingIssues = Array.isArray(reviewObj?.blocking_issues) ? reviewObj.blocking_issues : [];
       const blindSpots = Array.isArray(reviewObj?.blind_spots) ? reviewObj.blind_spots : [];
+      const wfState = task.workflow_state && typeof task.workflow_state === 'object' ? task.workflow_state : null;
+      let wfSummaryRow = '';
+      if (wfState) {
+        const wfStages = Array.isArray(wfState.stages) ? wfState.stages : [];
+        const wfReworks = Number(wfState.total_reworks ?? task.total_reworks ?? 0) || 0;
+        const wfMax = wfState.max_total_reworks ?? wfState.max_reworks ?? null;
+        const wfMaxText = wfMax === null || wfMax === undefined || wfMax === '' ? '∞' : String(Number(wfMax));
+        const wfLabel = wfState.title || task.title || task.workflow_id || task.id;
+        const wfPause = wfState.pause_reason ? ` · paused: ${esc(wfState.pause_reason)}` : '';
+        wfSummaryRow = `<span class="kv-k">Workflow</span><span class="kv-v">${esc(wfLabel)} · ${esc(wfStages.length)} stages · Reworks ${esc(wfReworks)}/${esc(wfMaxText)}${wfPause}</span>`;
+      }
 
       host.innerHTML = `
+        ${tabsHtml}
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           ${statusBadge(task.status)}
           ${toolBadge(task.tool)}
@@ -1314,6 +2358,7 @@
           <span class="kv-k">Model</span><span class="kv-v">${esc(task.model_used || task.current_model || 'Direct Shell')}</span>
           <span class="kv-k">Duration</span><span class="kv-v">${fmtMs(task.duration_ms)}</span>
           <span class="kv-k">Workspace</span><span class="kv-v">${esc(task.workspace_dir || '-')}</span>
+          ${wfSummaryRow}
           <span class="kv-k">Fallback</span><span class="kv-v">level ${task.fallback_level || 0}${task.escalated ? ' (escalated to L2)' : ''}</span>
           ${task.batch_id ? `<span class="kv-k">Batch ID</span><span class="kv-v">${esc(task.batch_id)}${task.shard_id ? ` / ${esc(task.shard_id)}` : ''}</span>` : ''}
           ${task.swarm_profile ? `<span class="kv-k">Swarm</span><span class="kv-v">${esc(task.swarm_mode || '')} · profile: ${esc(task.swarm_profile)}${task.merge_status ? ` · merge: ${esc(task.merge_status)}` : ''}</span>` : ''}
@@ -1423,12 +2468,340 @@
           renderInspector();
         });
       }
+
+      bindInspectorTabs(host, task, scopeId);
+    }
+
+    function bindInspectorTabs(host, task, scopeId) {
+      host.querySelectorAll('[data-insp-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextTab = btn.getAttribute('data-insp-tab') === 'blackboard' ? 'blackboard' : 'overview';
+          state.inspectorTab = nextTab;
+          if (nextTab === 'blackboard' && scopeId) {
+            const cached = state.blackboardCache.get(scopeId);
+            if (!cached || (!cached.data && !cached.loading) || blackboardNeedsRefresh(task, scopeId)) {
+              loadBlackboard(scopeId);
+            }
+          }
+          renderInspector();
+        });
+      });
+    }
+
+    function summarySignature(task) {
+      const summary = task?.blackboard_summary;
+      if (!summary || typeof summary !== 'object') return '';
+      return `${summary.latest_updated_at || ''}|${Number(summary.total_entries) || 0}|${Number(summary.open_blockers) || 0}|${Number(summary.contract_count) || 0}|${summary.archived === true ? '1' : '0'}`;
+    }
+
+    function blackboardNeedsRefresh(task, scopeId) {
+      const cached = state.blackboardCache.get(scopeId);
+      if (!cached || cached.loading) return false;
+      const summary = task?.blackboard_summary;
+      if (!summary || typeof summary !== 'object') return false;
+      const sig = summarySignature(task);
+      if (cached.requestedSummarySig && cached.requestedSummarySig === sig) return false;
+      const dataSummary = cached.data?.summary || {};
+      const cachedTotal = Number(dataSummary.total_entries ?? cached.data?.entries?.length ?? 0) || 0;
+      const taskTotal = Number(summary.total_entries) || 0;
+      if (taskTotal !== cachedTotal) return true;
+      const cachedLatest = String(dataSummary.latest_updated_at || cached.data?.updated_at || '');
+      const taskLatest = String(summary.latest_updated_at || '');
+      if (taskLatest && cachedLatest) {
+        const cachedMs = Date.parse(cachedLatest);
+        const taskMs = Date.parse(taskLatest);
+        if (Number.isFinite(cachedMs) && Number.isFinite(taskMs)) {
+          if (taskMs > cachedMs) return true;
+        } else if (taskLatest > cachedLatest) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    async function fetchBlackboard(scopeId) {
+      if (transport.mode === 'mcp') {
+        const res = await callMcpTool('router_dashboard_blackboard', { scope_id: scopeId });
+        return extractStructured(res) || res || { error: 'Empty blackboard response' };
+      }
+      const res = await fetch(`/api/blackboard/${encodeURIComponent(scopeId)}`);
+      return res.json();
+    }
+
+    async function loadBlackboard(scopeId, options = {}) {
+      if (!scopeId) return;
+      const existing = state.blackboardCache.get(scopeId);
+      if (existing?.loading) return;
+      const allTasks = state.snapshot?.tasks || [];
+      const currentSelected = allTasks.find((t) => t.id === state.selectedTaskId) || null;
+      const currentScope = currentSelected
+        ? currentSelected.blackboard_id || currentSelected.blackboard_summary?.scope_id || null
+        : null;
+      const selected =
+        currentScope === scopeId
+          ? currentSelected
+          : allTasks.find((t) => {
+              const sid = t.blackboard_id || t.blackboard_summary?.scope_id || null;
+              return sid === scopeId;
+            }) || null;
+      state.blackboardCache.set(scopeId, {
+        data: existing?.data || null,
+        updatedAt: existing?.updatedAt || null,
+        loading: true,
+        error: null,
+        requestedSummarySig: selected ? summarySignature(selected) : existing?.requestedSummarySig || '',
+      });
+      let nextEntry;
+      try {
+        const data = await fetchBlackboard(scopeId);
+        const error = data && data.error ? String(data.error) : null;
+        nextEntry = {
+          data: data && !data.error ? data : existing?.data || null,
+          updatedAt: Date.now(),
+          loading: false,
+          error,
+          requestedSummarySig: selected ? summarySignature(selected) : existing?.requestedSummarySig || '',
+        };
+      } catch (err) {
+        nextEntry = {
+          data: existing?.data || null,
+          updatedAt: Date.now(),
+          loading: false,
+          error: err?.message || 'Failed to load blackboard',
+          requestedSummarySig: selected ? summarySignature(selected) : existing?.requestedSummarySig || '',
+        };
+      }
+      const prevSerialized = existing?.data ? JSON.stringify(existing.data) : '';
+      const nextSerialized = nextEntry.data ? JSON.stringify(nextEntry.data) : '';
+      state.blackboardCache.set(scopeId, nextEntry);
+      if (options.force && prevSerialized === nextSerialized && !nextEntry.error) return;
+      if (state.inspectorTab === 'blackboard') {
+        const selTask = (state.snapshot?.tasks || []).find((t) => t.id === state.selectedTaskId) || null;
+        const selScope = selTask ? selTask.blackboard_id || selTask.blackboard_summary?.scope_id || null : null;
+        if (selScope === scopeId) renderInspector();
+      }
+    }
+
+    function bbSafeType(type) {
+      const raw = String(type ?? '').toLowerCase();
+      return ['finding', 'contract', 'review', 'blocker'].includes(raw) ? raw : 'finding';
+    }
+
+    function bbTypeLabel(type) {
+      if (type === 'finding') return 'Finding';
+      if (type === 'contract') return 'Contract';
+      if (type === 'review') return 'Review';
+      if (type === 'blocker') return 'Blocker';
+      return 'Finding';
+    }
+
+    function ensureBlackboardLoaded(task, scopeId) {
+      const cached = state.blackboardCache.get(scopeId);
+      if (!cached) {
+        loadBlackboard(scopeId);
+        return null;
+      }
+      if (!cached.data && !cached.loading && !cached.error) {
+        loadBlackboard(scopeId);
+      } else if (cached.data && blackboardNeedsRefresh(task, scopeId)) {
+        loadBlackboard(scopeId);
+      }
+      return cached;
+    }
+
+    function renderBlackboardPanel(task, scopeId) {
+      const cached = ensureBlackboardLoaded(task, scopeId);
+      const data = cached?.data || null;
+      const taskSummary =
+        task.blackboard_summary && typeof task.blackboard_summary === 'object' ? task.blackboard_summary : {};
+      const summary = data?.summary || taskSummary;
+      const entries = Array.isArray(data?.entries) ? data.entries : [];
+      const archived = data ? data.archived === true : taskSummary.archived === true;
+      const totalEntries = Number(summary.total_entries ?? entries.length ?? 0) || 0;
+
+      const openBlockers = entries.filter(
+        (e) => e && e.type === 'blocker' && (e.status ?? 'open') === 'open',
+      );
+      const contracts = entries.filter(
+        (e) => e && e.type === 'contract' && (e.status ?? 'open') !== 'superseded' && (e.status ?? 'open') !== 'resolved',
+      );
+      const hasPins = data
+        ? openBlockers.length > 0 || contracts.length > 0
+        : (Number(taskSummary.open_blockers) || 0) > 0 || (Number(taskSummary.contract_count) || 0) > 0;
+
+      const pinsHtml =
+        hasPins && data
+          ? `
+            ${
+              openBlockers.length > 0
+                ? `
+                  <div class="bb-alert blockers">
+                    <div class="bb-alert-title">Open Blockers · ${esc(openBlockers.length)}</div>
+                    ${openBlockers
+                      .map((e) => {
+                        const sev = String(e.severity || 'warning').toLowerCase();
+                        const sevKey = sev === 'fatal' ? 'fatal' : 'warning';
+                        return `
+                          <div class="bb-pin-item">
+                            <div class="bb-pin-top">
+                              <span class="bb-sev ${sevKey}">${esc(sevKey.toUpperCase())}</span>
+                              <span class="bb-pin-title">${esc(e.title || '')}</span>
+                            </div>
+                            ${e.content ? `<div class="bb-pin-content">${esc(truncateText(e.content, 260))}</div>` : ''}
+                            <div class="bb-pin-meta">${esc(e.stage_id || 'workflow')} · ${esc(e.author || 'worker')}</div>
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+                `
+                : ''
+            }
+            ${
+              contracts.length > 0
+                ? `
+                  <div class="bb-alert contracts">
+                    <div class="bb-alert-title">Contract Changes · ${esc(contracts.length)}</div>
+                    ${contracts
+                      .map((e) => {
+                        const refs = Array.isArray(e.refs) ? e.refs : [];
+                        return `
+                          <div class="bb-pin-item">
+                            <div class="bb-pin-top">
+                              ${e.authority === 'orchestrator' ? '<span class="bb-l0-pill">L0</span>' : ''}
+                              <span class="bb-pin-title">${esc(e.title || '')}</span>
+                            </div>
+                            ${e.content ? `<div class="bb-pin-content">${esc(truncateText(e.content, 260))}</div>` : ''}
+                            ${refs.length > 0 ? `<div class="bb-refs">${refs.map((r) => `<span class="bb-ref">${esc(r)}</span>`).join('')}</div>` : ''}
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+                `
+                : ''
+            }
+          `
+          : '';
+
+      const stageFilter = state.blackboardStageFilter ? String(state.blackboardStageFilter) : null;
+      const stageScoped = stageFilter
+        ? entries.filter((e) => String(e?.stage_id ?? '') === stageFilter)
+        : entries;
+      const typeCounts = { all: stageScoped.length, finding: 0, contract: 0, review: 0, blocker: 0 };
+      for (const e of stageScoped) {
+        if (!e) continue;
+        const t = bbSafeType(e.type);
+        typeCounts[t] += 1;
+      }
+      const activeFilter = ['all', 'finding', 'contract', 'review', 'blocker'].includes(state.blackboardFilter)
+        ? state.blackboardFilter
+        : 'all';
+      const filterDefs = [
+        ['all', 'All'],
+        ['finding', 'Finding'],
+        ['contract', 'Contract'],
+        ['review', 'Review'],
+        ['blocker', 'Blocker'],
+      ];
+      const filterHtml = `
+        <div class="bb-filter-bar">
+          ${filterDefs
+            .map(
+              ([key, label]) =>
+                `<button class="bb-filter-pill${activeFilter === key ? ' active' : ''}" data-bb-filter="${esc(key)}">${esc(label)} (${esc(typeCounts[key])})</button>`,
+            )
+            .join('')}
+          ${
+            stageFilter
+              ? `<span class="bb-stage-chip"><span>Stage: ${esc(stageFilter)}</span><button class="bb-chip-clear" data-clear-stage-filter title="Clear stage filter">×</button></span>`
+              : ''
+          }
+        </div>
+      `;
+
+      const filteredEntries = stageScoped
+        .filter((e) => e && (activeFilter === 'all' || bbSafeType(e.type) === activeFilter))
+        .slice()
+        .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+
+      const feedHtml =
+        filteredEntries.length === 0
+          ? '<div class="bb-empty">No entries matching this filter.</div>'
+          : filteredEntries
+              .map((e) => {
+                const typeKey = bbSafeType(e.type);
+                const severity = String(e.severity ?? '').toLowerCase();
+                const status = String(e.status ?? 'open').toLowerCase();
+                const refs = Array.isArray(e.refs) ? e.refs : [];
+                const byline = `${e.author || 'worker'}${e.stage_id ? ` · ${e.stage_id}` : ''}`;
+                return `
+                  <div class="bb-entry t-${typeKey}">
+                    <div class="bb-entry-head">
+                      <span class="bb-seq">#${esc(e.seq ?? '?')}</span>
+                      <span class="bb-type-pill t-${typeKey}">${esc(bbTypeLabel(typeKey))}</span>
+                      ${severity === 'fatal' ? '<span class="bb-mini-pill fatal">FATAL</span>' : ''}
+                      ${e.authority === 'orchestrator' ? '<span class="bb-mini-pill l0">L0</span>' : ''}
+                      ${status === 'resolved' ? '<span class="bb-mini-pill resolved">RESOLVED</span>' : ''}
+                      <span class="bb-entry-byline" title="${esc(byline)}">${esc(byline)}</span>
+                      <span class="bb-time">${esc(fmtTime(e.created_at))}</span>
+                    </div>
+                    ${e.title ? `<div class="bb-entry-title">${esc(e.title)}</div>` : ''}
+                    ${e.content ? `<div class="bb-entry-content">${esc(e.content)}</div>` : ''}
+                    ${refs.length > 0 ? `<div class="bb-refs">${refs.map((r) => `<span class="bb-ref">${esc(r)}</span>`).join('')}</div>` : ''}
+                  </div>
+                `;
+              })
+              .join('');
+
+      let bodyHtml = '';
+      if (cached?.error && !data) {
+        bodyHtml = `<div class="bb-empty">Unable to load blackboard: ${esc(cached.error)}</div>`;
+      } else if (!data && cached?.loading) {
+        bodyHtml = '<div class="bb-empty">Loading blackboard entries…</div>';
+      } else if (!data) {
+        bodyHtml = '<div class="bb-empty">Loading blackboard entries…</div>';
+      } else {
+        bodyHtml = `${pinsHtml}${filterHtml}<div class="bb-feed">${feedHtml}</div>`;
+      }
+
+      return `
+        <div class="bb-panel">
+          <div class="bb-scope-head">
+            <span class="bb-scope-id">${esc(scopeId)}</span>
+            <span class="bb-head-right">
+              <span class="bb-lifecycle ${archived ? 'archived' : 'live'}">${archived ? 'ARCHIVED · READ-ONLY' : 'LIVE'}</span>
+              <span class="bb-total">${esc(totalEntries)} entries</span>
+            </span>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    }
+
+    function bindBlackboardEvents(host) {
+      host.querySelectorAll('[data-bb-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = btn.getAttribute('data-bb-filter') || 'all';
+          state.blackboardFilter = ['all', 'finding', 'contract', 'review', 'blocker'].includes(next) ? next : 'all';
+          renderInspector();
+        });
+      });
+      const clearStageBtn = host.querySelector('[data-clear-stage-filter]');
+      if (clearStageBtn) {
+        clearStageBtn.addEventListener('click', () => {
+          state.blackboardStageFilter = null;
+          renderInspector();
+        });
+      }
     }
 
     function renderAll() {
       if (!state.snapshot) return;
       renderKpis(state.snapshot);
+      updateMainViewUi(state.snapshot);
       renderTopology(state.snapshot);
+      renderWorkflowView(state.snapshot);
       renderTaskList();
       renderInspector();
     }
@@ -1475,6 +2848,20 @@
       const snap = payload?.snapshot || (payload?.topology && payload?.tasks ? payload : null);
       if (!snap) return false;
       state.snapshot = snap;
+      if (state.inspectorTab === 'blackboard') {
+        const selected = (snap.tasks || []).find((t) => t.id === state.selectedTaskId) || null;
+        const scopeId = selected ? selected.blackboard_id || selected.blackboard_summary?.scope_id || null : null;
+        if (scopeId) {
+          const cached = state.blackboardCache.get(scopeId);
+          if (!cached) {
+            loadBlackboard(scopeId);
+          } else if (cached.data && blackboardNeedsRefresh(selected, scopeId)) {
+            loadBlackboard(scopeId);
+          } else if (!cached.data && !cached.loading && !cached.error) {
+            loadBlackboard(scopeId);
+          }
+        }
+      }
       renderAll();
       return true;
     }
@@ -1528,9 +2915,8 @@
       try {
         const res = await fetch('/api/state');
         const snap = await res.json();
-        state.snapshot = snap;
+        applySnapshotPayload(snap);
         setConnStatus(true, 'LIVE');
-        renderAll();
       } catch {
         setConnStatus(false, 'OFFLINE');
       }
@@ -1546,12 +2932,22 @@
     }
 
     // Wire UI controls
-    $('filterTabs').querySelectorAll('.tab').forEach((btn) => {
+    $('filterTabs').querySelectorAll('.tab, .filter-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
-        $('filterTabs').querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+        $('filterTabs').querySelectorAll('.tab, .filter-tab').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         state.filter = btn.getAttribute('data-filter');
         renderTaskList();
+      });
+    });
+
+    document.querySelectorAll('[data-main-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const view = btn.getAttribute('data-main-view') === 'workflow' ? 'workflow' : 'topology';
+        state.mainView = view;
+        state.mainViewPinnedByUser = true;
+        if (state.snapshot) renderAll();
+        else updateMainViewUi(state.snapshot);
       });
     });
 
@@ -1577,6 +2973,17 @@
       });
     }, 500);
 
+    // Gentle blackboard refresh only while viewing a non-archived stream
+    setInterval(() => {
+      if (state.inspectorTab !== 'blackboard') return;
+      const task = (state.snapshot?.tasks || []).find((t) => t.id === state.selectedTaskId) || null;
+      const scopeId = task ? task.blackboard_id || task.blackboard_summary?.scope_id || null : null;
+      if (!scopeId) return;
+      const cached = state.blackboardCache.get(scopeId);
+      if (!cached || cached.data?.archived === true || cached.loading) return;
+      loadBlackboard(scopeId, { force: true }).catch(() => {});
+    }, 2500);
+
     // Connect standalone HTTP SSE stream
     function startHttpMode() {
       transport.mode = 'http';
@@ -1584,9 +2991,8 @@
       const es = new EventSource('/api/events');
       es.addEventListener('snapshot', (ev) => {
         try {
-          state.snapshot = JSON.parse(ev.data);
+          applySnapshotPayload(JSON.parse(ev.data));
           setConnStatus(true, 'LIVE');
-          renderAll();
         } catch {
           // ignore malformed event
         }

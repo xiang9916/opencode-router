@@ -65,13 +65,20 @@ v1.2.0 起，Local 版本可视化看板已接入 **Antigravity 原生 MCP Apps�
   - 对话中调用 `router_dashboard` 工具时也会自动在侧面板展开并刷新；
   - 内嵌视图通过标准 MCP Apps `postMessage` JSON-RPC 桥接直接调用 app-only 工具（`router_dashboard_state`、`router_dashboard_log`、`router_dashboard_clear`），无需放行外部域名 CSP，并自动适配 Antigravity Light/Dark 主题。
 - **独立浏览器端口兼容**：启动 `scripts/router_mcp.mjs` 时仍会自动拉起本地 HTTP + SSE 看板服务（如端口已被已有看板实例占用则自动复用；被其他服务占用则回退到随机空闲端口）。也可单独运行：`node scripts/router_dashboard.mjs --port 4098`。
-- **动态委派拓扑图（SVG 实时动画）**：直观展示 `L0 Orchestrator` → `L1 Explore` / `L2 Coder` / `Direct Shell` → `Fallback 1..N` 节点与连线；执行中的任务会在节点上闪烁 `LIVE` 徽标并在对应连线上呈现流动粒子动画；点击任意节点即可按该层过滤任务。
-- **实时任务列表与详情面板**：按状态/工具/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志。
-- **MCP 管理工具**：`router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`，并附带 `ui://opencode-router/dashboard.html` 视图），`router_status` 亦会直接返回看板状态、MCP App URI 与 HTTP URL。
+- **动态委派拓扑与工作流阶段视图（纯只读）**：主视图支持在「会话拓扑」与「工作流阶段图」间清晰切换/联动，直观展示工作流阶段推进、并行分支泳道、条件跳过、返工标记、执行状态与各阶段耗时。
+- **黑板信息流面板与历史回溯（纯只读）**：选中任意工作流或并行 Swarm 批次（含已归档的历史任务）时，右侧详情区实时呈现关联的作用域黑板流，支持按 **发现 / 契约 / 评审 / 阻塞** 四类快速筛选，并在顶部置顶高亮阻塞告警与接口/契约变更；所有新视图严守极简克制、纯只读定位，不添加人工干预控制按钮。
+- **实时任务列表与详情面板**：按状态/工具（含 `Workflow`）/关键词过滤，实时刷新执行耗时，点击任务可查看完整层级尝试链（Attempt Chain）、修改文件与 `git diff --stat`、验证错误及一键加载完整原始日志。
+- **MCP 管理工具**：`router_dashboard` 工具（支持 `status` / `start` / `stop` / `url`，并附带 `ui://opencode-router/dashboard.html` 视图），内部 app-only 只读桥接含 `router_dashboard_state`、`router_dashboard_log`、`router_dashboard_blackboard`、`router_dashboard_clear`。
+
+## v1.5.0 Workflow 主导 + 作用域黑板协同
+
+- **主控主导的动态工作流（`route_workflow` / `opencode-router workflow`）**：支持一次性编排顺序/DAG/并行分支多阶段任务流（自由组合 `explore` / `implement` / `verify` / `review` / `swarm`）、声明式 `when` 条件分支以及受控 `implement -> verify -> review` 返工闭环；中间冗长日志在工作流内部过滤，仅在完成、熔断或遇到必须由主控拍板的阻塞点（`paused_for_orchestrator`）时返回精简上下文。
+- **克制防死循环与原位续跑**：单阶段验证修复上限 2 轮、评审 `BLOCK` 自动返工默认 1 轮、工作流总返工上限 3 轮（`router-config.json` 的 `workflow` 字段可热配）；并行分支遇致命阻塞时保留无依赖在跑分支成果并跳过受影响下游，主控写入裁决后支持按同一 `workflow_id` 原位续跑。完整继承免费/付费并发路由、写锁与 Worktree 隔离、150s 自动后台化及跨进程 `wait` / `cancel` / 恢复能力。
+- **任务级作用域黑板（`router_blackboard` / `opencode-router blackboard`）**：为每次工作流和独立并行 Swarm 批次自动分配独立隔离黑板，记录四类精简结构化条目（`finding` 发现、`contract` 契约变更、`review` 评审意见、`blocker` 阻塞告警）；主控条目具最高权威（`orchestrator`），子代理仅用于信息互通、严禁调度或互拉子任务；任务终态自动归档为严格只读供看板回溯。
 
 ## v1.4.0 可靠性与异步特性
 
-- **异步任务句柄（防 3 分钟 MCP 超时）**：`route_explore` / `route_implement` / `route_swarm` / `route_review`（CLI：`explore` / `implement` / `swarm` / `review`）支持 `async: true` / `--async`，立即返回 `status: "running"` 与 `task_id`。用 `route_wait` / `wait`（`--task-id`、`--wait-sec`，默认 30s、上限 120s）等待或轮询进度（超时不取消任务），用 `route_cancel` / `cancel` 取消任务并回收 MCP 中止/取消信号与子进程组。
+- **异步任务句柄（防 3 分钟 MCP 超时）**：`route_explore` / `route_implement` / `route_swarm` / `route_review` / `route_workflow`（CLI：`explore` / `implement` / `swarm` / `review` / `workflow`）支持 `async: true` / `--async`，立即返回 `status: "running"` 与 `task_id`。用 `route_wait` / `wait`（`--task-id`、`--wait-sec`，默认 30s、上限 120s）等待或轮询进度（超时不取消任务），用 `route_cancel` / `cancel` 取消任务并回收 MCP 中止/取消信号与子进程组。
 - **历史任务恢复**：`router_task` / `task` 按 `task_id` 查询持久化状态、摘要、`session_id`、`log_path`、进度与修改文件；`router_recent_tasks` / `recent-tasks`（`limit` / `status` / `tool`）列出最近任务，断连或跨进程后可恢复结果。
 - **写锁排队快速失败**：写锁等待默认 15s（`concurrency.write_queue_timeout_sec`，可用 `--queue-timeout-sec` 覆盖），超时直接返回 `status: "busy"` 与 `busy_holders`，不无限阻塞。
 - **同步时间预算**：同步调用默认 150s deadline（`sync_deadline_sec`，可用 `--deadline-sec` 覆盖），避免超过 MCP 客户端超时；`--async` 任务不受同步预算限制。
@@ -115,14 +122,16 @@ opencode-router/
 ├── plugin.json                             # Antigravity 本地插件清单
 ├── hooks.json                              # 本地插件强制路由 PreToolUse / SessionStart Hook
 ├── mcp_config.json                         # MCP 服务注册模板（使用 ${PLUGIN_ROOT}）
-├── router-config.json                      # 四层模型 / 强制策略 / 看板端口 / 日志目录（热加载）
+├── router-config.json                      # 四层模型 / 工作流与黑板护栏 / 强制策略 / 看板端口（热加载）
 ├── assets/
 │   ├── logo.svg                            # 插件图标
-│   └── dashboard.html                      # 本地插件可视化看板前端（动态拓扑 + 任务列表）
+│   └── dashboard.html                      # 本地插件可视化看板前端（拓扑 + 工作流阶段 + 黑板流）
 ├── scripts/
 │   ├── router_core.mjs                     # 核心逻辑（可注入依赖的 createRouter）
+│   ├── router_blackboard.mjs               # 任务级作用域黑板存储、并发锁、归档与冲突检测
+│   ├── router_workflow.mjs                 # 主控主导动态工作流引擎（DAG / 并行 / 条件 / 受控返工 / 续跑）
 │   ├── router_state.mjs                    # 实时任务状态存储与动态拓扑图构建
-│   ├── router_dashboard.mjs                # 本地插件 HTTP + SSE 看板服务
+│   ├── router_dashboard.mjs                # 本地插件 HTTP + SSE 看板服务（含只读黑板端点）
 │   ├── enforce_routing_hook.mjs            # Local/Remote 通用强制路由 Hook 脚本
 │   ├── router_mcp.mjs                      # MCP Stdio JSON-RPC 服务（本地插件入口）
 │   ├── router_cli.mjs                      # 零依赖 CLI（Remote Agents 入口）
@@ -135,9 +144,11 @@ opencode-router/
 ├── rules/AGENTS.md                         # 本地插件 L0 强制路由规则
 ├── skills/hierarchical-route/SKILL.md      # 本地插件 /hierarchical-route 强制四步 SOP
 └── tests/
+    ├── router_blackboard.test.mjs          # 作用域黑板并发/权限/归档/冲突单元测试
+    ├── router_workflow.test.mjs            # 动态工作流 DAG/并行阻塞/返工熔断/续跑单元测试
     ├── router_core.test.mjs                # 核心 + MCP 单元测试
     ├── router_remote.test.mjs              # Remote CLI / Skill 包 / 安装脚本测试
-    └── router_upgrade.test.mjs             # 强制路由 Hook + 动态拓扑看板测试
+    └── router_upgrade.test.mjs             # 强制路由 Hook + 动态拓扑/工作流/黑板看板测试
 ```
 
 ## 接入本地 Antigravity 插件（App / CLI / IDE / Remote Control）
@@ -150,7 +161,7 @@ opencode-router/
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | node scripts/router_mcp.mjs
 ```
 
-MCP 工具共 5 个：`route_explore`、`route_implement`、`route_verify`、`router_status`、`router_dashboard`。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
+MCP 核心工具涵盖 `route_explore`、`route_implement`、`route_verify`、`route_swarm`、`route_review`、`route_workflow`、`router_blackboard`、`route_wait`、`route_cancel`、`router_task`、`router_recent_tasks`、`router_status`、`router_dashboard`（以及 app-only 看板桥接工具）。协议响应全部走 stdout 单行 JSON，调试日志只写 stderr（设置 `OPENCODE_ROUTER_DEBUG=1` 可打开）。
 
 ## 热编辑 `router-config.json`
 

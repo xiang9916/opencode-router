@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { createRouter } from './router_core.mjs';
 import { createDashboardServer, DASHBOARD_RESOURCE_URI } from './router_dashboard.mjs';
 
-const SERVER_INFO = { name: 'opencode-router', version: '1.4.0' };
+const SERVER_INFO = { name: 'opencode-router', version: '1.5.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const MCP_UI_EXTENSION = 'io.modelcontextprotocol/ui';
@@ -310,8 +310,118 @@ const TOOLS = [
           minimum: 1,
           description: '可选：等待并发/队列槽位的最大时间（秒）',
         },
+        blackboard_enabled: {
+          type: 'boolean',
+          description: 'Enable isolated task-scoped blackboard for this swarm batch (default true).',
+        },
+        initial_blackboard: {
+          type: 'array',
+          description: 'Optional initial L0 authoritative blackboard entries (e.g. contracts/constraints).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['finding', 'contract', 'review', 'blocker'] },
+              severity: { type: 'string', enum: ['info', 'warning', 'fatal'] },
+              title: { type: 'string' },
+              content: { type: 'string' },
+              refs: { type: 'array', items: { type: 'string' } },
+              contract_key: { type: 'string' },
+            },
+            required: ['type', 'title', 'content'],
+            additionalProperties: false,
+          },
+        },
       },
       required: ['mode', 'shared_sop', 'tasks'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'route_workflow',
+    description:
+      'Orchestrator-led multi-stage dynamic workflow (sequential, DAG depends_on, parallel branches, declarative when conditions, bounded implement -> verify -> review rework loops, parallel blocker pause, in-place resume) with automatic isolated scoped blackboard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        goal: { type: 'string' },
+        workspace_dir: { type: 'string' },
+        stages: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        initial_blackboard: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        max_total_reworks: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 20,
+        },
+        prefer_paid: { type: 'boolean' },
+        async: { type: 'boolean' },
+        deadline_sec: {
+          type: 'number',
+          minimum: 0,
+        },
+        resume: { type: 'boolean' },
+        workflow_id: { type: 'string' },
+        decisions: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        resolve_blocker_ids: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        resolve_all_blockers: { type: 'boolean' },
+        stage_overrides: { type: 'object' },
+        retry_paused_stages: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'router_blackboard',
+    description:
+      'Read, list, or post L0 orchestrator authoritative entries / resolve blockers on a task-scoped blackboard (read-only once archived; never dispatches tasks).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['read', 'write', 'resolve', 'list'],
+        },
+        scope_id: { type: 'string' },
+        type: {
+          type: 'string',
+          enum: ['finding', 'contract', 'review', 'blocker'],
+        },
+        severity: {
+          type: 'string',
+          enum: ['info', 'warning', 'fatal'],
+        },
+        status: {
+          type: 'string',
+          enum: ['open', 'resolved', 'superseded'],
+        },
+        stage_id: { type: 'string' },
+        authority: {
+          type: 'string',
+          enum: ['orchestrator', 'worker'],
+        },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+        },
+        contract_key: { type: 'string' },
+        resolves_entry_id: { type: 'string' },
+        entry_id: { type: 'string' },
+        decision_entry_id: { type: 'string' },
+      },
       additionalProperties: false,
     },
   },
@@ -543,6 +653,30 @@ const TOOLS = [
     },
   },
   {
+    name: 'router_dashboard_blackboard',
+    description: 'Internal MCP App helper: fetch a read-only blackboard snapshot for a task scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope_id: {
+          type: 'string',
+          description: 'Blackboard scope ID',
+        },
+        type: {
+          type: 'string',
+          enum: ['finding', 'contract', 'review', 'blocker'],
+        },
+      },
+      required: ['scope_id'],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
     name: 'router_dashboard_clear',
     description: 'Internal MCP App helper: clear completed delegation tasks and return the refreshed snapshot.',
     inputSchema: {
@@ -603,6 +737,10 @@ async function dispatchTool(name, args, callOptions = {}) {
       return { text: await router.routeVerify(args, callOptions) };
     case 'route_swarm':
       return { text: await router.routeSwarm(args, callOptions) };
+    case 'route_workflow':
+      return { text: await router.routeWorkflow(args, callOptions) };
+    case 'router_blackboard':
+      return { text: await router.routerBlackboard(args) };
     case 'route_review':
       return { text: await router.routeReview(args, callOptions) };
     case 'route_wait':
@@ -661,6 +799,13 @@ async function dispatchTool(name, args, callOptions = {}) {
         text: logResult,
         structuredContent: logResult,
       };
+    }
+    case 'router_dashboard_blackboard': {
+      const result = await dashboard.getBlackboard(args.scope_id, { type: args.type });
+      if (result.statusCode !== 200) {
+        return { text: { ok: false, statusCode: result.statusCode, error: result.error }, isError: true };
+      }
+      return { text: result.data };
     }
     case 'router_dashboard_clear': {
       const snapshot = dashboard.clearCompleted();
@@ -806,7 +951,7 @@ async function handleMessage(msg) {
       try {
         const dispatched = await dispatchTool(name, args, callOptions);
         if (controller.signal.aborted) return null;
-        return toolResult(id, dispatched.text, false, dispatched.structuredContent);
+        return toolResult(id, dispatched.text, Boolean(dispatched.isError), dispatched.structuredContent);
       } catch (err) {
         if (controller.signal.aborted) return null;
         debugLog('tools/call failed', name, err?.stack || String(err));

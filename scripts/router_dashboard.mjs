@@ -16,18 +16,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter, loadConfig, PLUGIN_ROOT } from './router_core.mjs';
 import { createStateStore, STATE_FILENAME } from './router_state.mjs';
+import {
+  createBlackboardStore,
+  sanitizeScopeId,
+  isInsideDir,
+  summarizeBlackboard,
+  BLACKBOARD_TYPES,
+} from './router_blackboard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 export const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, 'assets', 'dashboard.html');
 export const DASHBOARD_RESOURCE_URI = 'ui://opencode-router/dashboard.html';
-const VERSION = '1.3.0';
+const VERSION = '1.5.0';
 const MAX_LOG_PREVIEW_BYTES = 64 * 1024;
-
-function isInsideDir(targetPath, dirPath) {
-  if (!targetPath || !dirPath) return false;
-  const rel = path.relative(path.resolve(dirPath), path.resolve(targetPath));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
 
 function probeExistingDashboard(host, port, timeoutMs = 600) {
   return new Promise((resolve) => {
@@ -41,7 +42,15 @@ function probeExistingDashboard(host, port, timeoutMs = 600) {
         res.on('end', () => {
           try {
             const parsed = JSON.parse(body);
-            resolve(Boolean(parsed?.ok && parsed?.service === 'opencode-router-dashboard'));
+            resolve(
+              Boolean(
+                parsed?.ok &&
+                  parsed?.service === 'opencode-router-dashboard' &&
+                  parsed?.version === VERSION &&
+                  Array.isArray(parsed?.capabilities) &&
+                  parsed.capabilities.includes('blackboard'),
+              ),
+            );
           } catch {
             resolve(false);
           }
@@ -57,7 +66,7 @@ function probeExistingDashboard(host, port, timeoutMs = 600) {
 }
 
 function readLogPreview(logPath, logDir) {
-  if (!logPath || !isInsideDir(logPath, logDir)) {
+  if (!logPath || !isInsideDir(logDir, logPath)) {
     return { error: 'Log path is outside configured log_dir', status: 403 };
   }
   if (!fs.existsSync(logPath)) {
@@ -92,6 +101,8 @@ export function createDashboardServer(options = {}) {
   const configPath = options.configPath || options.router?.configPath;
   const router = options.router || null;
   const stateStore = options.stateStore || router?.stateStore || createStateStore({ persist: true });
+  let blackboardStore = options.blackboardStore || router?.blackboardStore || null;
+  let syncedBlackboardLogDir = null;
 
   let server = null;
   let running = false;
@@ -101,14 +112,30 @@ export function createDashboardServer(options = {}) {
   let boundUrl = null;
   let pollTimer = null;
   let lastDiskMtimeMs = 0;
+  let lastBlackboardMtimeMs = 0;
 
   /** @type {Set<http.ServerResponse>} */
   const sseClients = new Set();
+
+  function ensureBlackboardStore(logDir) {
+    if (!blackboardStore) {
+      blackboardStore = createBlackboardStore({ logDir });
+    }
+    const resolved = path.resolve(String(logDir ?? ''));
+    if (syncedBlackboardLogDir !== resolved) {
+      if (typeof blackboardStore.setLogDir === 'function') {
+        blackboardStore.setLogDir(resolved);
+      }
+      syncedBlackboardLogDir = resolved;
+    }
+    return blackboardStore;
+  }
 
   function safeLoadConfig() {
     try {
       const cfg = router ? router.loadConfig() : loadConfig(configPath);
       stateStore.setLogDir(cfg.log_dir);
+      ensureBlackboardStore(cfg.log_dir);
       return cfg;
     } catch {
       return {
@@ -183,6 +210,7 @@ export function createDashboardServer(options = {}) {
         ok: true,
         service: 'opencode-router-dashboard',
         version: VERSION,
+        capabilities: ['topology', 'workflow', 'blackboard'],
         pid: process.pid,
         url: boundUrl,
       });
@@ -221,8 +249,37 @@ export function createDashboardServer(options = {}) {
       return;
     }
 
+    if (req.method === 'GET' && pathname.startsWith('/api/blackboard/')) {
+      let scopeId;
+      try {
+        scopeId = decodeURIComponent(pathname.slice('/api/blackboard/'.length));
+      } catch {
+        sendJson(res, 400, { error: 'Invalid scope_id encoding' });
+        return;
+      }
+      const type = urlObj.searchParams.get('type');
+      readBlackboardScope(scopeId, { type })
+        .then((result) => {
+          if (result.error) {
+            sendJson(res, result.statusCode, { error: result.error });
+            return;
+          }
+          sendJson(res, result.statusCode, result.data);
+        })
+        .catch((err) => {
+          sendJson(res, 500, { error: err?.message || 'Failed to read blackboard scope' });
+        });
+      return;
+    }
+
     if (req.method === 'GET' && pathname.startsWith('/api/logs/')) {
-      const taskId = decodeURIComponent(pathname.slice('/api/logs/'.length));
+      let taskId;
+      try {
+        taskId = decodeURIComponent(pathname.slice('/api/logs/'.length));
+      } catch {
+        sendJson(res, 400, { error: 'Invalid taskId encoding' });
+        return;
+      }
       const logResult = getTaskLog(taskId);
       if (logResult.error) {
         sendJson(res, logResult.status || 404, { error: logResult.error });
@@ -247,15 +304,26 @@ export function createDashboardServer(options = {}) {
       if (sseClients.size === 0) return;
       const cfg = safeLoadConfig();
       const stateFile = path.join(cfg.log_dir, STATE_FILENAME);
+      let changed = false;
       try {
         const stat = fs.statSync(stateFile);
         if (stat.mtimeMs > lastDiskMtimeMs) {
           lastDiskMtimeMs = stat.mtimeMs;
-          broadcastSnapshot();
+          changed = true;
         }
       } catch {
         // state file does not exist yet
       }
+      try {
+        const stat = fs.statSync(path.join(cfg.log_dir, 'blackboards'));
+        if (stat.mtimeMs > lastBlackboardMtimeMs) {
+          lastBlackboardMtimeMs = stat.mtimeMs;
+          changed = true;
+        }
+      } catch {
+        // blackboards dir does not exist yet
+      }
+      if (changed) broadcastSnapshot();
     }, 1500);
     if (pollTimer.unref) pollTimer.unref();
   }
@@ -386,6 +454,65 @@ export function createDashboardServer(options = {}) {
     return buildSnapshot();
   }
 
+  async function readBlackboardScope(scopeId, filter = {}) {
+    let cleanId;
+    try {
+      cleanId = sanitizeScopeId(scopeId);
+    } catch {
+      return { error: 'Invalid scope_id', statusCode: 400 };
+    }
+    const cfg = safeLoadConfig();
+    const store = ensureBlackboardStore(cfg.log_dir);
+    const f = filter && typeof filter === 'object' ? filter : {};
+    let typeFilter = null;
+    if (f.type !== undefined && f.type !== null) {
+      const normalized = String(f.type).trim().toLowerCase();
+      if (!BLACKBOARD_TYPES.includes(normalized)) {
+        return {
+          error: `Invalid blackboard type "${f.type}" (allowed: ${BLACKBOARD_TYPES.join(', ')})`,
+          statusCode: 400,
+        };
+      }
+      typeFilter = normalized;
+    }
+    let scope;
+    try {
+      scope = await store.getScope(cleanId);
+    } catch (err) {
+      if (err && err.code === 'INVALID_SCOPE_ID') {
+        return { error: 'Invalid scope_id', statusCode: 400 };
+      }
+      throw err;
+    }
+    if (!scope) {
+      return { error: 'Blackboard scope not found', statusCode: 404 };
+    }
+    const allEntries = Array.isArray(scope.entries) ? scope.entries : [];
+    const filteredEntries = typeFilter
+      ? allEntries.filter((entry) => entry && entry.type === typeFilter)
+      : allEntries;
+    return {
+      statusCode: 200,
+      data: {
+        scope_id: scope.scope_id,
+        parent_task_id: scope.parent_task_id,
+        scope_kind: scope.scope_kind,
+        title: scope.title,
+        workspace_dir: scope.workspace_dir,
+        archived: Boolean(scope.archived),
+        archived_at: scope.archived_at || null,
+        created_at: scope.created_at,
+        updated_at: scope.updated_at,
+        summary: summarizeBlackboard(scope),
+        entries: filteredEntries,
+      },
+    };
+  }
+
+  function getBlackboard(scopeId, filter = {}) {
+    return readBlackboardScope(scopeId, filter);
+  }
+
   function getInfo() {
     const tasks = stateStore.getTasks();
     const activeCount = tasks.filter((t) => t.status === 'running').length;
@@ -409,6 +536,7 @@ export function createDashboardServer(options = {}) {
     getHtml,
     getTaskLog,
     clearCompleted,
+    getBlackboard,
   };
 }
 

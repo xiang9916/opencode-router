@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "opencode-router",
   "displayName": "OpenCode Hierarchical Router",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/xiang9916/opencode-router",
-  "description": "强制分层路由插件 + 动态会话关联拓扑看板：L0 主控规划验收，通过 PreToolUse Hook 强制卸载代码探索（L1）与编码测试（L2），支持并行分片 Swarm（worker_light 轻模型降级 + Worktree 隔离自动合并）与异构强模型 L3 Critic（默认 glm-5.3#max / 多模态 kimi-k3.1-pro#high）对抗评审，并在 Antigravity 插件面板实时可视化活跃会话关联拓扑。",
+  "description": "强制分层路由插件 + 动态工作流与作用域黑板看板：L0 主控规划验收，通过 PreToolUse Hook 强制卸载探索（L1）与编码测试（L2），支持主控主导的多阶段动态工作流（并行分支、条件流转、受控返工与断点续跑）、任务级隔离黑板（发现/契约/评审/阻塞）、并行分片 Swarm 与异构 L3 Critic 对抗评审，并在 Antigravity 插件面板纯只读实时可视化会话拓扑、工作流阶段与黑板信息流。",
   "suggestedPrompts": [
-    "检查路由状态，确认 OpenCode 服务、并发配置、L3 Critic 与 Swarm 档位。",
-    "打开 router_dashboard，查看动态会话关联拓扑与实时任务详情。",
-    "用 /hierarchical-route 拆解、并行实现并做 L3 Critic 对抗评审。"
+    "检查路由状态，确认 OpenCode 服务、并发配置、工作流/黑板护栏、L3 Critic 与 Swarm 档位。",
+    "打开 router_dashboard，查看动态会话拓扑、工作流阶段推进与任务级黑板信息流。",
+    "用 /hierarchical-route 编排多阶段工作流，结合作用域黑板并行实现并做 L3 Critic 评审。"
   ]
 }

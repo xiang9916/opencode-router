@@ -28,6 +28,14 @@ const RUNTIME_FILES = [
     rel: 'scripts/router_state.mjs',
   },
   {
+    src: 'scripts/router_blackboard.mjs',
+    rel: 'scripts/router_blackboard.mjs',
+  },
+  {
+    src: 'scripts/router_workflow.mjs',
+    rel: 'scripts/router_workflow.mjs',
+  },
+  {
     src: 'scripts/router_cli.mjs',
     rel: 'scripts/router_cli.mjs',
     mode: 0o755,

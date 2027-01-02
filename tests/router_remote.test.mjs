@@ -1182,6 +1182,387 @@ test('router_cli parses --async, --prefer-paid, --profile coder_fast, --deadline
   assert.equal(JSON.parse(out.join('')).task_id, 'impl-async-1');
 });
 
+test('parseCliArgs parses workflow options, plan/plan-file, resume, and rejects invalid invocations', (t) => {
+  const tmp = makeTmpDir(t);
+  const stages = [{ id: 's1', kind: 'explore', question: 'Inspect project' }];
+  const initialBlackboard = [
+    { type: 'contract', title: 'API contract', content: 'Return JSON', contract_key: 'api' },
+  ];
+  const planFile = path.join(tmp, 'plan.json');
+  fs.writeFileSync(
+    planFile,
+    JSON.stringify({
+      stages,
+      title: 'Plan title',
+      goal: 'Plan goal',
+      initial_blackboard: initialBlackboard,
+      max_total_reworks: 2,
+    }),
+    'utf8',
+  );
+
+  const parsed = parseCliArgs([
+    'workflow',
+    '--stages', JSON.stringify(stages),
+    '--title', 'My workflow',
+    '--goal', 'Ship it',
+    '--decisions', JSON.stringify([{ entry_id: 'entry-1', decision: 'allow' }]),
+    '--resolve-blocker', 'blocker-1',
+    '--resolve-blocker', 'blocker-2',
+    '--stage-overrides', JSON.stringify({ s1: { retries: 2 } }),
+    '--max-reworks', '4',
+    '--prefer-paid',
+    '--workspace', '/workspace/project',
+  ]);
+  assert.equal(parsed.command, 'workflow');
+  assert.equal(parsed.tool, 'route_workflow');
+  assert.deepEqual(parsed.input.stages, stages);
+  assert.equal(parsed.input.title, 'My workflow');
+  assert.equal(parsed.input.goal, 'Ship it');
+  assert.deepEqual(parsed.input.decisions, [{ entry_id: 'entry-1', decision: 'allow' }]);
+  assert.deepEqual(parsed.input.resolve_blocker_ids, ['blocker-1', 'blocker-2']);
+  assert.deepEqual(parsed.input.stage_overrides, { s1: { retries: 2 } });
+  assert.equal(parsed.input.max_total_reworks, 4);
+  assert.equal(parsed.input.prefer_paid, true);
+  assert.equal(parsed.input.workspace_dir, '/workspace/project');
+
+  const parsedPlan = parseCliArgs([
+    'wf',
+    '--plan',
+    JSON.stringify({ stages, title: 'Inline plan', goal: 'Inline goal', max_total_reworks: 1 }),
+  ]);
+  assert.equal(parsedPlan.command, 'workflow');
+  assert.deepEqual(parsedPlan.input.stages, stages);
+  assert.equal(parsedPlan.input.title, 'Inline plan');
+  assert.equal(parsedPlan.input.goal, 'Inline goal');
+  assert.equal(parsedPlan.input.max_total_reworks, 1);
+
+  const parsedPlanFile = parseCliArgs([
+    'route_workflow',
+    '--plan-file', planFile,
+    '--title', 'Override title',
+  ]);
+  assert.equal(parsedPlanFile.command, 'workflow');
+  assert.deepEqual(parsedPlanFile.input.stages, stages);
+  assert.equal(parsedPlanFile.input.title, 'Override title');
+  assert.equal(parsedPlanFile.input.goal, 'Plan goal');
+  assert.deepEqual(parsedPlanFile.input.initial_blackboard, initialBlackboard);
+  assert.equal(parsedPlanFile.input.max_total_reworks, 2);
+
+  const parsedResume = parseCliArgs([
+    'workflow',
+    '--resume',
+    '--workflow-id', 'wf_paused_1',
+    '--decisions', JSON.stringify({ decision: 'continue' }),
+  ]);
+  assert.equal(parsedResume.input.resume, true);
+  assert.equal(parsedResume.input.workflow_id, 'wf_paused_1');
+  assert.deepEqual(parsedResume.input.decisions, { decision: 'continue' });
+});
+
+test('runCli workflow validates missing stages/resume workflow-id with exit 2 and exits 0 on paused_for_orchestrator', async () => {
+  const invalidStages = await runCli(['workflow'], captureDeps().deps);
+  assert.equal(invalidStages, 2);
+  const invalidStagesNoPlan = await runCli(['workflow', '--title', 'No stages'], captureDeps().deps);
+  assert.equal(invalidStagesNoPlan, 2);
+  const invalidResume = await runCli(['workflow', '--resume'], captureDeps().deps);
+  assert.equal(invalidResume, 2);
+  const invalidResumeWithId = captureDeps();
+  const invalidResumeWithIdCode = await runCli(
+    ['workflow', '--resume', '--workflow-id', '  '],
+    invalidResumeWithId.deps,
+  );
+  assert.equal(invalidResumeWithIdCode, 2);
+  assert.match(invalidResumeWithId.stderrText(), /--workflow-id/);
+
+  const calls = [];
+  const router = {
+    async routeWorkflow(input, callOptions) {
+      calls.push({ input, callOptions });
+      if (input.resume === true) {
+        return { status: 'paused_for_orchestrator', workflow_id: input.workflow_id };
+      }
+      return { status: 'completed', workflow_id: 'wf_new_1' };
+    },
+  };
+
+  const stages = [{ id: 's1', kind: 'explore', question: 'Inspect project' }];
+  const out1 = [];
+  const code1 = await runCli(
+    [
+      'workflow',
+      '--stages', JSON.stringify(stages),
+      '--title', 'Dispatch workflow',
+      '--workspace', '/ws',
+      '--compact',
+    ],
+    { router, stdout: out1 },
+  );
+  assert.equal(code1, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].input.title, 'Dispatch workflow');
+  assert.deepEqual(calls[0].input.stages, stages);
+  assert.equal(JSON.parse(out1.join('')).status, 'completed');
+
+  const out2 = [];
+  const code2 = await runCli(
+    [
+      'workflow',
+      '--resume',
+      '--workflow-id', 'wf_paused_1',
+      '--decisions', JSON.stringify([{ entry_id: 'e1', decision: 'allow' }]),
+      '--resolve-blocker', 'blocker-1',
+      '--stage-overrides', JSON.stringify({ s2: { retries: 1 } }),
+      '--prefer-paid',
+      '--compact',
+    ],
+    { router, stdout: out2 },
+  );
+  assert.equal(code2, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].input.resume, true);
+  assert.equal(calls[1].input.workflow_id, 'wf_paused_1');
+  assert.deepEqual(calls[1].input.decisions, [{ entry_id: 'e1', decision: 'allow' }]);
+  assert.deepEqual(calls[1].input.resolve_blocker_ids, ['blocker-1']);
+  assert.deepEqual(calls[1].input.stage_overrides, { s2: { retries: 1 } });
+  assert.equal(calls[1].input.prefer_paid, true);
+  assert.equal(JSON.parse(out2.join('')).status, 'paused_for_orchestrator');
+});
+
+test('parseCliArgs parses blackboard actions, defaults, filters, writes, and resolve', () => {
+  const defaultList = parseCliArgs(['blackboard']);
+  assert.equal(defaultList.command, 'blackboard');
+  assert.equal(defaultList.tool, 'router_blackboard');
+  assert.equal(defaultList.input.action, 'list');
+
+  const explicitList = parseCliArgs(['bb', '--list']);
+  assert.equal(explicitList.command, 'blackboard');
+  assert.equal(explicitList.input.action, 'list');
+
+  const scopeDefaultRead = parseCliArgs(['router_blackboard', '--scope-id', 'scope-1']);
+  assert.equal(scopeDefaultRead.command, 'blackboard');
+  assert.equal(scopeDefaultRead.input.action, 'read');
+  assert.equal(scopeDefaultRead.input.scope_id, 'scope-1');
+
+  const readWithType = parseCliArgs([
+    'blackboard',
+    '--scope-id', 'scope-1',
+    '--type', 'blocker',
+  ]);
+  assert.equal(readWithType.input.action, 'read');
+  assert.equal(readWithType.input.type, 'blocker');
+
+  const writeParsed = parseCliArgs([
+    'blackboard',
+    '--scope-id', 'scope-1',
+    '--write',
+    '--type', 'blocker',
+    '--title', 'Blocked on API',
+    '--content', 'Confirm v2 contract',
+    '--refs', 'src/a.mjs, src/b.mjs',
+    '--contract-key', 'api.v2',
+    '--resolves', 'entry-0',
+  ]);
+  assert.equal(writeParsed.input.action, 'write');
+  assert.equal(writeParsed.input.scope_id, 'scope-1');
+  assert.equal(writeParsed.input.type, 'blocker');
+  assert.equal(writeParsed.input.title, 'Blocked on API');
+  assert.equal(writeParsed.input.content, 'Confirm v2 contract');
+  assert.deepEqual(writeParsed.input.refs, ['src/a.mjs', 'src/b.mjs']);
+  assert.equal(writeParsed.input.contract_key, 'api.v2');
+  assert.equal(writeParsed.input.resolves_entry_id, 'entry-0');
+
+  const resolveParsed = parseCliArgs([
+    'blackboard',
+    '--scope-id', 'scope-1',
+    '--resolve', 'entry-42',
+  ]);
+  assert.equal(resolveParsed.input.action, 'resolve');
+  assert.equal(resolveParsed.input.scope_id, 'scope-1');
+  assert.equal(resolveParsed.input.entry_id, 'entry-42');
+});
+
+test('runCli blackboard validates required args with exit 2 and dispatches all actions', async () => {
+  for (const argv of [
+    ['blackboard', '--write'],
+    ['blackboard', '--write', '--scope-id', 's1', '--type', 'finding', '--title', 'T'],
+    ['blackboard', '--resolve', 'entry-1'],
+    ['blackboard', '--scope-id', 's1', '--resolve'],
+  ]) {
+    const code = await runCli(argv, captureDeps().deps);
+    assert.equal(code, 2, `expected exit 2 for ${argv.join(' ')}`);
+  }
+
+  const calls = [];
+  const router = {
+    async routerBlackboard(input) {
+      calls.push(input);
+      return { status: 'ok', action: input.action, echoed: input };
+    },
+  };
+
+  const cases = [
+    [
+      ['blackboard', '--list', '--compact'],
+      { action: 'list' },
+    ],
+    [
+      ['blackboard', '--scope-id', 'scope-1', '--type', 'blocker', '--compact'],
+      { scope_id: 'scope-1', action: 'read', type: 'blocker' },
+    ],
+    [
+      [
+        'blackboard',
+        '--scope-id', 'scope-1',
+        '--write',
+        '--type', 'blocker',
+        '--title', 'Blocked',
+        '--content', 'Need decision',
+        '--refs', 'a.mjs,b.mjs',
+        '--contract-key', 'api.key',
+        '--resolves', 'entry-1',
+        '--compact',
+      ],
+      {
+        scope_id: 'scope-1',
+        action: 'write',
+        type: 'blocker',
+        title: 'Blocked',
+        content: 'Need decision',
+        refs: ['a.mjs', 'b.mjs'],
+        contract_key: 'api.key',
+        resolves_entry_id: 'entry-1',
+      },
+    ],
+    [
+      ['blackboard', '--scope-id', 'scope-1', '--resolve', 'entry-2', '--compact'],
+      { scope_id: 'scope-1', action: 'resolve', entry_id: 'entry-2' },
+    ],
+  ];
+
+  for (const [argv, expected] of cases) {
+    const out = [];
+    const code = await runCli(argv, { router, stdout: out });
+    assert.equal(code, 0, `blackboard dispatch failed for ${argv.join(' ')}`);
+    const output = JSON.parse(out.join(''));
+    assert.equal(output.status, 'ok');
+    assert.deepEqual(output.echoed, expected);
+  }
+  assert.equal(calls.length, cases.length);
+});
+
+test('parseCliArgs and runCli handle swarm --no-blackboard and initial blackboard flags', async (t) => {
+  const tmp = makeTmpDir(t);
+  const initialEntries = [
+    { type: 'contract', title: 'API shape', content: 'Return JSON', contract_key: 'api' },
+  ];
+  const initialFile = path.join(tmp, 'initial-blackboard.json');
+  fs.writeFileSync(initialFile, JSON.stringify(initialEntries), 'utf8');
+
+  const noBlackboard = parseCliArgs([
+    'swarm',
+    '--mode', 'readonly',
+    '--shared-sop', 'Audit targets',
+    '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+    '--no-blackboard',
+  ]);
+  assert.equal(noBlackboard.input.blackboard_enabled, false);
+  assert.equal('initial_blackboard' in noBlackboard.input, false);
+
+  const inlineBlackboard = parseCliArgs([
+    'swarm',
+    '--mode', 'readonly',
+    '--shared-sop', 'Audit targets',
+    '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+    '--initial-blackboard', JSON.stringify(initialEntries),
+  ]);
+  assert.deepEqual(inlineBlackboard.input.initial_blackboard, initialEntries);
+
+  const fileBlackboard = parseCliArgs([
+    'swarm',
+    '--mode', 'write',
+    '--shared-sop', 'Update exports',
+    '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+    '--initial-blackboard-file', initialFile,
+  ]);
+  assert.deepEqual(fileBlackboard.input.initial_blackboard, initialEntries);
+
+  const calls = [];
+  const router = {
+    async routeSwarm(input) {
+      calls.push(input);
+      return { status: 'ok' };
+    },
+  };
+  const out = [];
+  const code = await runCli(
+    [
+      'swarm',
+      '--mode', 'write',
+      '--shared-sop', 'Update exports',
+      '--tasks', '[{"id":"s1","target":"a.mjs"}]',
+      '--no-blackboard',
+      '--initial-blackboard-file', initialFile,
+      '--compact',
+    ],
+    { router, stdout: out },
+  );
+  assert.equal(code, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].blackboard_enabled, false);
+  assert.deepEqual(calls[0].initial_blackboard, initialEntries);
+});
+
+test('install-remote.sh copies workflow and blackboard scripts to skill and global fallback but excludes local-only dashboard/MCP files', (t) => {
+  const home = makeTmpDir(t, 'opencode-router-home-');
+  const target = makeTmpDir(t, 'opencode-router-target-');
+  const result = runInstall(home, target, ['--skill-only']);
+  assertSucceeded(result, 'isolated install for workflow/blackboard scripts');
+
+  const skillRoot = path.join(target, '.agents', 'skills', 'opencode-router');
+  const skillScripts = path.join(skillRoot, 'scripts');
+  const globalScripts = path.join(home, '.opencode-router', 'scripts');
+
+  for (const name of ['router_blackboard.mjs', 'router_workflow.mjs']) {
+    const sourceContent = fs.readFileSync(path.join(ROOT, 'scripts', name), 'utf8');
+    for (const [label, dir] of [
+      ['skill', skillScripts],
+      ['global', globalScripts],
+    ]) {
+      const dest = path.join(dir, name);
+      assert.ok(fs.existsSync(dest), `missing ${label} install copy of ${name}`);
+      assert.equal(
+        fs.readFileSync(dest, 'utf8'),
+        sourceContent,
+        `${label} install copy of ${name} should match source`,
+      );
+    }
+  }
+
+  const collectFiles = (dir) => {
+    const files = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) files.push(...collectFiles(full));
+      else files.push(entry.name);
+    }
+    return files;
+  };
+  const skillFiles = collectFiles(skillRoot);
+  for (const localOnly of ['router_mcp.mjs', 'router_dashboard.mjs', 'dashboard.html']) {
+    assert.equal(
+      skillFiles.includes(localOnly),
+      false,
+      `remote skill directory must not ship local-only file ${localOnly}`,
+    );
+    assert.equal(
+      fs.existsSync(path.join(skillRoot, 'scripts', localOnly)),
+      false,
+      `remote skill scripts must not contain ${localOnly}`,
+    );
+  }
+});
+
 // ---------------------------------------------------------------------------
 // f) enforce_routing_hook.mjs behavior
 // ---------------------------------------------------------------------------
@@ -1548,7 +1929,7 @@ test('enforce_routing_hook blocks creating new code files and deleting code file
   assert.match(deletePatch.reason, /adding or deleting/i);
 });
 
-test('local/remote rule parity: AGENTS.md and REMOTE_GEMINI.md document all 7 business rules and pack --check passes', () => {
+test('local/remote rule parity: AGENTS.md and REMOTE_GEMINI.md document all 8 business rules and pack --check passes', () => {
   const localRules = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
   const remoteRules = fs.readFileSync(path.join(ROOT, 'templates', 'REMOTE_GEMINI.md'), 'utf8');
   const sharedRulePatterns = [
@@ -1562,13 +1943,17 @@ test('local/remote rule parity: AGENTS.md and REMOTE_GEMINI.md document all 7 bu
     ['cross-process wait/cancel', /Cross-process wait\/cancel\/task recovery/i],
     ['swarm partial-failure preservation', /Swarm partial-failure preservation/i],
     ['lightweight L3 critic default', /Lightweight L3 Critic review default/i],
+    ['dynamic workflow', /Dynamic Workflow/i],
+    ['scoped blackboard', /Scoped Blackboard/i],
+    ['paused_for_orchestrator status', /paused_for_orchestrator/],
+    ['blackboard control-plane boundary', /control-plane boundary/i],
   ];
 
   for (const [label, doc] of [
     ['rules/AGENTS.md', localRules],
     ['templates/REMOTE_GEMINI.md', remoteRules],
   ]) {
-    for (let i = 1; i <= 7; i++) {
+    for (let i = 1; i <= 8; i++) {
       assert.match(doc, new RegExp(`^## Rule ${i}:`, 'm'), `${label} missing Rule ${i} heading`);
     }
     for (const [ruleLabel, pattern] of sharedRulePatterns) {

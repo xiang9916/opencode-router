@@ -769,3 +769,382 @@ test('install-remote.sh installs .agents/hooks.json idempotently and respects --
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+// ---------------------------------------------------------------------------
+// 4. v1.5.0 Blackboard Dashboard & MCP Integration Tests
+// ---------------------------------------------------------------------------
+
+test('router_dashboard: GET /api/blackboard/:scopeId supports type filters, validates traversal/type, and reports archived state', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir);
+  const router = createRouter({
+    configPath: cfgPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runShell: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 1 }),
+  });
+  const scopeId = 'bb_dashboard_scope';
+  await router.blackboardStore.createScope({
+    scope_id: scopeId,
+    parent_task_id: 'task-dashboard',
+    scope_kind: 'workflow',
+    title: 'Dashboard Scope',
+    workspace_dir: tmpDir,
+    initial_entries: [
+      {
+        type: 'contract',
+        title: 'Initial contract',
+        content: 'Initial API contract',
+        contract_key: 'api.initial',
+      },
+    ],
+  });
+  await router.blackboardStore.appendEntries(scopeId, [
+    { type: 'finding', title: 'Finding one', content: 'Observed issue' },
+    { type: 'review', title: 'Review one', content: 'Review note' },
+    { type: 'blocker', severity: 'warning', title: 'Blocker one', content: 'Blocked on dependency' },
+    { type: 'contract', title: 'Second contract', content: 'Second API contract', contract_key: 'api.second' },
+  ]);
+
+  const dashboard = createDashboardServer({ router, configPath: cfgPath, host: '127.0.0.1', port: 0 });
+  const info = await dashboard.start();
+  try {
+    const allRes = await httpGetJson(`${info.url}/api/blackboard/${scopeId}`);
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json.scope_id, scopeId);
+    assert.equal(allRes.json.scope_kind, 'workflow');
+    assert.equal(allRes.json.archived, false);
+    assert.equal(allRes.json.entries.length, 5);
+    assert.equal(allRes.json.summary.total_entries, 5);
+    assert.equal(allRes.json.summary.contract_count, 2);
+
+    const blockersRes = await httpGetJson(`${info.url}/api/blackboard/${scopeId}?type=blocker`);
+    assert.equal(blockersRes.status, 200);
+    assert.equal(blockersRes.json.entries.length, 1);
+    assert.ok(blockersRes.json.entries.every((e) => e.type === 'blocker'));
+
+    const contractsRes = await httpGetJson(`${info.url}/api/blackboard/${scopeId}?type=contract`);
+    assert.equal(contractsRes.status, 200);
+    assert.equal(contractsRes.json.entries.length, 2);
+    assert.ok(contractsRes.json.entries.every((e) => e.type === 'contract'));
+
+    // Path traversal attempts (encoded forms reach the handler and must be rejected with 400).
+    for (const encoded of [encodeURIComponent('../evil'), '%2e%2e%2fevil']) {
+      const traversal = await httpGetJson(`${info.url}/api/blackboard/${encoded}`);
+      assert.equal(traversal.status, 400, `expected 400 for ${encoded}`);
+    }
+
+    const badType = await httpGetJson(`${info.url}/api/blackboard/${scopeId}?type=unknown_type`);
+    assert.equal(badType.status, 400);
+    assert.match(badType.json.error, /Invalid blackboard type/);
+
+    const missing = await httpGetJson(`${info.url}/api/blackboard/bb_missing_scope`);
+    assert.equal(missing.status, 404);
+    assert.match(missing.json.error, /not found/i);
+
+    await router.blackboardStore.archiveScope(scopeId);
+    const archivedRes = await httpGetJson(`${info.url}/api/blackboard/${scopeId}`);
+    assert.equal(archivedRes.status, 200);
+    assert.equal(archivedRes.json.archived, true);
+    assert.equal(archivedRes.json.summary.archived, true);
+    assert.equal(archivedRes.json.entries.length, 5);
+  } finally {
+    await dashboard.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('router_dashboard: /api/health advertises version 1.5.0 + workflow/blackboard capabilities and port reuse falls back for stale servers', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir);
+  const router = createRouter({
+    configPath: cfgPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runShell: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 1 }),
+  });
+  const dashboard = createDashboardServer({ router, configPath: cfgPath, host: '127.0.0.1', port: 0 });
+  const info = await dashboard.start();
+  try {
+    const healthRes = await httpGetJson(`${info.url}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.json.ok, true);
+    assert.equal(healthRes.json.service, 'opencode-router-dashboard');
+    assert.equal(healthRes.json.version, '1.5.0');
+    assert.ok(Array.isArray(healthRes.json.capabilities));
+    assert.ok(healthRes.json.capabilities.includes('workflow'));
+    assert.ok(healthRes.json.capabilities.includes('blackboard'));
+  } finally {
+    await dashboard.stop();
+  }
+
+  const staleHealthPayloads = [
+    {
+      ok: true,
+      service: 'opencode-router-dashboard',
+      version: '1.4.0',
+      capabilities: ['topology', 'workflow', 'blackboard'],
+    },
+    {
+      ok: true,
+      service: 'opencode-router-dashboard',
+      version: '1.5.0',
+      capabilities: ['topology', 'workflow'],
+    },
+  ];
+
+  try {
+    for (const payload of staleHealthPayloads) {
+      const legacyServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify(payload));
+      });
+      await new Promise((resolve, reject) => {
+        legacyServer.once('error', reject);
+        legacyServer.listen(0, '127.0.0.1', resolve);
+      });
+      const legacyPort = legacyServer.address().port;
+      const fresh = createDashboardServer({
+        router,
+        configPath: cfgPath,
+        host: '127.0.0.1',
+        port: legacyPort,
+      });
+      try {
+        const freshInfo = await fresh.start();
+        assert.equal(freshInfo.running, true);
+        assert.equal(freshInfo.reused, false);
+        assert.notEqual(freshInfo.port, legacyPort);
+        assert.ok(freshInfo.url.startsWith(`http://127.0.0.1:${freshInfo.port}`));
+        const freshHealth = await httpGetJson(`${freshInfo.url}/api/health`);
+        assert.equal(freshHealth.json.version, '1.5.0');
+        assert.ok(freshHealth.json.capabilities.includes('blackboard'));
+      } finally {
+        await fresh.stop();
+        await new Promise((resolve) => legacyServer.close(resolve));
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('router_dashboard: HTML includes workflow stages, blackboard filters/types, paused status, and MCP blackboard bridge', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir);
+  const dashboard = createDashboardServer({ configPath: cfgPath, host: '127.0.0.1', port: 0 });
+  const info = await dashboard.start();
+  try {
+    const htmlRes = await httpGetJson(`${info.url}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.body, /Live Session Topology/);
+    assert.match(htmlRes.body, /Delegation Task List/);
+    assert.match(htmlRes.body, /Workflow Stages/);
+    assert.match(htmlRes.body, /Blackboard/);
+    for (const label of ['Finding', 'Contract', 'Review', 'Blocker']) {
+      assert.match(htmlRes.body, new RegExp(label));
+    }
+    assert.match(htmlRes.body, /st-paused_for_orchestrator/);
+    assert.match(htmlRes.body, /router_dashboard_blackboard/);
+  } finally {
+    await dashboard.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('router_mcp: exposes v1.5 workflow/blackboard tools and serves router_blackboard + router_dashboard_blackboard over JSON-RPC', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir, {
+    dashboard: { enabled: true, host: '127.0.0.1', port: 0, auto_start: false },
+  });
+  const router = createRouter({
+    configPath: cfgPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runShell: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 1 }),
+  });
+  const scopeId = 'bb_mcp_scope';
+  await router.blackboardStore.createScope({
+    scope_id: scopeId,
+    parent_task_id: 'task-mcp',
+    scope_kind: 'workflow',
+    title: 'MCP Scope',
+    workspace_dir: tmpDir,
+    initial_entries: [
+      {
+        type: 'contract',
+        title: 'MCP Contract',
+        content: 'Keep MCP shape stable',
+        contract_key: 'mcp.shape',
+      },
+    ],
+  });
+  await router.blackboardStore.appendEntries(scopeId, [
+    { type: 'finding', title: 'MCP Finding', content: 'Observed MCP detail' },
+    { type: 'blocker', severity: 'warning', title: 'MCP Blocker', content: 'MCP blocked' },
+  ]);
+
+  const mcpScript = path.join(REPO_ROOT, 'scripts', 'router_mcp.mjs');
+  const requests = [
+    { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'router_blackboard', arguments: { action: 'list' } },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'router_blackboard',
+        arguments: { action: 'read', scope_id: scopeId, type: 'contract' },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'router_dashboard_blackboard',
+        arguments: { scope_id: 'bb_mcp_missing_scope' },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'router_dashboard_blackboard',
+        arguments: { scope_id: scopeId },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'router_dashboard_blackboard',
+        arguments: { scope_id: scopeId, type: 'finding' },
+      },
+    },
+  ];
+
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mcpScript], {
+      env: {
+        ...process.env,
+        OPENCODE_ROUTER_CONFIG: cfgPath,
+        OPENCODE_ROUTER_NO_DASHBOARD: '1',
+        OPENCODE_ROUTER_DISABLE_WARM_SERVER: '1',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error(`MCP server timed out. stdout=${stdout} stderr=${stderr}`));
+    }, 20000);
+    let resolveAll;
+    const allResponses = new Promise((r) => {
+      resolveAll = r;
+    });
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+      const lines = stdout.trim().split('\n').filter(Boolean);
+      if (lines.length >= requests.length) resolveAll();
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      settled = true;
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.write(`${requests.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    allResponses.then(() => {
+      child.stdin.end();
+    });
+  });
+
+  assert.equal(out.code, 0, `MCP stderr: ${out.stderr}`);
+  const responses = out.stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const byId = new Map(responses.map((r) => [r.id, r]));
+
+  const tools = byId.get(1).result.tools;
+  const toolNames = tools.map((t) => t.name);
+  assert.ok(toolNames.includes('route_workflow'));
+  assert.ok(toolNames.includes('router_blackboard'));
+  assert.ok(toolNames.includes('router_dashboard_blackboard'));
+
+  const listResp = byId.get(2).result;
+  assert.equal(listResp.isError, false);
+  const listData = JSON.parse(listResp.content[0].text);
+  assert.equal(listData.status, 'ok');
+  assert.equal(listData.action, 'list');
+  assert.ok(listData.scopes.some((s) => s.scope_id === scopeId));
+
+  const readResp = byId.get(3).result;
+  assert.equal(readResp.isError, false);
+  const readData = JSON.parse(readResp.content[0].text);
+  assert.equal(readData.status, 'ok');
+  assert.equal(readData.scope_id, scopeId);
+  assert.equal(readData.entries.length, 1);
+  assert.equal(readData.entries[0].type, 'contract');
+  assert.equal(readData.archived, false);
+
+  const missingResp = byId.get(4).result;
+  assert.equal(missingResp.isError, true);
+  const missingData = JSON.parse(missingResp.content[0].text);
+  assert.equal(missingData.ok, false);
+  assert.equal(missingData.statusCode, 404);
+  assert.match(missingData.error, /not found/i);
+
+  const scopeResp = byId.get(5).result;
+  assert.equal(scopeResp.isError, false);
+  const scopeData = JSON.parse(scopeResp.content[0].text);
+  assert.equal(scopeData.scope_id, scopeId);
+  assert.equal(scopeData.archived, false);
+  assert.equal(scopeData.entries.length, 3);
+  assert.ok(scopeData.summary && typeof scopeData.summary === 'object');
+  assert.equal(scopeData.summary.total_entries, 3);
+
+  const filteredResp = byId.get(6).result;
+  assert.equal(filteredResp.isError, false);
+  const filteredData = JSON.parse(filteredResp.content[0].text);
+  assert.equal(filteredData.entries.length, 1);
+  assert.equal(filteredData.entries[0].type, 'finding');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('router_dashboard: GET /api/logs/%E0%A4%A returns HTTP 400 JSON without crashing the server', async () => {
+  const tmpDir = makeTempDir();
+  const { cfgPath } = writeTestConfig(tmpDir);
+  const dashboard = createDashboardServer({ configPath: cfgPath, host: '127.0.0.1', port: 0 });
+  const info = await dashboard.start();
+  try {
+    const badRes = await httpGetJson(`${info.url}/api/logs/%E0%A4%A`);
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.json.error, 'Invalid taskId encoding');
+
+    const healthRes = await httpGetJson(`${info.url}/api/health`);
+    assert.equal(healthRes.status, 200);
+  } finally {
+    await dashboard.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

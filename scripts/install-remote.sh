@@ -149,7 +149,7 @@ else
 fi
 
 BUNDLE_SRC="$SRC_ROOT/remote-skill/opencode-router"
-if [ ! -f "$BUNDLE_SRC/SKILL.md" ] || [ ! -f "$BUNDLE_SRC/scripts/router_core.mjs" ] || [ ! -f "$BUNDLE_SRC/scripts/router_cli.mjs" ]; then
+if [ ! -f "$BUNDLE_SRC/SKILL.md" ] || [ ! -f "$BUNDLE_SRC/scripts/router_core.mjs" ] || [ ! -f "$BUNDLE_SRC/scripts/router_blackboard.mjs" ] || [ ! -f "$BUNDLE_SRC/scripts/router_workflow.mjs" ] || [ ! -f "$BUNDLE_SRC/scripts/router_cli.mjs" ]; then
   echo "error: source bundle is incomplete at $BUNDLE_SRC" >&2
   exit 1
 fi
@@ -162,6 +162,8 @@ cp "$BUNDLE_SRC/scripts/router_core.mjs" "$SKILL_DEST/scripts/router_core.mjs"
 if [ -f "$BUNDLE_SRC/scripts/router_state.mjs" ]; then
   cp "$BUNDLE_SRC/scripts/router_state.mjs" "$SKILL_DEST/scripts/router_state.mjs"
 fi
+cp "$BUNDLE_SRC/scripts/router_blackboard.mjs" "$SKILL_DEST/scripts/router_blackboard.mjs"
+cp "$BUNDLE_SRC/scripts/router_workflow.mjs" "$SKILL_DEST/scripts/router_workflow.mjs"
 cp "$BUNDLE_SRC/scripts/router_cli.mjs" "$SKILL_DEST/scripts/router_cli.mjs"
 chmod 755 "$SKILL_DEST/scripts/router_cli.mjs"
 if [ -f "$BUNDLE_SRC/scripts/enforce_routing_hook.mjs" ]; then
@@ -190,6 +192,8 @@ cp "$SKILL_DEST/scripts/router_core.mjs" "$HOME/.opencode-router/scripts/router_
 if [ -f "$SKILL_DEST/scripts/router_state.mjs" ]; then
   cp "$SKILL_DEST/scripts/router_state.mjs" "$HOME/.opencode-router/scripts/router_state.mjs"
 fi
+cp "$SKILL_DEST/scripts/router_blackboard.mjs" "$HOME/.opencode-router/scripts/router_blackboard.mjs"
+cp "$SKILL_DEST/scripts/router_workflow.mjs" "$HOME/.opencode-router/scripts/router_workflow.mjs"
 cp "$SKILL_DEST/scripts/router_cli.mjs" "$HOME/.opencode-router/scripts/router_cli.mjs"
 chmod 755 "$HOME/.opencode-router/scripts/router_cli.mjs"
 if [ -f "$SKILL_DEST/scripts/enforce_routing_hook.mjs" ]; then

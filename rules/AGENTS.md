@@ -67,12 +67,19 @@ route_review(mode="diff_review", content="<goal>")
 - Always verify `git status`, `git diff`, and `verify_exit_code` yourself before accepting or delivering changes.
 - NEVER let a subagent run `git commit` or `git push`.
 - NEVER print or leak `OPENCODE_API_KEY` or any other secret in commands, logs, code, or replies.
-- Use `router_dashboard` (or `router_status`) to view the Local Plugin Dashboard URL (`http://127.0.0.1:4098` by default), which visualizes the live session relationship topology and task inspector.
+- Use `router_dashboard` (or `router_status`) to view the Local Plugin Dashboard URL (`http://127.0.0.1:4098` by default), which provides a read-only live view of session relationship topology, workflow stage progression, and scoped blackboard streams.
 
 ## Rule 7: Async Task Handles, Recovery, and Reliability Defaults
 
-- Long tasks (multi-file `route_implement`, `route_swarm`, broad exploration/review) should pass `async: true` to return `status: "running"` + `task_id` immediately and avoid ~3-minute MCP client timeouts.
+- Long tasks (multi-file `route_implement`, `route_swarm`, `route_workflow`, broad exploration/review) should pass `async: true` to return `status: "running"` + `task_id` immediately and avoid ~3-minute MCP client timeouts.
 - **Auto-background on sync deadline**: synchronous calls use a 150s sync deadline (`sync_deadline_sec`, `auto_background_on_sync_deadline: true`) and automatically convert to a background task handle before hitting the client timeout.
 - Poll/wait with `route_wait(task_id, wait_sec)` (default 30s, max 120s; timeout does not cancel the task) and cancel with `route_cancel(task_id)` (reclaims the MCP abort signal and child process group).
 - **Cross-process wait/cancel/task recovery**: after disconnects or across processes, recover results with `router_task(task_id)` or `router_recent_tasks(limit, status, tool)`.
 - Reliability defaults: 60s idle hang timeout, 15s write-lock queue fast-fail (`status: "busy"` with `busy_holders`), 0-token NDJSON real-time progress, and a persistent warm `opencode serve` server.
+
+## Rule 8: Orchestrator-Led Dynamic Workflow & Scoped Blackboard (`route_workflow` / `router_blackboard`)
+
+- **Natural scheduling upgrade**: single-step tasks continue using `route_explore` / `route_implement` / `route_verify` / `route_review` / `route_swarm` directly; multi-stage orchestrated tasks (parallel explore, conditional `when` branches, batched implement, verify + review chains, bounded rework) upgrade to `route_workflow` so intermediate verbose outputs stay filtered inside the workflow and only concise results, circuit-breaker trips, or decision pauses (`paused_for_orchestrator`) return to L0.
+- **Bounded rework & parallel blocker semantics**: verify fixes cap at 2 rounds, review `BLOCK` auto-reworks default to 1 round, and workflow total reworks cap at `max_total_reworks` (default 3). On a fatal blocker, contract conflict, or rework limit in a parallel branch, independent in-flight sibling branches finish and preserve outputs while dependent downstream stages pause; L0 writes authoritative decisions to the blackboard and resumes in-place via `route_workflow(resume=true, workflow_id=..., decisions=[...])`.
+- **Scoped Blackboard & control-plane boundary**: `route_workflow` and standalone `route_swarm` each auto-create an isolated task-scoped blackboard (`finding`, `contract`, `review`, `blocker`), readable/writable by L0 via `router_blackboard` (`action: "read" | "write" | "resolve" | "list"`). L0 entries hold highest authority (`orchestrator`); workers strictly exchange concise facts and **MUST NEVER** dispatch tasks, spawn subagents, or loop peer conversations via the blackboard. Completed/terminal scopes archive automatically to strictly read-only for historical dashboard inspection.
+

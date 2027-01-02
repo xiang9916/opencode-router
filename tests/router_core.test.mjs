@@ -1664,7 +1664,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
   const init = byId.get(1).result;
   assert.equal(init.protocolVersion, '2025-03-26');
   assert.deepEqual(init.capabilities, { tools: {}, resources: {} });
-  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.4.0' });
+  assert.deepEqual(init.serverInfo, { name: 'opencode-router', version: '1.5.0' });
 
   const tools = byId.get(2).result.tools;
   assert.deepEqual(
@@ -1674,6 +1674,8 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       'route_implement',
       'route_verify',
       'route_swarm',
+      'route_workflow',
+      'router_blackboard',
       'route_review',
       'route_wait',
       'route_cancel',
@@ -1683,6 +1685,7 @@ test('MCP stdio server roundtrip: initialize, notifications/initialized, tools/l
       'router_dashboard',
       'router_dashboard_state',
       'router_dashboard_log',
+      'router_dashboard_blackboard',
       'router_dashboard_clear',
     ],
   );
@@ -5654,4 +5657,617 @@ test('conversation_paid_ttl_sec: 0 disables conversation-scoped paid caching and
   assert.equal(second.model_used, 'opencode-go/hy4-flash#medium');
   assert.deepEqual(calls, ['opencode-go/hy4-flash#medium']);
   assert.ok(second.fallback_reasons.some((r) => /cooldown/i.test(r)));
+});
+
+// ---------------------------------------------------------------------------
+// v1.5.0 feature coverage: route_workflow, scoped swarms, router_blackboard
+// ---------------------------------------------------------------------------
+
+test('routeWorkflow linear explore->implement->verify->review lifecycle archives blackboard, filters output, and routerStatus exposes v1.5 config', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    workflow: { max_total_reworks: 2, max_final_summary_chars: 600 },
+    blackboard: { max_entries_per_scope: 50, enabled: true },
+    verify: { timeout_sec: 30 },
+  });
+  const prompts = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1] || '';
+      prompts.push(prompt);
+      if (prompt.includes('WF_EXPLORE_QUESTION')) {
+        const raw = [
+          'Located issue in src/a.js',
+          '```blackboard-entries',
+          JSON.stringify([
+            { type: 'finding', title: 'Located issue', content: 'line 42 in src/a.js' },
+          ]),
+          '```',
+        ].join('\n');
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent(raw, 'ses_wf_explore'),
+            stepFinishEvent(undefined, 'ses_wf_explore'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (prompt.includes('WF_IMPLEMENT_SPEC')) {
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('Implemented fix in src/a.js', 'ses_wf_impl'),
+            stepFinishEvent(undefined, 'ses_wf_impl'),
+          ]),
+          stderr: '',
+          durationMs: 7,
+        };
+      }
+      if (prompt.includes('WF_REVIEW_CONTENT')) {
+        const reviewJson = JSON.stringify({
+          verdict: 'PASS',
+          blocking_issues: [],
+          blind_spots: [],
+          alternative_approach: null,
+          summary: 'Review passed cleanly',
+        });
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent(`\`\`\`json\n${reviewJson}\n\`\`\``, 'ses_wf_review'),
+            stepFinishEvent(undefined, 'ses_wf_review'),
+          ]),
+          stderr: '',
+          durationMs: 9,
+        };
+      }
+      throw new Error(`Unexpected workflow prompt: ${prompt.slice(0, 160)}`);
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: ' M src/a.js\n' },
+      'git diff --stat': { stdout: ' src/a.js | 2 +-\n' },
+      'npm test': { stdout: 'all 12 tests passed\n', exitCode: 0, durationMs: 12 },
+    }),
+  });
+
+  const result = await router.routeWorkflow({
+    title: 'Linear full lifecycle',
+    workspace_dir: dir,
+    stages: [
+      { id: 'explore', kind: 'explore', question: 'WF_EXPLORE_QUESTION inspect src/a.js' },
+      {
+        id: 'implement',
+        kind: 'implement',
+        spec: 'WF_IMPLEMENT_SPEC fix the issue',
+        allowed_files: ['src/a.js'],
+      },
+      { id: 'verify', kind: 'verify', command: 'npm test' },
+      { id: 'review', kind: 'review', content: 'WF_REVIEW_CONTENT review the fix', mode: 'spec_review' },
+    ],
+  });
+
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.completed_stage_ids, ['explore', 'implement', 'verify', 'review']);
+  assert.ok(result.blackboard_id && /^[A-Za-z0-9_-]+$/.test(result.blackboard_id));
+  assert.equal(result.blackboard_archived, true);
+  assert.equal(result.blackboard_summary.archived, true);
+  assert.equal(result.total_reworks, 0);
+  assert.deepEqual(result.modified_files, ['src/a.js']);
+  assert.equal(prompts.length, 3);
+
+  // Concise filtered output: final summary is bounded, includes stage lines, and strips fences.
+  assert.ok(result.summary.length <= 600, `summary length ${result.summary.length} exceeds cap`);
+  assert.match(result.summary, /Workflow /);
+  assert.match(result.summary, /explore\(explore\): ok/);
+  assert.match(result.summary, /review\(review\): ok/);
+  assert.doesNotMatch(result.summary, /blackboard-entries/);
+  for (const stage of result.stages) {
+    assert.doesNotMatch(String(stage.summary || ''), /blackboard-entries/);
+  }
+
+  const scope = await router.blackboardStore.getScope(result.blackboard_id);
+  assert.equal(scope.archived, true);
+  assert.equal(scope.scope_kind, 'workflow');
+  assert.ok(
+    scope.entries.some((e) => e.type === 'finding' && e.stage_id === 'explore' && e.title === 'Located issue'),
+  );
+  assert.ok(scope.entries.some((e) => e.type === 'review' && e.stage_id === 'review'));
+
+  const status = await router.routerStatus();
+  assert.equal(status.status, 'ok');
+  assert.equal(status.workflow.max_stages, 16);
+  assert.equal(status.workflow.max_total_reworks, 2);
+  assert.equal(status.workflow.max_final_summary_chars, 600);
+  assert.equal(status.blackboard.enabled, true);
+  assert.equal(status.blackboard.max_entries_per_scope, 50);
+});
+
+test('routeWorkflow pause -> L0 blackboard write -> in-place resume, and async routeWorkflow settles via routeWait', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, { fallback_chain: [] });
+  let exploreCalls = 0;
+  let implementCalls = 0;
+  let asyncExploreCalls = 0;
+  let resumedImplementPrompt = '';
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1] || '';
+      if (prompt.includes('WF_PAUSE_EXPLORE')) {
+        exploreCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('Pause workflow explore done', 'ses_pause_explore'),
+            stepFinishEvent(undefined, 'ses_pause_explore'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (prompt.includes('WF_PAUSE_IMPL')) {
+        implementCalls += 1;
+        if (implementCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'forced first implement failure', durationMs: 5 };
+        }
+        resumedImplementPrompt = prompt;
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('Pause workflow implement resumed ok', 'ses_resume_impl'),
+            stepFinishEvent(undefined, 'ses_resume_impl'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (prompt.includes('WF_ASYNC_EXPLORE')) {
+        asyncExploreCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('Async workflow explore done', 'ses_async_wf'),
+            stepFinishEvent(undefined, 'ses_async_wf'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      throw new Error(`Unexpected resume/async workflow prompt: ${prompt.slice(0, 160)}`);
+    },
+    execCommand: makeFakeExec({
+      'git status --short': { stdout: '' },
+      'git diff --stat': { stdout: '' },
+    }),
+  });
+
+  const paused = await router.routeWorkflow({
+    title: 'Pause and resume workflow',
+    workspace_dir: dir,
+    stages: [
+      { id: 'explore', kind: 'explore', question: 'WF_PAUSE_EXPLORE inspect' },
+      {
+        id: 'implement',
+        kind: 'implement',
+        spec: 'WF_PAUSE_IMPL implement',
+        allowed_files: ['src/x.js'],
+      },
+    ],
+  });
+  assert.equal(paused.status, 'paused_for_orchestrator');
+  assert.equal(paused.blackboard_archived, false);
+  assert.deepEqual(paused.paused_stage_ids, ['implement']);
+  assert.equal(exploreCalls, 1);
+  assert.equal(implementCalls, 1);
+  assert.ok(paused.blackboard_id);
+
+  const writeRes = await router.routerBlackboard({
+    action: 'write',
+    scope_id: paused.blackboard_id,
+    type: 'review',
+    title: 'L0 guidance',
+    content: 'Proceed with fallback approach on retry',
+    stage_id: 'implement',
+  });
+  assert.equal(writeRes.status, 'ok');
+  assert.equal(writeRes.appended, true);
+  assert.equal(writeRes.entry.authority, 'orchestrator');
+  assert.equal(writeRes.entry.author, 'L0');
+
+  const readBefore = await router.routerBlackboard({
+    action: 'read',
+    scope_id: paused.blackboard_id,
+    type: 'review',
+  });
+  assert.equal(readBefore.status, 'ok');
+  assert.ok(
+    readBefore.entries.some((e) => e.title === 'L0 guidance' && e.authority === 'orchestrator'),
+  );
+
+  const resumed = await router.routeWorkflow({
+    resume: true,
+    workflow_id: paused.workflow_id,
+    workspace_dir: dir,
+  });
+  assert.equal(resumed.status, 'ok');
+  assert.equal(resumed.workflow_id, paused.workflow_id);
+  assert.equal(resumed.blackboard_id, paused.blackboard_id);
+  assert.equal(resumed.blackboard_archived, true);
+  assert.deepEqual(resumed.paused_stage_ids, []);
+  assert.ok(resumed.completed_stage_ids.includes('explore'));
+  assert.ok(resumed.completed_stage_ids.includes('implement'));
+  assert.equal(exploreCalls, 1, 'completed explore stage must not re-run on resume');
+  assert.equal(implementCalls, 2);
+  assert.match(resumedImplementPrompt, /L0 guidance/);
+  assert.match(resumedImplementPrompt, /Proceed with fallback approach on retry/);
+
+  const scope = await router.blackboardStore.getScope(paused.blackboard_id);
+  assert.equal(scope.archived, true);
+  assert.ok(scope.entries.some((e) => e.title === 'L0 guidance' && e.authority === 'orchestrator'));
+
+  // Async workflow returns immediately and routeWait settles with the full result.
+  const asyncStart = await router.routeWorkflow({
+    title: 'Async workflow',
+    workspace_dir: dir,
+    async: true,
+    stages: [{ id: 'async_explore', kind: 'explore', question: 'WF_ASYNC_EXPLORE inspect' }],
+  });
+  assert.equal(asyncStart.status, 'running');
+  assert.equal(asyncStart.async, true);
+  assert.equal(typeof asyncStart.task_id, 'string');
+  assert.ok(asyncStart.task_id.length > 0);
+
+  const waited = await router.routeWait({ task_id: asyncStart.task_id, wait_sec: 5 });
+  assert.equal(waited.status, 'ok');
+  assert.equal(waited.workflow_id, asyncStart.task_id);
+  assert.ok(waited.blackboard_id);
+  assert.equal(waited.blackboard_archived, true);
+  assert.equal(asyncExploreCalls, 1);
+});
+
+test('routeSwarm scoped blackboard: auto-isolated standalone scope, prompt injection, fence extraction/cleanup, archival, and post-archive rejection', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir, {
+    concurrency: { max_parallel_tasks: 2, max_parallel_writes: 1 },
+    blackboard: { enabled: true },
+  });
+  const prompts = [];
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    runProcess: async (_cmd, args) => {
+      const prompt = args[args.length - 1] || '';
+      prompts.push(prompt);
+      if (prompt.includes('shard "s1"')) {
+        const shardText = [
+          'SHARD_ONE_SUMMARY',
+          '```blackboard-entries',
+          JSON.stringify([
+            {
+              type: 'finding',
+              title: 'Shard finding',
+              content: 'Found edge case in a.mjs',
+            },
+            {
+              type: 'contract',
+              title: 'API contract',
+              content: 'Keep /api/v1 stable',
+              contract_key: 'api.v1',
+            },
+          ]),
+          '```',
+        ].join('\n');
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent(shardText, 'ses_shard_s1'),
+            stepFinishEvent(undefined, 'ses_shard_s1'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (prompt.includes('shard "s2"') || prompt.includes('shard "s3"')) {
+        return {
+          exitCode: 0,
+          stdout: ndjson([
+            textEvent('SHARD_OTHER_SUMMARY', 'ses_shard_other'),
+            stepFinishEvent(undefined, 'ses_shard_other'),
+          ]),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      throw new Error(`Unexpected swarm prompt: ${prompt.slice(0, 160)}`);
+    },
+    execCommand: makeFakeExec(),
+  });
+
+  const res = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Audit targets for edge cases.',
+    workspace_dir: dir,
+    max_concurrency: 1,
+    title: 'Swarm blackboard scope',
+    initial_blackboard: [
+      { type: 'contract', title: 'Seed contract', content: 'SEED_CONTRACT_TOKEN' },
+    ],
+    tasks: [
+      { id: 's1', target: 'a.mjs' },
+      { id: 's2', target: 'b.mjs' },
+    ],
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.succeeded, 2);
+  assert.equal(res.failed, 0);
+  assert.ok(res.blackboard_id && /^bb-/.test(res.blackboard_id));
+  assert.equal(res.blackboard_summary.archived, true);
+
+  const scope = await router.blackboardStore.getScope(res.blackboard_id);
+  assert.equal(scope.scope_kind, 'swarm');
+  assert.equal(scope.archived, true);
+  assert.ok(
+    scope.entries.some(
+      (e) =>
+        e.type === 'contract' &&
+        e.title === 'Seed contract' &&
+        e.authority === 'orchestrator' &&
+        e.author === 'L0',
+    ),
+  );
+  assert.ok(
+    scope.entries.some(
+      (e) => e.type === 'finding' && e.title === 'Shard finding' && e.shard_id === 's1',
+    ),
+  );
+  assert.ok(
+    scope.entries.some(
+      (e) =>
+        e.type === 'contract' &&
+        e.contract_key === 'api.v1' &&
+        e.content.includes('/api/v1') &&
+        e.shard_id === 's1' &&
+        e.authority === 'worker',
+    ),
+  );
+
+  // Every shard prompt receives the shared blackboard snapshot (including seeded L0 contract).
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Shared Blackboard/);
+    assert.match(prompt, /SEED_CONTRACT_TOKEN/);
+    assert.match(prompt, /Seed contract/);
+  }
+
+  // Fenced blackboard block is stripped from the shard summary returned to callers.
+  const s1 = res.results.find((r) => r.id === 's1');
+  assert.ok(s1);
+  assert.match(s1.summary, /SHARD_ONE_SUMMARY/);
+  assert.doesNotMatch(s1.summary, /blackboard-entries/);
+  assert.doesNotMatch(s1.summary, /Shard finding/);
+
+  // Archived scopes reject subsequent L0 writes.
+  const afterArchive = await router.routerBlackboard({
+    action: 'write',
+    scope_id: res.blackboard_id,
+    type: 'finding',
+    title: 'Late write',
+    content: 'should be rejected after archive',
+  });
+  assert.equal(afterArchive.status, 'failed');
+  assert.equal(afterArchive.code, 'BLACKBOARD_ARCHIVED');
+
+  // A standalone second swarm gets a separate isolated scope.
+  const res2 = await router.routeSwarm({
+    mode: 'readonly',
+    shared_sop: 'Second isolated swarm.',
+    workspace_dir: dir,
+    tasks: [{ id: 's3', target: 'c.mjs' }],
+  });
+  assert.equal(res2.status, 'ok');
+  assert.ok(res2.blackboard_id && res2.blackboard_id !== res.blackboard_id);
+  const scope2 = await router.blackboardStore.getScope(res2.blackboard_id);
+  assert.equal(scope2.scope_kind, 'swarm');
+  assert.equal(scope2.archived, true);
+  assert.equal(scope2.entries.some((e) => e.title === 'Shard finding'), false);
+});
+
+test('routerBlackboard supports list/read(type filter)/write(orchestrator)/resolve and errors on archived writes or invalid scope_id', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  await router.blackboardStore.createScope({
+    scope_id: 'bb_actions_scope',
+    parent_task_id: 'task-actions',
+    scope_kind: 'workflow',
+    title: 'Actions scope',
+  });
+
+  const writeFinding = await router.routerBlackboard({
+    action: 'write',
+    scope_id: 'bb_actions_scope',
+    type: 'finding',
+    title: 'Finding one',
+    content: 'Content one',
+  });
+  assert.equal(writeFinding.status, 'ok');
+  assert.equal(writeFinding.appended, true);
+  assert.equal(writeFinding.entry.authority, 'orchestrator');
+  assert.equal(writeFinding.entry.author, 'L0');
+
+  const writeBlocker = await router.routerBlackboard({
+    action: 'write',
+    scope_id: 'bb_actions_scope',
+    type: 'blocker',
+    severity: 'fatal',
+    title: 'Need L0 decision',
+    content: 'Blocked on API choice',
+  });
+  assert.equal(writeBlocker.status, 'ok');
+  assert.equal(writeBlocker.entry.type, 'blocker');
+  assert.equal(writeBlocker.entry.status, 'open');
+
+  const writeContract = await router.routerBlackboard({
+    action: 'write',
+    scope_id: 'bb_actions_scope',
+    type: 'contract',
+    title: 'Stable contract',
+    content: 'Keep schema unchanged',
+    contract_key: 'schema',
+  });
+  assert.equal(writeContract.status, 'ok');
+
+  const readBlockers = await router.routerBlackboard({
+    action: 'read',
+    scope_id: 'bb_actions_scope',
+    type: 'blocker',
+  });
+  assert.equal(readBlockers.status, 'ok');
+  assert.equal(readBlockers.scope_id, 'bb_actions_scope');
+  assert.equal(readBlockers.archived, false);
+  assert.equal(readBlockers.entries.length, 1);
+  assert.equal(readBlockers.entries[0].type, 'blocker');
+  assert.equal(readBlockers.summary.total_entries, 3);
+
+  const readFindings = await router.routerBlackboard({
+    action: 'read',
+    scope_id: 'bb_actions_scope',
+    type: 'finding',
+  });
+  assert.equal(readFindings.entries.length, 1);
+  assert.equal(readFindings.entries[0].type, 'finding');
+
+  const resolved = await router.routerBlackboard({
+    action: 'resolve',
+    scope_id: 'bb_actions_scope',
+    entry_id: writeBlocker.entry.id,
+    decision_entry_id: writeFinding.entry.id,
+  });
+  assert.equal(resolved.status, 'ok');
+  assert.equal(resolved.resolved, true);
+  assert.equal(resolved.entry.status, 'resolved');
+
+  const openBlockers = await router.routerBlackboard({
+    action: 'read',
+    scope_id: 'bb_actions_scope',
+    type: 'blocker',
+    status: 'open',
+  });
+  assert.equal(openBlockers.entries.length, 0);
+
+  const list = await router.routerBlackboard({ action: 'list' });
+  assert.equal(list.status, 'ok');
+  assert.equal(list.action, 'list');
+  assert.ok(Array.isArray(list.scopes));
+  assert.ok(list.scopes.some((s) => s.scope_id === 'bb_actions_scope'));
+
+  const invalid = await router.routerBlackboard({ action: 'read', scope_id: '../evil' });
+  assert.equal(invalid.status, 'failed');
+  assert.equal(invalid.code, 'INVALID_SCOPE_ID');
+
+  await router.blackboardStore.archiveScope('bb_actions_scope');
+  const archivedRead = await router.routerBlackboard({
+    action: 'read',
+    scope_id: 'bb_actions_scope',
+  });
+  assert.equal(archivedRead.status, 'ok');
+  assert.equal(archivedRead.archived, true);
+
+  const archivedWrite = await router.routerBlackboard({
+    action: 'write',
+    scope_id: 'bb_actions_scope',
+    type: 'finding',
+    title: 'After archive',
+    content: 'must fail',
+  });
+  assert.equal(archivedWrite.status, 'failed');
+  assert.equal(archivedWrite.code, 'BLACKBOARD_ARCHIVED');
+});
+
+test('spawned worker subagent processes receive OPENCODE_ROUTER_SUBAGENT=1 and OPENCODE_ROUTER_WORKER_ROLE=worker', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const raw = ndjson([textEvent('worker output'), stepFinishEvent()]);
+  const fakeSpawn = makeFakeSpawn(() => ({ stdout: raw, exitCode: 0 }));
+  const router = createRouter({
+    spawn: fakeSpawn,
+    execCommand: makeFakeExec(),
+    probeUrl: async () => false,
+    configPath,
+  });
+  const res = await router.routeExplore({
+    workspace_dir: dir,
+    question: 'Check worker env boundary?',
+  });
+  assert.equal(res.status, 'ok');
+  assert.ok(fakeSpawn.calls.length >= 1);
+  for (const call of fakeSpawn.calls) {
+    assert.equal(call.opts.env.OPENCODE_ROUTER_SUBAGENT, '1');
+    assert.equal(call.opts.env.OPENCODE_ROUTER_WORKER_ROLE, 'worker');
+  }
+});
+
+test('worker subagent context is forbidden from routeWorkflow and blackboard write/resolve, but read stays allowed', async () => {
+  const dir = makeTmpDir();
+  const { configPath } = writeConfig(dir);
+  const router = createRouter({
+    configPath,
+    detectServer: async () => ({ online: false, url: null, mode: 'standalone' }),
+    execCommand: makeFakeExec(),
+  });
+  await router.blackboardStore.createScope({
+    scope_id: 'bb_worker_guard',
+    parent_task_id: 'task-worker-guard',
+    scope_kind: 'workflow',
+    title: 'Worker guard scope',
+  });
+  const prevSubagent = process.env.OPENCODE_ROUTER_SUBAGENT;
+  const prevRole = process.env.OPENCODE_ROUTER_WORKER_ROLE;
+  try {
+    delete process.env.OPENCODE_ROUTER_WORKER_ROLE;
+    process.env.OPENCODE_ROUTER_SUBAGENT = '1';
+
+    const wfRes = await router.routeWorkflow({ title: 'Forbidden workflow', workspace_dir: dir, stages: [] });
+    assert.equal(wfRes.status, 'failed');
+    assert.equal(wfRes.code, 'WORKER_FORBIDDEN');
+
+    const writeRes = await router.routerBlackboard({
+      action: 'write',
+      scope_id: 'bb_worker_guard',
+      type: 'finding',
+      title: 'Forbidden write',
+      content: 'must not be written',
+    });
+    assert.equal(writeRes.status, 'failed');
+    assert.equal(writeRes.code, 'WORKER_FORBIDDEN');
+
+    const resolveRes = await router.routerBlackboard({
+      action: 'resolve',
+      scope_id: 'bb_worker_guard',
+      entry_id: 'entry_x',
+    });
+    assert.equal(resolveRes.status, 'failed');
+    assert.equal(resolveRes.code, 'WORKER_FORBIDDEN');
+
+    const readRes = await router.routerBlackboard({
+      action: 'read',
+      scope_id: 'bb_worker_guard',
+    });
+    assert.equal(readRes.status, 'ok');
+  } finally {
+    if (prevSubagent === undefined) delete process.env.OPENCODE_ROUTER_SUBAGENT;
+    else process.env.OPENCODE_ROUTER_SUBAGENT = prevSubagent;
+    if (prevRole === undefined) delete process.env.OPENCODE_ROUTER_WORKER_ROLE;
+    else process.env.OPENCODE_ROUTER_WORKER_ROLE = prevRole;
+  }
 });
